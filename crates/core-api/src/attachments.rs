@@ -429,6 +429,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tabular_attachments_allow_8_mib_preserve_tsv_and_accept_jsonl_while_txt_caps_at_256_kib()
+    {
+        // 300 KiB CSV accepted under the 8 MiB tabular cap.
+        let mut csv = b"id,val\n".to_vec();
+        while csv.len() < 300 * 1024 {
+            csv.extend_from_slice(b"1,abcdef0123456789\n");
+        }
+        let mut csv_inputs = [input("big.csv", "text/csv", &csv)];
+        let validated_csv = validate_attachments(&mut csv_inputs)
+            .await
+            .expect("300 KiB csv must be accepted")
+            .expect("some");
+        assert_eq!(validated_csv.as_local_ref().texts[0].mime, "text/csv");
+
+        // 50 B JSONL accepted under application/jsonl and application/x-ndjson.
+        let jsonl = br#"{"id":1,"name":"Ada","score":42.5,"ok":true}
+"#;
+        assert!(jsonl.len() <= 50);
+        for mime in ["application/x-ndjson", "application/jsonl", "application/jsonlines"] {
+            let mut inputs = [input("events.jsonl", mime, jsonl)];
+            let validated = validate_attachments(&mut inputs)
+                .await
+                .expect("jsonl must be accepted")
+                .expect("some");
+            assert_eq!(validated.as_local_ref().texts[0].mime, "application/x-ndjson");
+        }
+
+        // TSV preserves `text/tab-separated-values` MIME (never rewritten to text/csv).
+        let mut tsv_inputs = [input("sheet.tsv", "text/tab-separated-values", b"a\tb\n1\t2\n")];
+        let validated_tsv = validate_attachments(&mut tsv_inputs)
+            .await
+            .expect("tsv must be accepted")
+            .expect("some");
+        assert_eq!(
+            validated_tsv.as_local_ref().texts[0].mime,
+            "text/tab-separated-values"
+        );
+        assert_eq!(
+            validated_tsv.as_local_ref().summaries[0].mime,
+            "text/tab-separated-values"
+        );
+
+        // 300 KiB plain .txt is still rejected at the 256 KiB non-tabular text cap.
+        let big_txt = vec![b'x'; 300 * 1024];
+        let mut txt_inputs = [input("notes.txt", "text/plain", &big_txt)];
+        assert_eq!(
+            rejected(&mut txt_inputs).await,
+            AttachmentRejection::TextTooLarge
+        );
+    }
+
+    #[tokio::test]
     async fn mixed_turn_is_vision_and_notes_untrusted_and_local() {
         let mut inputs = [
             input("a.png", "image/png", &png(4, 4)),

@@ -145,19 +145,21 @@ pub fn follow_up(
     prompt_time: DateTime<Utc>,
     results: Vec<(McpToolCall, TaintedContext<McpToolOutput>)>,
 ) -> RouteRequest {
-    follow_up_with_buffers(mcp, request, prompt_time, results, None).request
+    follow_up_with_buffers(mcp, request, prompt_time, results, None, false).request
 }
 
-/// Like [`follow_up`], diverting any oversized tool output (`> OVERSIZED_TOOL_RESULT_CHARS`) into
-/// the turn's RAM-only [`crate::tabular::TurnBufferPool`] when `turn_data` is present (Issue #105,
-/// `ADR-071`) and returning a bounded preview + `buf_N` handle instead of blowing up the local
-/// model's context window.
+/// Like [`follow_up`], diverting any oversized non-`data__*` tool output
+/// (`> OVERSIZED_TOOL_RESULT_CHARS`) into the turn's RAM-only [`crate::tabular::TurnBufferPool`]
+/// when `turn_data` is present and `builtin_data_tools` is enabled (Issue #105, `ADR-071`),
+/// returning a bounded preview + `buf_N` handle instead of blowing up the local model's context
+/// window.
 pub(crate) fn follow_up_with_buffers(
     mcp: &McpHost,
     request: &RouteRequest,
     prompt_time: DateTime<Utc>,
     results: Vec<(McpToolCall, TaintedContext<McpToolOutput>)>,
     turn_data: Option<&crate::tabular::TurnDataContext>,
+    builtin_data_tools: bool,
 ) -> FollowUpBuild {
     let mut next = request.clone();
     next.continues_turn = true;
@@ -184,7 +186,7 @@ pub(crate) fn follow_up_with_buffers(
             {
                 redacted = crate::mail_calendar_tools::redact_mail_calendar_breadcrumb_args(call);
                 &redacted
-            } else if call.server_id() == crate::tabular::DATA_SERVER_ID {
+            } else if builtin_data_tools && crate::tabular::is_data_tool(call) {
                 redacted = crate::tabular::redact_data_breadcrumb_args(call);
                 &redacted
             } else {
@@ -197,7 +199,8 @@ pub(crate) fn follow_up_with_buffers(
         })
         .collect();
     for (call, output) in results {
-        if crate::tabular::is_data_tool(&call) {
+        let is_builtin_data = builtin_data_tools && crate::tabular::is_data_tool(&call);
+        if is_builtin_data {
             used_data_tool = true;
         }
         next.input_domains.extend(output.domains().iter().copied());
@@ -220,9 +223,10 @@ pub(crate) fn follow_up_with_buffers(
             continue;
         };
         let source_tool = format!("{}__{}", call.server_id(), call.tool_name());
-        let is_read_buffer = call.server_id() == crate::tabular::DATA_SERVER_ID
-            && call.tool_name() == crate::tabular::READ_BUFFER;
-        let content = if !is_read_buffer
+        // Built-in `data__*` tools (`inspect`, `query`, `read_buffer`) already bound their own
+        // outputs cleanly; never divert them into `TurnBufferPool`.
+        let content = if builtin_data_tools
+            && !is_builtin_data
             && text.chars().count() > crate::tabular::OVERSIZED_TOOL_RESULT_CHARS
         {
             if let Some(ctx) = turn_data {
@@ -245,7 +249,7 @@ pub(crate) fn follow_up_with_buffers(
                 } else {
                     format!(
                         "{}\n\n[Output truncated: turn RAM buffer pool limit reached.]",
-                        head_snapshot.as_str()
+                        core_router::sanitize_context_data(head_snapshot.as_str())
                     )
                 }
             } else {

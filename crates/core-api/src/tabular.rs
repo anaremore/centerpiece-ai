@@ -7,19 +7,22 @@
 //! - **Zero plaintext files on disk:** Every tabular SQLite database is opened strictly with
 //!   `Connection::open_in_memory()` plus `PRAGMA temp_store = MEMORY;` before lockdown, and every
 //!   oversized tool buffer lives strictly in `Zeroizing<String>` inside a turn-scoped
-//!   [`TurnBufferPool`]. Both are dropped and wiped when the turn finishes, errors, is cancelled,
-//!   or panics.
+//!   [`TurnBufferPool`]. Both are dropped when the turn finishes, errors, is cancelled, or panics
+//!   (zeroizing `TurnBufferPool`'s `Zeroizing<String>` entries and closing/freeing the `:memory:`
+//!   SQLite connection).
 //! - **Defense-in-depth read-only SQL sandbox:** Before any model-supplied SQL is prepared:
 //!   1. `PRAGMA query_only = ON;`, `PRAGMA trusted_schema = OFF;`, `PRAGMA cell_size_check = ON;`.
-//!   2. Hard `sqlite3_limit` caps (`LENGTH`, `SQL_LENGTH`, `COLUMN`, `EXPR_DEPTH`,
+//!   2. Hard `sqlite3_limit` caps (`LENGTH = 4_096`, `SQL_LENGTH`, `COLUMN`, `EXPR_DEPTH`,
 //!      `COMPOUND_SELECT`, `VDBE_OP`, `ATTACHED = 0`).
 //!   3. Strict SQLite authorizer allowlist permitting ONLY `Select`, `Recursive`, `Read` on the
 //!      loaded user table names (never `sqlite_master` / `sqlite_schema`), and `Function` on a
 //!      closed list of pure scalar/aggregate/date/math/JSON inspection functions (denying
-//!      `load_extension`, `zeroblob`, `randomblob`, `printf`, `format`, `char`, `unicode`, etc.).
+//!      `load_extension`, `zeroblob`, `randomblob`, `printf`, `format`, `char`, `unicode`,
+//!      `instr`, `replace`, etc.).
 //!   4. Single-statement scanner rejecting trailing statements after `;` outside quotes/comments.
-//!   5. Strict 2-second execution deadline via `progress_handler` inside `spawn_blocking`, plus
-//!      an abort flag triggered immediately if the async future is cancelled/dropped.
+//!   5. Strict 2-second execution deadline AND deterministic `500_000`-opcode VDBE runtime budget
+//!      via `progress_handler` (`2_000`-op stride × `250` ticks) inside `spawn_blocking`, plus an
+//!      abort flag triggered immediately if the async future is cancelled/dropped.
 //! - **Strict local-only taint:** Every `data__*` tool is `EffectClass::ReadOnly`, registered on
 //!   the local in-process MCP server `data`, stays out of the generic keyword ranker, and always
 //!   returns `LocalOutputTaint { force_local_only: true, .. }` while monotonically inheriting the
@@ -29,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex as StdMutex, PoisonError,
 };
 use std::time::{Duration, Instant};
@@ -75,8 +78,9 @@ const NEVER_RANKED_READ_BUFFER: &str = "data__read_buffer";
 pub const MAX_TABULAR_ROWS: usize = 50_000;
 /// Maximum columns ingested per tabular file.
 pub const MAX_TABULAR_COLS: usize = 128;
-/// Maximum UTF-8 bytes kept for a single cell during ingestion.
-pub const MAX_CELL_BYTES: usize = 16_384;
+/// Maximum UTF-8 bytes kept for a single cell during ingestion (matches query-time
+/// `SQLITE_LIMIT_LENGTH = 4_096` so every ingested cell stays readable during `SELECT`).
+pub const MAX_CELL_BYTES: usize = 4_096;
 /// Maximum cumulative raw UTF-8 bytes parsed across all tabular files in one turn (8 MiB).
 pub const MAX_TABULAR_INPUT_BYTES: usize = MAX_TABULAR_ATTACHMENT_BYTES;
 /// Maximum rows returned by a single `data__query` execution.
@@ -88,7 +92,11 @@ pub const MAX_SQL_BYTES: usize = 4_096;
 /// Maximum SQL query execution time before `progress_handler` aborts the query.
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Approximate SQLite VDBE instructions between `progress_handler` checks.
-const PROGRESS_HANDLER_OPS: i32 = 10_000;
+const PROGRESS_HANDLER_OPS: i32 = 2_000;
+/// Maximum `progress_handler` ticks permitted per query (`250 * 2_000 = 500_000` VDBE opcodes),
+/// deterministically aborting cross-join `ORDER BY` / `DISTINCT` / `GROUP BY` sort bombs before
+/// transient in-memory sorters can grow unboundedly.
+const MAX_PROGRESS_TICKS: u32 = 250;
 /// Sample rows captured per table for `data__inspect`.
 pub const SAMPLE_ROW_COUNT: usize = 3;
 /// Maximum characters of a single cell returned in `data__query` / `data__inspect` output.
@@ -100,7 +108,9 @@ pub const MAX_INLINE_TABULAR_CHARS: usize = 4_000;
 const INLINE_TABULAR_PREVIEW_CHARS: usize = 1_500;
 
 // SQLite resource limits applied immediately after table load (before any model SQL runs).
-const SQLITE_CAP_LENGTH_BYTES: i32 = 65_536;
+// `SQLITE_LIMIT_LENGTH = 4_096` bounds string construction (`||`, `group_concat`, `trim`, etc.)
+// to 4 KiB per value during query execution.
+const SQLITE_CAP_LENGTH_BYTES: i32 = 4_096;
 const SQLITE_CAP_SQL_LENGTH_BYTES: i32 = 8_192;
 const SQLITE_CAP_COLUMNS: i32 = 128;
 const SQLITE_CAP_EXPR_DEPTH: i32 = 32;
@@ -119,7 +129,7 @@ pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 pub const MAX_TOTAL_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Tool outputs longer than this (in characters) are diverted into `TurnBufferPool` with a
 /// bounded inline preview + opaque handle (`buf_1`, `buf_2`, ...).
-pub const OVERSIZED_TOOL_RESULT_CHARS: usize = 4_000;
+pub const OVERSIZED_TOOL_RESULT_CHARS: usize = 8_000;
 /// Head characters included in the inline preview of a buffered tool result.
 pub const BUFFER_PREVIEW_CHARS: usize = 1_500;
 /// Maximum characters returned by one `data__read_buffer` slice call.
@@ -140,8 +150,8 @@ pub const MAX_DATA_TOOL_ROUNDS: usize = 3;
 /// permitted by the read-only SQLite authorizer.
 ///
 /// Explicitly EXCLUDES `load_extension`, `randomblob`, `zeroblob`, `printf`, `format`, `char`,
-/// `unicode`, `sqlite_version`, `sqlite_source_id`, `sqlite_compileoption_*`, `changes`,
-/// `total_changes`, `last_insert_rowid`, `random`, etc.
+/// `unicode`, `instr`, `replace`, `sqlite_version`, `sqlite_source_id`, `sqlite_compileoption_*`,
+/// `changes`, `total_changes`, `last_insert_rowid`, `random`, etc.
 const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // Aggregates
     "count",
@@ -159,7 +169,7 @@ const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     // Math
     "abs",
     "round",
-    // Bounded string helpers (no printf/format/char/unicode allocation bombs)
+    // Bounded string helpers (no printf/format/char/unicode/instr/replace DoS bombs)
     "lower",
     "upper",
     "length",
@@ -168,8 +178,6 @@ const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "trim",
     "ltrim",
     "rtrim",
-    "instr",
-    "replace",
     // Type inspection
     "typeof",
     // Date & time
@@ -321,6 +329,8 @@ pub enum TabularError {
     SandboxDenied(String),
     #[error("query exceeded the 2-second execution deadline and was aborted")]
     QueryTimedOut,
+    #[error("query exceeded the execution step limit and was aborted")]
+    QueryResourceLimit,
     #[error("SQL error: {0}")]
     SqlError(String),
     #[error("internal tabular engine error")]
@@ -1095,33 +1105,35 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String, TabularError> {
 // Ephemeral In-Memory Read-Only SQLite Tabular Engine
 // ---------------------------------------------------------------------------------------------
 
-struct TabularInner {
+struct TabularConn {
     conn: Connection,
-    tables: Vec<TableSchema>,
-    parse_notices: Vec<TabularParseNotice>,
-    domains: BTreeSet<DomainTag>,
     /// CTE names declared by the currently executing `WITH` query (set only for the duration of
-    /// `prepare` while `TabularInner`'s mutex is held, and cleared immediately afterwards).
+    /// `prepare` while `TabularConn`'s mutex is held, and cleared immediately afterwards).
     active_ctes: Arc<StdMutex<BTreeSet<String>>>,
 }
 
 /// Ephemeral `:memory:` SQLite tabular engine locked down to strict read-only `SELECT` queries.
 ///
 /// Created strictly per chat turn and dropped (releasing the in-memory SQLite database) when the
-/// turn ends, errors, or is cancelled.
+/// turn ends, errors, or is cancelled. Immutable metadata (`tables`, `parse_notices`, `domains`)
+/// lives directly on `TabularEngine` so async worker threads never contend on the SQLite
+/// connection mutex while a `data__query` runs inside `spawn_blocking`.
 pub struct TabularEngine {
-    inner: Arc<StdMutex<TabularInner>>,
+    conn: Arc<StdMutex<TabularConn>>,
+    tables: Vec<TableSchema>,
+    parse_notices: Vec<TabularParseNotice>,
+    domains: BTreeSet<DomainTag>,
+    /// Maps the index in `TurnAttachments::texts` (or `TabularInput` slice) to the index in
+    /// `tables`, so duplicate filenames map deterministically to their exact SQLite table.
+    attachment_table_map: BTreeMap<usize, usize>,
+    #[cfg(test)]
+    temp_store_mode: i64,
 }
 
 impl fmt::Debug for TabularEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self
-            .inner
-            .lock()
-            .map(|inner| inner.tables.len())
-            .unwrap_or(0);
         f.debug_struct("TabularEngine")
-            .field("tables", &count)
+            .field("tables", &self.tables.len())
             .finish_non_exhaustive()
     }
 }
@@ -1153,6 +1165,7 @@ impl TabularEngine {
 
         let mut used_tables = BTreeSet::new();
         let mut schemas = Vec::with_capacity(inputs.len());
+        let mut attachment_table_map = BTreeMap::new();
 
         for (idx, input) in inputs.iter().enumerate() {
             let parsed = match input.format {
@@ -1169,23 +1182,26 @@ impl TabularEngine {
                 input.format,
                 parsed,
             )?;
+            attachment_table_map.insert(idx, schemas.len());
             schemas.push(schema);
         }
 
         let active_ctes = Arc::new(StdMutex::new(BTreeSet::new()));
-        lock_down_connection(&conn, used_tables, Arc::clone(&active_ctes))?;
+        let temp_store_mode = lock_down_connection(&conn, used_tables, Arc::clone(&active_ctes))?;
+        #[cfg(not(test))]
+        let _ = temp_store_mode;
 
         let mut effective_domains = domains;
         effective_domains.insert(DomainTag::Notes);
 
         Ok(Self {
-            inner: Arc::new(StdMutex::new(TabularInner {
-                conn,
-                tables: schemas,
-                parse_notices: Vec::new(),
-                domains: effective_domains,
-                active_ctes,
-            })),
+            conn: Arc::new(StdMutex::new(TabularConn { conn, active_ctes })),
+            tables: schemas,
+            parse_notices: Vec::new(),
+            domains: effective_domains,
+            attachment_table_map,
+            #[cfg(test)]
+            temp_store_mode,
         })
     }
 
@@ -1198,10 +1214,10 @@ impl TabularEngine {
         attachments: &TurnAttachments,
         domains: BTreeSet<DomainTag>,
     ) -> Option<Self> {
-        let mut tabular_files: Vec<(&AttachedText, TabularFormat)> = Vec::new();
-        for text in &attachments.texts {
+        let mut tabular_files: Vec<(usize, &AttachedText, TabularFormat)> = Vec::new();
+        for (text_idx, text) in attachments.texts.iter().enumerate() {
             if let Some(format) = detect_tabular_format(&text.name, text.mime) {
-                tabular_files.push((text, format));
+                tabular_files.push((text_idx, text, format));
             }
         }
         if tabular_files.is_empty() {
@@ -1219,14 +1235,16 @@ impl TabularEngine {
         let mut used_tables = BTreeSet::new();
         let mut schemas = Vec::new();
         let mut notices = Vec::new();
+        let mut attachment_table_map = BTreeMap::new();
         let mut consumed_bytes = 0usize;
 
-        for (idx, (file, format)) in tabular_files.into_iter().enumerate() {
+        for (idx, (text_idx, file, format)) in tabular_files.into_iter().enumerate() {
             let safe_file = sanitize_attachment_name(&file.name);
+            let safe_notice_file = sanitize_context_data(&safe_file);
             let file_bytes = file.text.len();
             if consumed_bytes.saturating_add(file_bytes) > MAX_TABULAR_INPUT_BYTES {
                 notices.push(TabularParseNotice {
-                    source_file: safe_file,
+                    source_file: safe_notice_file,
                     reason: TabularError::InputTooLarge.to_string(),
                 });
                 continue;
@@ -1242,71 +1260,74 @@ impl TabularEngine {
                     let table_name = sanitize_table_name(&safe_file, &used_tables, idx + 1);
                     used_tables.insert(table_name.clone());
                     match load_parsed_table(&mut conn, &table_name, &safe_file, format, table) {
-                        Ok(schema) => schemas.push(schema),
+                        Ok(schema) => {
+                            attachment_table_map.insert(text_idx, schemas.len());
+                            schemas.push(schema);
+                        }
                         Err(err) => notices.push(TabularParseNotice {
-                            source_file: safe_file,
+                            source_file: safe_notice_file,
                             reason: err.to_string(),
                         }),
                     }
                 }
                 Err(err) => notices.push(TabularParseNotice {
-                    source_file: safe_file,
+                    source_file: safe_notice_file,
                     reason: err.to_string(),
                 }),
             }
         }
 
         let active_ctes = Arc::new(StdMutex::new(BTreeSet::new()));
-        if lock_down_connection(&conn, used_tables, Arc::clone(&active_ctes)).is_err() {
+        let Ok(temp_store_mode) = lock_down_connection(&conn, used_tables, Arc::clone(&active_ctes))
+        else {
             return None;
-        }
+        };
+        #[cfg(not(test))]
+        let _ = temp_store_mode;
 
         let mut effective_domains = domains;
         effective_domains.insert(DomainTag::Notes);
 
         Some(Self {
-            inner: Arc::new(StdMutex::new(TabularInner {
-                conn,
-                tables: schemas,
-                parse_notices: notices,
-                domains: effective_domains,
-                active_ctes,
-            })),
+            conn: Arc::new(StdMutex::new(TabularConn { conn, active_ctes })),
+            tables: schemas,
+            parse_notices: notices,
+            domains: effective_domains,
+            attachment_table_map,
+            #[cfg(test)]
+            temp_store_mode,
         })
     }
 
-    /// Snapshot of all loaded tables' schemas and bounded 3-row previews.
+    /// Snapshot of all loaded tables' schemas and bounded 3-row previews (lock-free).
     #[must_use]
     pub fn tables(&self) -> Vec<TableSchema> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tables
-            .clone()
+        self.tables.clone()
     }
 
-    /// Non-fatal parse notices for files that could not be ingested.
+    /// Non-fatal parse notices for files that could not be ingested (lock-free).
     #[must_use]
     pub fn parse_notices(&self) -> Vec<TabularParseNotice> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .parse_notices
-            .clone()
+        self.parse_notices.clone()
     }
 
-    /// Domains associated with the attached files loaded into this engine.
+    /// Domains associated with the attached files loaded into this engine (lock-free).
     #[must_use]
     pub fn domains(&self) -> BTreeSet<DomainTag> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .domains
-            .clone()
+        self.domains.clone()
+    }
+
+    /// Looks up the loaded table corresponding to `attachments.texts[text_idx]` (lock-free).
+    #[must_use]
+    fn table_for_attachment(&self, text_idx: usize) -> Option<&TableSchema> {
+        self.attachment_table_map
+            .get(&text_idx)
+            .and_then(|&schema_idx| self.tables.get(schema_idx))
     }
 
     /// Executes a read-only `SELECT` query inside `tokio::task::spawn_blocking` with the strict
-    /// 2-second `progress_handler` deadline and automatic cancellation abort on future drop.
+    /// 2-second `progress_handler` deadline, deterministic `500_000`-opcode VDBE step budget, and
+    /// automatic cancellation abort on future drop.
     pub async fn query(&self, sql: &str, max_rows: Option<usize>) -> Result<QueryResult, TabularError> {
         self.query_with_timeout(sql, max_rows, DEFAULT_QUERY_TIMEOUT)
             .await
@@ -1322,12 +1343,12 @@ impl TabularEngine {
     ) -> Result<QueryResult, TabularError> {
         let validated_sql = validate_readonly_sql(sql)?;
         let limit = max_rows.unwrap_or(MAX_QUERY_ROWS).clamp(1, MAX_QUERY_ROWS);
-        let inner = Arc::clone(&self.inner);
+        let conn = Arc::clone(&self.conn);
         let abort_flag = Arc::new(AtomicBool::new(false));
         let _abort_guard = AbortOnDrop(Arc::clone(&abort_flag));
 
         tokio::task::spawn_blocking(move || {
-            execute_locked_query(&inner, &validated_sql, limit, timeout, &abort_flag)
+            execute_locked_query(&conn, &validated_sql, limit, timeout, &abort_flag)
         })
         .await
         .map_err(|_| TabularError::Internal)?
@@ -1338,8 +1359,15 @@ impl TabularEngine {
     /// `PRAGMA query_only = ON` independently block every forbidden operation.
     #[cfg(test)]
     pub(crate) fn raw_execute_for_sandbox_test(&self, sql: &str) -> Result<(), rusqlite::Error> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         guard.conn.execute_batch(sql)
+    }
+
+    /// Test-only helper returning the `PRAGMA temp_store` integer verified on the engine's
+    /// connection (`2` == `MEMORY`).
+    #[cfg(test)]
+    pub(crate) fn pragma_temp_store_for_test(&self) -> i64 {
+        self.temp_store_mode
     }
 }
 
@@ -1440,13 +1468,20 @@ fn lock_down_connection(
     conn: &Connection,
     allowed_tables: BTreeSet<String>,
     active_ctes: Arc<StdMutex<BTreeSet<String>>>,
-) -> Result<(), TabularError> {
+) -> Result<i64, TabularError> {
     conn.execute_batch(
         "PRAGMA query_only = ON;
          PRAGMA trusted_schema = OFF;
          PRAGMA cell_size_check = ON;",
     )
     .map_err(|e| TabularError::SqlError(e.to_string()))?;
+
+    let temp_store: i64 = conn
+        .query_row("PRAGMA temp_store", [], |row| row.get(0))
+        .map_err(|e| TabularError::SqlError(e.to_string()))?;
+    if temp_store != 2 {
+        return Err(TabularError::Internal);
+    }
 
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_CAP_LENGTH_BYTES);
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_CAP_SQL_LENGTH_BYTES);
@@ -1499,7 +1534,7 @@ fn lock_down_connection(
         }
     }));
 
-    Ok(())
+    Ok(temp_store)
 }
 
 fn is_forbidden_system_table(name: &str) -> bool {
@@ -1652,13 +1687,13 @@ fn tokenize_sql_top_level(sql: &str) -> Vec<String> {
 }
 
 fn execute_locked_query(
-    inner: &StdMutex<TabularInner>,
+    conn_lock: &StdMutex<TabularConn>,
     sql: &str,
     limit: usize,
     timeout: Duration,
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<QueryResult, TabularError> {
-    let guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = conn_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let ctes = extract_cte_names(sql);
     *guard
         .active_ctes
@@ -1667,7 +1702,11 @@ fn execute_locked_query(
 
     let deadline = Instant::now() + timeout;
     let timed_out = Arc::new(AtomicBool::new(false));
+    let tick_limit_hit = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicU32::new(0));
     let timed_out_cb = Arc::clone(&timed_out);
+    let tick_limit_cb = Arc::clone(&tick_limit_hit);
+    let ticks_cb = Arc::clone(&ticks);
     let abort_cb = Arc::clone(abort_flag);
 
     guard.conn.progress_handler(
@@ -1680,11 +1719,15 @@ fn execute_locked_query(
                 timed_out_cb.store(true, Ordering::Relaxed);
                 return true;
             }
+            if ticks_cb.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= MAX_PROGRESS_TICKS {
+                tick_limit_cb.store(true, Ordering::Relaxed);
+                return true;
+            }
             false
         }),
     );
 
-    let outcome = run_prepared_select(&guard.conn, sql, limit, &timed_out);
+    let outcome = run_prepared_select(&guard.conn, sql, limit, &timed_out, &tick_limit_hit);
 
     // Always clear the progress handler and active CTE set before releasing the mutex.
     guard
@@ -1704,6 +1747,7 @@ fn run_prepared_select(
     sql: &str,
     limit: usize,
     timed_out: &AtomicBool,
+    tick_limit_hit: &AtomicBool,
 ) -> Result<QueryResult, TabularError> {
     let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
     let col_count = stmt.column_count();
@@ -1715,9 +1759,13 @@ fn run_prepared_select(
     let mut truncated = false;
     let mut total_chars: usize = columns.iter().map(String::len).sum();
 
-    let mut rows = stmt.query([]).map_err(|e| map_exec_error(e, timed_out))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_exec_error(e, timed_out, tick_limit_hit))?;
     loop {
-        let next = rows.next().map_err(|e| map_exec_error(e, timed_out))?;
+        let next = rows
+            .next()
+            .map_err(|e| map_exec_error(e, timed_out, tick_limit_hit))?;
         let Some(row) = next else {
             break;
         };
@@ -1728,7 +1776,9 @@ fn run_prepared_select(
         let mut json_row = Vec::with_capacity(col_count);
         let mut row_chars = 4usize;
         for idx in 0..col_count {
-            let val_ref = row.get_ref(idx).map_err(|e| map_exec_error(e, timed_out))?;
+            let val_ref = row
+                .get_ref(idx)
+                .map_err(|e| map_exec_error(e, timed_out, tick_limit_hit))?;
             let json_val = sqlite_value_to_sanitized_json(val_ref);
             row_chars += estimate_json_chars(&json_val) + 2;
             json_row.push(json_val);
@@ -1782,24 +1832,50 @@ fn estimate_json_chars(v: &Value) -> usize {
 }
 
 fn map_sqlite_error(err: rusqlite::Error) -> TabularError {
-    if let rusqlite::Error::SqliteFailure(code, ref msg) = err {
-        if code.code == ErrorCode::AuthorizationForStatementDenied
-            || code.code == ErrorCode::ReadOnly
-        {
-            return TabularError::SandboxDenied(
-                msg.clone().unwrap_or_else(|| "not authorized".to_owned()),
-            );
+    match err {
+        rusqlite::Error::SqliteFailure(code, ref msg) => {
+            if code.code == ErrorCode::AuthorizationForStatementDenied
+                || code.code == ErrorCode::ReadOnly
+                || msg
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("not authorized"))
+            {
+                return TabularError::SandboxDenied(
+                    msg.clone().unwrap_or_else(|| "not authorized".to_owned()),
+                );
+            }
+            if code.code == ErrorCode::OperationInterrupted {
+                return TabularError::QueryTimedOut;
+            }
         }
-        if code.code == ErrorCode::OperationInterrupted {
-            return TabularError::QueryTimedOut;
+        rusqlite::Error::SqlInputError {
+            error, ref msg, ..
+        } => {
+            if error.code == ErrorCode::AuthorizationForStatementDenied
+                || error.code == ErrorCode::ReadOnly
+                || msg.to_ascii_lowercase().contains("not authorized")
+            {
+                return TabularError::SandboxDenied(msg.clone());
+            }
+            if error.code == ErrorCode::OperationInterrupted {
+                return TabularError::QueryTimedOut;
+            }
         }
+        _ => {}
     }
     TabularError::SqlError(err.to_string())
 }
 
-fn map_exec_error(err: rusqlite::Error, timed_out: &AtomicBool) -> TabularError {
+fn map_exec_error(
+    err: rusqlite::Error,
+    timed_out: &AtomicBool,
+    tick_limit_hit: &AtomicBool,
+) -> TabularError {
     if timed_out.load(Ordering::Relaxed) {
         return TabularError::QueryTimedOut;
+    }
+    if tick_limit_hit.load(Ordering::Relaxed) {
+        return TabularError::QueryResourceLimit;
     }
     map_sqlite_error(err)
 }
@@ -1812,16 +1888,12 @@ pub fn compact_tabular_attachments_for_prompt(
     attachments: &TurnAttachments,
     engine: &TabularEngine,
 ) -> TurnAttachments {
-    let tables = engine.tables();
     let mut texts = Vec::with_capacity(attachments.texts.len());
-    for file in &attachments.texts {
+    for (text_idx, file) in attachments.texts.iter().enumerate() {
         let is_tabular = detect_tabular_format(&file.name, file.mime).is_some();
         if is_tabular && file.text.chars().count() > MAX_INLINE_TABULAR_CHARS {
-            let safe_name = sanitize_attachment_name(&file.name);
-            let safe_display = sanitize_context_data(&safe_name);
-            let table_info = tables
-                .iter()
-                .find(|t| t.source_file == safe_display)
+            let table_info = engine
+                .table_for_attachment(text_idx)
                 .map(|t| {
                     let cols: Vec<String> = t
                         .columns
@@ -1961,7 +2033,7 @@ pub struct BufferSearchResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BufferError {
-    #[error("unknown buffer_id `{0}`; call `data__inspect` to list active buffers")]
+    #[error("unknown buffer_id `{0}`; pass an active buffer handle (e.g. `buf_1`) from a truncated tool result")]
     NotFound(String),
     #[error("contains search term must be 1 to {MAX_BUFFER_SEARCH_TERM_CHARS} characters")]
     InvalidSearchTerm,
@@ -2262,7 +2334,7 @@ impl TurnDataContext {
     pub fn has_tables(&self) -> bool {
         self.tabular
             .as_ref()
-            .is_some_and(|engine| !engine.tables().is_empty())
+            .is_some_and(|engine| !engine.tables.is_empty())
     }
 
     #[must_use]
@@ -2477,10 +2549,44 @@ pub(crate) fn read_buffer_tool_definition() -> ToolDefinition {
     }
 }
 
-/// Whether `call` targets the built-in `data` server.
+/// Whether `call` targets one of the built-in read-only `data` tools (`data__inspect`,
+/// `data__query`, or `data__read_buffer`). Callers must additionally check
+/// `state.has_builtin_data_tools()` before applying built-in `data` behavior.
 #[must_use]
 pub(crate) fn is_data_tool(call: &McpToolCall) -> bool {
     call.server_id() == DATA_SERVER_ID
+        && matches!(call.tool_name(), INSPECT | QUERY | READ_BUFFER)
+}
+
+/// Built-in read-only `data__*` tool definitions offered on a multi-round continuation turn.
+/// Never returns non-`data__*` or mutating tools, and never truncates `data__query`.
+#[must_use]
+pub(crate) fn continuation_data_tools(
+    state: &crate::AppState,
+    turn_data: Option<&TurnDataContext>,
+) -> Vec<ToolDefinition> {
+    if !state.has_builtin_data_tools() {
+        return Vec::new();
+    }
+    let registered = state.mcp.tools();
+    let has_tool = |name: &str| {
+        registered
+            .iter()
+            .any(|t| t.server_id == DATA_SERVER_ID && t.name == name)
+    };
+    let has_tables = turn_data.is_some_and(TurnDataContext::has_tables);
+    let has_buffers = turn_data.is_some_and(TurnDataContext::has_buffers);
+    let mut out = Vec::with_capacity(3);
+    if has_tool(INSPECT) {
+        out.push(inspect_tool_definition());
+    }
+    if has_tables && has_tool(QUERY) {
+        out.push(query_tool_definition());
+    }
+    if has_buffers && has_tool(READ_BUFFER) {
+        out.push(read_buffer_tool_definition());
+    }
+    out
 }
 
 /// Redacts SQL query literals and buffer search terms before persisting `[Action run: ...]`
@@ -2525,6 +2631,7 @@ pub async fn register_data_tools(mcp: &McpHost) -> McpResult<bool> {
 pub async fn start_data_tools(state: &crate::AppState) {
     match register_data_tools(&state.mcp).await {
         Ok(true) => {
+            state.set_builtin_data_tools(true);
             tracing::info!("built-in local data tools (inspect, query, read_buffer) added");
         }
         Ok(false) => {}

@@ -167,7 +167,7 @@ export function AttachButton({ onFiles }: { onFiles: (files: File[]) => void }) 
         ref={input}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/webp,application/pdf,.pdf,text/*,.md,.csv,.tsv,.json,.txt,.wav,audio/wav"
+        accept="image/png,image/jpeg,image/webp,application/pdf,.pdf,text/*,.md,.csv,.tsv,.json,.jsonl,.ndjson,application/x-ndjson,application/jsonl,application/jsonlines,.txt,.wav,audio/wav"
         hidden
         onChange={(event) => {
           const picked = Array.from(event.target.files ?? []);

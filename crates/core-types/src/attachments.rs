@@ -156,7 +156,7 @@ pub enum AttachmentRejection {
     TooMany,
     #[error("an image can be at most 4 MiB")]
     ImageTooLarge,
-    #[error("a text file can be at most 256 KiB")]
+    #[error("a text file can be at most 256 KiB (or 8 MiB for CSV, TSV, or JSONL files)")]
     TextTooLarge,
     #[error("the attached files can be at most 8 MiB together")]
     TotalTooLarge,
@@ -512,6 +512,51 @@ mod tests {
         assert!(!format!("{summary:?}").contains("photo"));
         assert_eq!(format_attachment_size(900), "900 B");
         assert_eq!(format_attachment_size(3 * 1024 * 1024 + 400 * 1024), "3.4 MiB");
+    }
+
+    #[test]
+    fn tabular_mime_types_and_size_caps() {
+        assert_eq!(
+            DeclaredType::from_mime("text/tab-separated-values"),
+            DeclaredType::Text(TextFormat::Tsv)
+        );
+        assert_eq!(TextFormat::Tsv.mime(), "text/tab-separated-values");
+        assert!(TextFormat::Tsv.is_tabular());
+        assert!(TextFormat::Csv.is_tabular());
+        assert!(TextFormat::Jsonl.is_tabular());
+        assert!(!TextFormat::Plain.is_tabular());
+        assert!(!TextFormat::Json.is_tabular());
+
+        for mime in [
+            "application/x-ndjson",
+            "application/ndjson",
+            "application/jsonl",
+            "application/jsonlines",
+            "text/jsonl",
+            "text/x-ndjson",
+        ] {
+            assert_eq!(
+                DeclaredType::from_mime(mime),
+                DeclaredType::Text(TextFormat::Jsonl),
+                "{mime}"
+            );
+        }
+        assert_eq!(TextFormat::Jsonl.mime(), "application/x-ndjson");
+
+        // 300 KiB CSV/tabular fits under MAX_TABULAR_ATTACHMENT_BYTES (8 MiB), while regular text
+        // fails under MAX_TEXT_ATTACHMENT_BYTES (256 KiB).
+        let three_hundred_kib = vec![b'a'; 300 * 1024];
+        assert!(
+            validate_attachment_text_with_cap(&three_hundred_kib, MAX_TABULAR_ATTACHMENT_BYTES)
+                .is_ok()
+        );
+        assert_eq!(
+            validate_attachment_text(&three_hundred_kib),
+            Err(AttachmentRejection::TextTooLarge)
+        );
+        let msg = AttachmentRejection::TextTooLarge.to_string();
+        assert!(msg.contains("256 KiB"), "{msg}");
+        assert!(msg.contains("8 MiB"), "{msg}");
     }
 
     #[test]

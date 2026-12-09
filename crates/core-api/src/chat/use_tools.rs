@@ -360,6 +360,7 @@ pub(super) async fn use_tools(
     request: &RouteRequest,
     decision: &RoutingDecision,
     calls: &[ToolCallDelta],
+    initial_persisted_done: Option<Event>,
     events: &mpsc::Sender<Event>,
 ) -> Event {
     let policy = state.router.policy().await;
@@ -367,21 +368,85 @@ pub(super) async fn use_tools(
     let recalled = recalled_items(&request.retrieved_memories);
     let status = status_sink(events);
     let turn_data = crate::tabular::current_turn_data();
+    let builtin_data_tools = state.has_builtin_data_tools();
     let mut current_request = request.clone();
     let mut current_decision = decision.clone();
     let mut current_calls = calls.to_vec();
     let mut all_breadcrumbs: Vec<String> = Vec::new();
-    let mut last = error_event("empty_reply", "The model returned an empty answer.");
+    let mut last = initial_persisted_done
+        .unwrap_or_else(|| error_event("empty_reply", "The model returned an empty answer."));
+    let mut last_round_persisted = false;
 
     for round in 0..crate::tabular::MAX_DATA_TOOL_ROUNDS {
         let mut requested = tools::requested_calls(&current_calls, &current_request.tools);
         if round > 0 {
-            // Follow-up rounds may ONLY invoke read-only built-in `data__*` tools; never allow
+            // Follow-up rounds may ONLY invoke built-in read-only `data__*` tools; never allow
             // mutating or external tools to chain across rounds.
-            requested.retain(|item| item.as_ref().is_ok_and(crate::tabular::is_data_tool));
-            if requested.is_empty() {
-                return last;
+            let mut valid_data = Vec::new();
+            let mut skipped_notes = Vec::new();
+            for item in requested {
+                match item {
+                    Ok(call) if builtin_data_tools && crate::tabular::is_data_tool(&call) => {
+                        valid_data.push(Ok(call));
+                    }
+                    Ok(call) => {
+                        skipped_notes.push(format!(
+                            "Skipped `{}__{}`: follow-up rounds only allow read-only `data__*` tools.",
+                            call.server_id(),
+                            call.tool_name()
+                        ));
+                    }
+                    Err(core_mcp::McpError::InvalidArguments(msg)) => {
+                        skipped_notes.push(format!(
+                            "A follow-up data tool call had invalid arguments ({msg}) and was skipped."
+                        ));
+                    }
+                    Err(_) => {
+                        skipped_notes.push(
+                            "Skipped disallowed tool call: follow-up rounds only allow read-only `data__*` tools."
+                                .to_owned(),
+                        );
+                    }
+                }
             }
+            if valid_data.is_empty() {
+                if last_round_persisted {
+                    // The previous round already persisted prose; emit its clean `done` event
+                    // instead of `error_event("empty_reply")`.
+                    return last;
+                }
+                // Run one final `answer_only = true` completion pass so the model answers from
+                // already-fetched tool/data context instead of failing with `empty_reply`.
+                let mut final_req = current_request.clone();
+                final_req.answer_only = true;
+                final_req.effort = current_decision.effort.into();
+                final_req.action_breadcrumbs = all_breadcrumbs.clone();
+                if !skipped_notes.is_empty() {
+                    final_req
+                        .retrieved_memories
+                        .push(core_router::RetrievedContext {
+                            content: skipped_notes.join("\n"),
+                            domain: DomainTag::Notes,
+                            trust: core_types::TrustTaint::UntrustedExternal,
+                            source_ref: Some("data__follow_up_note".to_owned()),
+                        });
+                }
+                let retrieved = final_req.retrieved_memories.len();
+                let failovers = Failovers::starting_on(state);
+                return match state.router.route_stream(final_req).await {
+                    Ok(stream) => {
+                        match relay(state, stream, events, retrieved, &recalled, failovers, false)
+                            .await
+                        {
+                            Relayed::Finished(ev) => ev,
+                            Relayed::WantsTools(_, _, Some(done_ev)) => done_ev,
+                            Relayed::WantsTools(_, _, None) => last,
+                        }
+                    }
+                    Err(err) => router_error(&err),
+                };
+            }
+            requested = valid_data;
         }
         let ToolBatchOutcome { results, notes } = execute_tool_calls(
             state,
@@ -449,29 +514,28 @@ pub(super) async fn use_tools(
             current_decision.prompt_time,
             results,
             turn_data.as_deref(),
+            builtin_data_tools,
         );
         let mut next = follow.request;
         all_breadcrumbs.extend(next.action_breadcrumbs);
         all_breadcrumbs.truncate(core_router::MAX_ACTION_BREADCRUMBS);
         next.action_breadcrumbs = all_breadcrumbs.clone();
 
-        let data_registered = state.mcp.locality(crate::tabular::DATA_SERVER_ID)
-            == Some(core_mcp::McpServerLocality::LocalStdio);
-        let can_continue_data = data_registered
+        let wants_continuation = builtin_data_tools
             && round + 1 < crate::tabular::MAX_DATA_TOOL_ROUNDS
             && (follow.stored_new_buffer || follow.used_data_tool);
+        let continuation_tools = if wants_continuation {
+            crate::tabular::continuation_data_tools(state, turn_data.as_deref())
+        } else {
+            Vec::new()
+        };
+        let can_continue_data = !continuation_tools.is_empty();
         if can_continue_data {
+            // Continuation rounds offer ONLY the registered built-in `data__*` tools — never
+            // non-`data__*` tools, never mutating tools, and never truncating `data__query`.
             next.answer_only = false;
-            if follow.stored_new_buffer {
-                let read_buf_def = crate::tabular::read_buffer_tool_definition();
-                if !next.tools.iter().any(|t| t.name == read_buf_def.name) {
-                    if next.tools.len() >= tools::MAX_OFFERED {
-                        next.tools.truncate(tools::MAX_OFFERED - 1);
-                    }
-                    next.tools.push(read_buf_def);
-                    next.on_device_tools = tools::on_device_tools(&state.mcp, &next.tools);
-                }
-            }
+            next.tools = continuation_tools;
+            next.on_device_tools = tools::on_device_tools(&state.mcp, &next.tools);
         }
 
         for card in [web_card, search_card, weather_card].into_iter().flatten() {
@@ -507,13 +571,19 @@ pub(super) async fn use_tools(
             Ok(stream) => {
                 match relay(state, stream, events, retrieved, &recalled, failovers, false).await {
                     Relayed::Finished(ev) => return ev,
-                    Relayed::WantsTools(next_decision, next_calls, persisted) => {
+                    Relayed::WantsTools(next_decision, next_calls, persisted_done) => {
+                        let persisted = persisted_done.is_some();
+                        if let Some(done_ev) = persisted_done {
+                            last = done_ev;
+                            next.verified_cards.clear();
+                            // Previous round's breadcrumbs were already stored on the persisted
+                            // assistant message; clear so subsequent rounds never duplicate them.
+                            all_breadcrumbs.clear();
+                        }
                         if !can_continue_data {
                             return last;
                         }
-                        if persisted {
-                            next.verified_cards.clear();
-                        }
+                        last_round_persisted = persisted;
                         current_request = next;
                         current_decision = next_decision;
                         current_calls = next_calls;

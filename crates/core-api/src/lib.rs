@@ -68,7 +68,7 @@ mod web_images;
 mod web_search;
 
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc, RwLock as StdRwLock,
 };
 
@@ -304,6 +304,9 @@ pub struct AppState {
     base_mcp_domains: Arc<std::collections::BTreeSet<core_types::DomainTag>>,
     /// Issue #106 (`ADR-070`): read-only startup/host metadata for `GET /api/v1/diagnostics/doctor`.
     doctor_context: Arc<diagnostics::DoctorContext>,
+    /// Issue #105 (`ADR-071`): `true` only when `start_data_tools` registered the built-in
+    /// `DataLocalTools` server (never set for a user-configured external MCP server named `data`).
+    builtin_data_tools: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -431,6 +434,7 @@ impl AppState {
             intent,
             base_mcp_domains,
             doctor_context,
+            builtin_data_tools: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -790,6 +794,16 @@ impl AppState {
     /// The host to register MCP servers with.
     pub fn mcp(&self) -> &McpHost {
         &self.mcp
+    }
+
+    /// Issue #105 (`ADR-071`): whether the built-in local `data` MCP server (`DataLocalTools`)
+    /// is registered on this daemon.
+    pub(crate) fn has_builtin_data_tools(&self) -> bool {
+        self.builtin_data_tools.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_builtin_data_tools(&self, enabled: bool) {
+        self.builtin_data_tools.store(enabled, Ordering::SeqCst);
     }
 
     /// Issue #112: recomputes `OsTopology.mcp_tool_domains` from the `config.toml` base domains

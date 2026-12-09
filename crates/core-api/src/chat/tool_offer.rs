@@ -617,12 +617,7 @@ fn data_tools_offered(
     body: &ChatRequest,
     request: &RouteRequest,
 ) -> Vec<ToolDefinition> {
-    if body.target == RouteTarget::ForceCloud {
-        return Vec::new();
-    }
-    if state.mcp.locality(crate::tabular::DATA_SERVER_ID)
-        != Some(core_mcp::McpServerLocality::LocalStdio)
-    {
+    if body.target == RouteTarget::ForceCloud || !state.has_builtin_data_tools() {
         return Vec::new();
     }
     let has_tabular = request

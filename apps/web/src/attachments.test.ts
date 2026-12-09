@@ -20,6 +20,7 @@ import {
   MAX_ATTACHMENTS,
   MAX_IMAGE_BYTES,
   MAX_PDF_BYTES,
+  MAX_TABULAR_BYTES,
   MAX_TEXT_BYTES,
   MAX_TOTAL_BYTES,
   MAX_WAV_BYTES,
@@ -126,6 +127,60 @@ describe("routeFile", () => {
       (routeFile(fake("a.txt", "text/plain", MAX_TEXT_BYTES + 1)) as { reason: string }).reason,
       /at most 256 KiB/,
     );
+  });
+
+  it("supports tabular CSV, TSV and JSONL/NDJSON up to 8 MiB while capping .txt at 256 KiB (Issue #105)", () => {
+    const threeHundredKib = 300 * 1024;
+    // 300 KiB CSV accepted (up to 8 MiB); > 8 MiB rejected.
+    assert.deepEqual(routeFile(fake("expenses.csv", "text/csv", threeHundredKib)), {
+      route: "attach",
+      kind: "text",
+      mime: "text/csv",
+    });
+    assert.equal(routeFile(fake("expenses.csv", "text/csv", MAX_TABULAR_BYTES)).route, "attach");
+    assert.match(
+      (routeFile(fake("expenses.csv", "text/csv", MAX_TABULAR_BYTES + 1)) as { reason: string })
+        .reason,
+      /at most 8 MiB/,
+    );
+
+    // 50 B JSONL & NDJSON accepted with empty type or standard NDJSON/JSONL MIME types.
+    for (const [name, mime] of [
+      ["events.jsonl", ""],
+      ["events.ndjson", ""],
+      ["events.jsonl", "application/x-ndjson"],
+      ["events.jsonl", "application/jsonl"],
+      ["events.jsonl", "application/jsonlines"],
+      ["events.jsonl", "application/octet-stream"],
+    ] as const) {
+      assert.deepEqual(routeFile(fake(name, mime, 50)), {
+        route: "attach",
+        kind: "text",
+        mime: "application/x-ndjson",
+      });
+    }
+
+    // TSV preserves `text/tab-separated-values` (never rewritten to `text/csv`).
+    assert.deepEqual(routeFile(fake("report.tsv", "text/tab-separated-values", threeHundredKib)), {
+      route: "attach",
+      kind: "text",
+      mime: "text/tab-separated-values",
+    });
+    assert.deepEqual(routeFile(fake("report.tsv", "", threeHundredKib)), {
+      route: "attach",
+      kind: "text",
+      mime: "text/tab-separated-values",
+    });
+
+    // 300 KiB plain text is still rejected at 256 KiB.
+    const bigTxt = routeFile(fake("notes.txt", "text/plain", threeHundredKib));
+    assert.equal(bigTxt.route, "reject");
+    assert.match((bigTxt as { reason: string }).reason, /at most 256 KiB/);
+
+    // File picker `accept` includes .jsonl and .ndjson.
+    const attachmentsSource = source("./views/chat/Attachments.tsx");
+    assert.match(attachmentsSource, /\.jsonl,\.ndjson/);
+    assert.match(attachmentsSource, /application\/x-ndjson/);
   });
 
   it("sends .wav memos to transcription, not into the chat request", () => {
