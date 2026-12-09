@@ -180,7 +180,12 @@ pub(super) fn fts_token_expr(tok: &str) -> String {
         terms.push(format!("\"{legacy}\""));
     }
     if stem.len() >= salient::MIN_SALIENT_LEN && stem.bytes().all(|b| b.is_ascii_alphabetic()) {
-        terms.push(format!("\"{stem}\"*"));
+        // Emit bare `"stem"*` only when stemming actually shortened a longer word (`len >= 5`),
+        // avoiding short-word prefix over-matching (`car`→`card`, `tax`→`taxonomy`, `art`→`article`)
+        // since FTS5's `porter unicode61` tokenizer already covers regular inflections.
+        if stem != clean && stem.len() >= 5 {
+            terms.push(format!("\"{stem}\"*"));
+        }
         if let Some(y_base) = stem.strip_suffix('y') {
             if y_base.len() >= 2 {
                 terms.push(format!("\"{y_base}ie\"*"));
@@ -886,7 +891,7 @@ fn fts_hits(
                 sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
                 push_source_ref_prefix(&mut p, prefix);
             }
-            sql.push_str(" ORDER BY rank_score ASC");
+            sql.push_str(" ORDER BY rank_score ASC, m.updated_at DESC, m.id ASC");
             let limit = filter.limit.unwrap_or(20);
             sql.push_str(" LIMIT ?");
             p.push(Value::Integer(limit_to_i64(limit)));

@@ -313,11 +313,15 @@ const DOC_PREFIXES: &[&str] = &[
 /// is stripped).
 fn is_chunk_fragment(fragment: &str) -> bool {
     let lower = fragment.trim().to_ascii_lowercase();
-    lower.starts_with("chunk")
-        || lower.starts_with("page=")
-        || lower.starts_with("page-")
-        || lower.starts_with("page:")
-        || lower.starts_with("part")
+    for prefix in ["chunk", "page", "part"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches(['-', '_', '=', ':']);
+            if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Extracts a normalized document/chunk crowding key from one `source_ref` string (`ADR-065`).
