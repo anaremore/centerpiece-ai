@@ -623,4 +623,62 @@ mod tests {
         assert!(!sources.iter().any(|s| s.contains("secret-ssn")));
         assert!(!sources.iter().any(|s| s.contains("main.rs")));
     }
+
+    #[tokio::test]
+    async fn source_ref_prefixes_sql_boundary_prevents_sibling_starvation_at_limit_one() {
+        use crate::traits::{MemoryFilter, MemoryStore};
+
+        let store = test_store();
+        let older = Utc::now() - chrono::Duration::hours(2);
+        let newer = Utc::now();
+
+        let target_id = Uuid::new_v4();
+        store
+            .upsert_memory(&MemoryEntry {
+                id: target_id,
+                title: "Tax W2 summary".to_owned(),
+                content: "Quarterly tax filing details".to_owned(),
+                domain: DomainTag::Finance,
+                trust: TrustTaint::TrustedUser,
+                source_refs: vec!["drop_folder:tax:w2.pdf".to_owned()],
+                embedding: None,
+                created_at: older,
+                updated_at: older,
+            })
+            .await
+            .expect("upsert target");
+
+        for i in 0..5 {
+            store
+                .upsert_memory(&MemoryEntry {
+                    id: Uuid::new_v4(),
+                    title: format!("Tax W2 archive {i}"),
+                    content: "Quarterly tax filing details from archive".to_owned(),
+                    domain: DomainTag::Finance,
+                    trust: TrustTaint::TrustedUser,
+                    source_refs: vec![format!("drop_folder:tax-archive:old-{i}.pdf")],
+                    embedding: None,
+                    created_at: newer,
+                    updated_at: newer,
+                })
+                .await
+                .expect("upsert sibling");
+        }
+
+        let filter = MemoryFilter {
+            source_ref_prefixes: vec!["drop_folder:tax".to_owned()],
+            limit: Some(1),
+            ..Default::default()
+        };
+        let listed = store.list_memories(&filter).await.expect("list_memories");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, target_id);
+
+        let salient = store
+            .search_memories_salient("quarterly tax filing", &filter)
+            .await
+            .expect("search_memories_salient");
+        assert_eq!(salient.len(), 1);
+        assert_eq!(salient[0].entry.id, target_id);
+    }
 }
