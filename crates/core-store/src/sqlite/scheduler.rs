@@ -3,8 +3,8 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Utc};
 use core_types::{
-    DomainTag, JobAction, JobRun, JobRunOutcome, JobStatus, MisfirePolicy, ScheduledJob, TriggerSpec,
-    TrustTaint, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_YEAR,
+    DeliveryOutcome, DomainTag, JobAction, JobRun, JobRunOutcome, JobStatus, MisfirePolicy,
+    ScheduledJob, TriggerSpec, TrustTaint, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_YEAR,
 };
 use rusqlite::{params, Row};
 use uuid::Uuid;
@@ -19,7 +19,8 @@ use super::{fmt_ts, limit_to_i64, parse_domain, parse_ts, parse_uuid, SqliteStor
 const JOB_COLUMNS: &str = "id, name_enc, trigger_json, misfire_policy_json, action_enc,
         enabled, next_run_at, last_run_at, last_outcome_enc,
         allow_cloud, mutating_actions_require_approval, created_at, updated_at,
-        action_kind, created_trust, origin_domains, origin_local_only";
+        action_kind, created_trust, origin_domains, origin_local_only,
+        consecutive_failures";
 
 fn parse_trust(raw: &str) -> StoreResult<TrustTaint> {
     match raw {
@@ -86,6 +87,12 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
     let created_trust = parse_trust(&row.get::<_, String>(14)?)?;
     let origin_domains_raw: String = row.get(15)?;
     let origin_local_only = row.get::<_, i64>(16)? != 0;
+    let consecutive_failures_int: i64 = row.get(17)?;
+    let consecutive_failures = u32::try_from(consecutive_failures_int).map_err(|_| {
+        StoreError::InvalidData(format!(
+            "scheduled_jobs.consecutive_failures out of u32 range: {consecutive_failures_int}"
+        ))
+    })?;
     let origin_domains = parse_origin_domains(&origin_domains_raw)?;
 
     let allow_cloud = allow_cloud_int != 0;
@@ -149,6 +156,7 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
             next_run_at: next_run_at_str.as_deref().map(parse_ts).transpose()?,
             last_run_at: last_run_at_str.as_deref().map(parse_ts).transpose()?,
             last_outcome,
+            consecutive_failures,
         },
         allow_cloud,
         mutating_actions_require_approval,
@@ -170,6 +178,7 @@ fn read_job_run_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<JobRun> 
     let summary_enc: Option<Vec<u8>> = row.get(6)?;
     let error_enc: Option<Vec<u8>> = row.get(7)?;
     let approval_ids_json: String = row.get(8)?;
+    let delivery_outcome_str: Option<String> = row.get(9)?;
 
     let summary = match summary_enc {
         Some(blob) => Some(cipher.decrypt_str(
@@ -186,6 +195,11 @@ fn read_job_run_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<JobRun> 
         None => None,
     };
     let approval_ids: Vec<Uuid> = serde_json::from_str(&approval_ids_json)?;
+    let delivery_outcome = delivery_outcome_str
+        .as_deref()
+        .map(DeliveryOutcome::from_str)
+        .transpose()
+        .map_err(|err| StoreError::InvalidData(err.to_string()))?;
 
     Ok(JobRun {
         id: parse_uuid(&id_str)?,
@@ -198,6 +212,7 @@ fn read_job_run_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<JobRun> 
         summary,
         error,
         approval_ids,
+        delivery_outcome,
     })
 }
 
@@ -254,9 +269,10 @@ impl ScheduledJobStore for SqliteStore {
                     id, name_enc, trigger_json, misfire_policy_json, action_enc,
                     enabled, next_run_at, last_run_at, last_outcome_enc,
                     allow_cloud, mutating_actions_require_approval, created_at, updated_at,
-                    action_kind, created_trust, origin_domains, origin_local_only
+                    action_kind, created_trust, origin_domains, origin_local_only,
+                    consecutive_failures
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                     name_enc = excluded.name_enc,
                     trigger_json = excluded.trigger_json,
@@ -272,7 +288,8 @@ impl ScheduledJobStore for SqliteStore {
                     action_kind = excluded.action_kind,
                     created_trust = excluded.created_trust,
                     origin_domains = excluded.origin_domains,
-                    origin_local_only = excluded.origin_local_only",
+                    origin_local_only = excluded.origin_local_only,
+                    consecutive_failures = excluded.consecutive_failures",
                 params![
                     id_str,
                     name_enc,
@@ -291,6 +308,7 @@ impl ScheduledJobStore for SqliteStore {
                     job.created_trust.as_str(),
                     origin_domains,
                     i64::from(job.origin_local_only),
+                    i64::from(job.status.consecutive_failures),
                 ],
             )?;
             Ok(())
@@ -413,6 +431,7 @@ impl ScheduledJobStore for SqliteStore {
         id: Uuid,
         last_run_at: DateTime<Utc>,
         last_outcome: &str,
+        consecutive_failures: Option<u32>,
         updated_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
         let last_outcome = last_outcome.to_owned();
@@ -426,11 +445,13 @@ impl ScheduledJobStore for SqliteStore {
                 "UPDATE scheduled_jobs
                  SET last_run_at = ?1,
                      last_outcome_enc = ?2,
-                     updated_at = ?3
-                 WHERE id = ?4",
+                     consecutive_failures = COALESCE(?3, consecutive_failures),
+                     updated_at = ?4
+                 WHERE id = ?5",
                 params![
                     fmt_ts(last_run_at),
                     last_outcome_enc,
+                    consecutive_failures.map(i64::from),
                     fmt_ts(updated_at),
                     id_str,
                 ],
@@ -475,9 +496,9 @@ impl ScheduledJobStore for SqliteStore {
             conn.execute(
                 "INSERT INTO job_runs (
                     id, job_id, scheduled_for, started_at, finished_at,
-                    outcome, summary_enc, error_enc, approval_ids_json
+                    outcome, summary_enc, error_enc, approval_ids_json, delivery_outcome
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id_str,
                     job_id_str,
@@ -488,6 +509,7 @@ impl ScheduledJobStore for SqliteStore {
                     summary_enc,
                     error_enc,
                     approval_ids_json,
+                    run.delivery_outcome.map(DeliveryOutcome::as_str),
                 ],
             )?;
             Ok(())
@@ -512,7 +534,7 @@ impl ScheduledJobStore for SqliteStore {
         self.with_reader(move |conn, cipher| {
             let mut stmt = conn.prepare(
                 "SELECT id, job_id, scheduled_for, started_at, finished_at,
-                        outcome, summary_enc, error_enc, approval_ids_json
+                        outcome, summary_enc, error_enc, approval_ids_json, delivery_outcome
                  FROM job_runs
                  WHERE job_id = ?1
                  ORDER BY started_at DESC, scheduled_for DESC
@@ -795,6 +817,7 @@ mod tests {
                 summary: None,
                 error: None,
                 approval_ids: Vec::new(),
+                delivery_outcome: Some(DeliveryOutcome::Delivered),
             })
             .await
             .expect("run");

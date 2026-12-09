@@ -654,6 +654,19 @@ ALTER TABLE scheduled_jobs ADD COLUMN origin_local_only INTEGER NOT NULL DEFAULT
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_created ON scheduled_jobs(created_at);
 "#;
 
+/// Version 19 (Issue #101b): scheduler exponential error backoff (`consecutive_failures`),
+/// concise zero-PII `delivery_outcome` on `job_runs`, and `chat_threads.scheduled_job_id` so the
+/// scheduled-thread auto-reaper can prune old untouched briefing threads per job without touching
+/// regular user chats or any thread with a user follow-up.
+const MIGRATION_V19: &str = r#"
+ALTER TABLE scheduled_jobs ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0);
+ALTER TABLE job_runs ADD COLUMN delivery_outcome TEXT;
+ALTER TABLE chat_threads ADD COLUMN scheduled_job_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_chat_threads_scheduled_job
+    ON chat_threads(scheduled_job_id, created_at DESC, id DESC)
+    WHERE scheduled_job_id IS NOT NULL;
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -858,6 +871,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![18_i64, &now],
+        )?;
+    }
+    let has_v19: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 19)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v19 {
+        tx.execute_batch(MIGRATION_V19)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![19_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1700,5 +1725,61 @@ mod tests {
             (v18, kind, trust.as_str(), origin.as_str(), local_only),
             (1, None, "trusted_user", "", 0)
         );
+    }
+
+    /// Issue #101b: a version-18 database gains `scheduled_jobs.consecutive_failures` (default 0),
+    /// `job_runs.delivery_outcome` (NULL), and `chat_threads.scheduled_job_id` (NULL) once,
+    /// preserving all existing rows. Fails without V19 (no such column).
+    #[test]
+    fn version_18_database_gains_backoff_delivery_outcome_and_scheduled_thread_owner_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+            MIGRATION_V18,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, ''), (18, '');
+             INSERT INTO scheduled_jobs (id, name_enc, trigger_json, misfire_policy_json, action_enc, created_at, updated_at)
+                VALUES ('j1', x'00', '{}', '{}', x'00', '1', '1');
+             INSERT INTO job_runs (id, job_id, scheduled_for, started_at, finished_at, outcome)
+                VALUES ('r1', 'j1', '1', '1', '1', 'succeeded');
+             INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at)
+                VALUES ('t1', x'00', '[]', 'trusted_user', 0, '1', '1');",
+        )
+        .expect("v18 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let (v19, failures, delivery, owner): (i64, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM schema_migrations WHERE version = 19),
+                        (SELECT consecutive_failures FROM scheduled_jobs WHERE id = 'j1'),
+                        (SELECT delivery_outcome FROM job_runs WHERE id = 'r1'),
+                        (SELECT scheduled_job_id FROM chat_threads WHERE id = 't1')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("row");
+        assert_eq!((v19, failures, delivery, owner), (1, 0, None, None));
     }
 }

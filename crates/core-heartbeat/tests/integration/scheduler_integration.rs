@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use core_heartbeat::{
-    HeartbeatResult, JobExecutionContext, JobExecutionOutput, JobExecutor, ProposedMutation,
-    SchedulerEngine,
+    wall_clock_jitter_secs, HeartbeatResult, JobExecutionContext, JobExecutionOutput, JobExecutor,
+    ProposedMutation, SchedulerEngine,
 };
 use core_router::Clock;
 use core_store::{ApprovalFilter, ApprovalStore, ScheduledJobStore, SqliteStore, StoreKey};
@@ -89,6 +89,7 @@ impl JobExecutor for RecordingExecutor {
             summary: Some(format!("ran {}", job.name)),
             proposed_mutations,
             queued_approval_ids: Vec::new(),
+            delivery_outcome: None,
         })
     }
 }
@@ -164,9 +165,10 @@ async fn skip_if_stale_records_skipped_stale_and_advances_to_next_day_9am() {
         max_staleness_secs: 1800,
     };
     let scheduled = engine.schedule_job(job).await.expect("schedule");
+    let jitter = Duration::seconds(wall_clock_jitter_secs(scheduled.id) as i64);
     assert_eq!(
         scheduled.status.next_run_at,
-        Some(Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap())
+        Some(Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap() + jitter)
     );
 
     // Machine wakes at 2:00 PM UTC (5 hours late > 1800s max staleness)
@@ -186,7 +188,7 @@ async fn skip_if_stale_records_skipped_stale_and_advances_to_next_day_9am() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].outcome, JobRunOutcome::SkippedStale);
 
-    // Advances to next day 9:00 AM UTC
+    // Advances to next day 9:00 AM UTC (preserving deterministic per-job jitter)
     let updated = store
         .get_scheduled_job(scheduled.id)
         .await
@@ -195,7 +197,7 @@ async fn skip_if_stale_records_skipped_stale_and_advances_to_next_day_9am() {
     assert!(updated.status.enabled);
     assert_eq!(
         updated.status.next_run_at,
-        Some(Utc.with_ymd_and_hms(2026, 6, 2, 9, 0, 0).unwrap())
+        Some(Utc.with_ymd_and_hms(2026, 6, 2, 9, 0, 0).unwrap() + jitter)
     );
 }
 
@@ -267,14 +269,15 @@ async fn dst_transitions_america_chicago_preserve_local_0800_across_spring_and_f
         start,
     );
     let scheduled = engine.schedule_job(job).await.expect("schedule");
-    // 2026-03-07 08:00 CST (-06:00) = 14:00 UTC
+    let jitter = Duration::seconds(wall_clock_jitter_secs(scheduled.id) as i64);
+    // 2026-03-07 08:00 CST (-06:00) = 14:00 UTC (+ deterministic per-job jitter)
     assert_eq!(
         scheduled.status.next_run_at,
-        Some(Utc.with_ymd_and_hms(2026, 3, 7, 14, 0, 0).unwrap())
+        Some(Utc.with_ymd_and_hms(2026, 3, 7, 14, 0, 0).unwrap() + jitter)
     );
 
-    // Fire on 2026-03-07 08:00 CST -> next run MUST be 2026-03-08 08:00 CDT (-05:00) = 13:00 UTC
-    clock.set(Utc.with_ymd_and_hms(2026, 3, 7, 14, 0, 0).unwrap());
+    // Fire on 2026-03-07 08:00 CST -> next run MUST be 2026-03-08 08:00 CDT (-05:00) = 13:00 UTC (+ jitter)
+    clock.set(Utc.with_ymd_and_hms(2026, 3, 7, 14, 0, 0).unwrap() + jitter);
     let r1 = engine.tick().await.expect("spring tick 1");
     assert_eq!(r1.runs_recorded.len(), 1);
     let after_mar7 = store
@@ -284,14 +287,14 @@ async fn dst_transitions_america_chicago_preserve_local_0800_across_spring_and_f
         .expect("exists");
     assert_eq!(
         after_mar7.status.next_run_at,
-        Some(Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap())
+        Some(Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap() + jitter)
     );
 
-    // Jump to 2026-10-31 08:00 CDT (-05:00) = 13:00 UTC (day before US fall-back)
-    clock.set(Utc.with_ymd_and_hms(2026, 10, 31, 13, 0, 0).unwrap());
+    // Jump to 2026-10-31 08:00 CDT (-05:00) = 13:00 UTC (+ jitter) (day before US fall-back)
+    clock.set(Utc.with_ymd_and_hms(2026, 10, 31, 13, 0, 0).unwrap() + jitter);
     let r2 = engine.tick().await.expect("fall tick");
     assert_eq!(r2.runs_recorded.len(), 1);
-    // Next run MUST be 2026-11-01 08:00 CST (-06:00) = 14:00 UTC
+    // Next run MUST be 2026-11-01 08:00 CST (-06:00) = 14:00 UTC (+ jitter)
     let after_oct31 = store
         .get_scheduled_job(scheduled.id)
         .await
@@ -299,7 +302,7 @@ async fn dst_transitions_america_chicago_preserve_local_0800_across_spring_and_f
         .expect("exists");
     assert_eq!(
         after_oct31.status.next_run_at,
-        Some(Utc.with_ymd_and_hms(2026, 11, 1, 14, 0, 0).unwrap())
+        Some(Utc.with_ymd_and_hms(2026, 11, 1, 14, 0, 0).unwrap() + jitter)
     );
 }
 
@@ -534,6 +537,7 @@ async fn b1_user_disabling_and_revoking_cloud_mid_run_is_preserved() {
                     summary: Some("finished".to_owned()),
                     proposed_mutations: vec![],
                     queued_approval_ids: Vec::new(),
+                    delivery_outcome: None,
                 })
             }
         },
@@ -580,6 +584,7 @@ async fn b1_user_deleting_job_mid_run_never_reinserts_or_errors() {
                     summary: Some("ran before delete".to_owned()),
                     proposed_mutations: vec![],
                     queued_approval_ids: Vec::new(),
+                    delivery_outcome: None,
                 })
             }
         },
@@ -714,6 +719,7 @@ async fn b1_panicking_executor_fires_once_and_does_not_block_job2() {
                     summary: Some("healthy ok".to_owned()),
                     proposed_mutations: vec![],
                     queued_approval_ids: Vec::new(),
+                    delivery_outcome: None,
                 })
             }
         },
@@ -831,10 +837,17 @@ async fn sf2_corrupt_row_is_isolated_and_healthy_jobs_still_run() {
             id: Uuid,
             last_run_at: DateTime<Utc>,
             last_outcome: &str,
+            consecutive_failures: Option<u32>,
             updated_at: DateTime<Utc>,
         ) -> core_store::StoreResult<bool> {
             self.inner
-                .record_scheduled_job_outcome(id, last_run_at, last_outcome, updated_at)
+                .record_scheduled_job_outcome(
+                    id,
+                    last_run_at,
+                    last_outcome,
+                    consecutive_failures,
+                    updated_at,
+                )
                 .await
         }
         async fn record_job_run(&self, run: &core_types::JobRun) -> core_store::StoreResult<()> {
@@ -1233,6 +1246,7 @@ async fn n1_run_timeout_aborts_stuck_job_and_runs_healthy_job_behind_it() {
                 summary: Some("healthy completed".to_owned()),
                 proposed_mutations: vec![],
                 queued_approval_ids: Vec::new(),
+                delivery_outcome: None,
             })
         },
     });

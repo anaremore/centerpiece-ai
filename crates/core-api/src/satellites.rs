@@ -962,6 +962,7 @@ impl SatelliteBrain for StateBrain {
         request.target = RouteTarget::ForceLocal;
         request.surface = TurnSurface::QuickChat;
         request.max_tokens = Some(MAX_CHAT_TOKENS);
+        let _foreground_guard = self.state.router.begin_foreground_turn();
         let mut stream = self
             .state
             .router

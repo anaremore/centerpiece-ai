@@ -36,7 +36,7 @@ use super::{
     active_turns::{run_cancellable, ActiveTurns},
     reflex_turn::{not_connected_guide, run_guide_turn, run_reflex_turn},
     request::build_request_with,
-    stream::run_cancellable_turn,
+    stream::{run_cancellable_turn, TurnGuards},
     ChatRequest,
 };
 
@@ -127,6 +127,11 @@ pub async fn chat(
             return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
         }
     }
+    // Issue #101b: reserve the local GPU queue for the full lifetime of this interactive turn
+    // (spanning Stage 3 intent routing, Round 1, MCP tool calls, and Round 2) so background
+    // jobs never wedge Ollama between interactive tool rounds. Dropped on early return,
+    // consent_required, completion, cancel, or thread delete.
+    let foreground_guard = state.router.begin_foreground_turn();
     let (request, thread_updated_at) = match &body.consent_token {
         Some(token) => {
             if body.target == RouteTarget::ForceLocal {
@@ -212,7 +217,10 @@ pub async fn chat(
     };
     let guard = ActiveTurns::start(&state.turns, request.thread_id);
     tokio::spawn(run_cancellable_turn(
-        guard,
+        TurnGuards {
+            active: guard,
+            foreground: foreground_guard,
+        },
         state,
         request,
         asked,

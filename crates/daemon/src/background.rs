@@ -291,7 +291,12 @@ async fn run_due_jobs(state: AppState) {
     match state.scheduler().tick_with_idle(state.is_idle()).await {
         Ok(report) => {
             for run in &report.runs_recorded {
-                info!(job = %run.job_id, outcome = ?run.outcome, "scheduled job ran");
+                info!(
+                    job = %run.job_id,
+                    outcome = ?run.outcome,
+                    delivery_outcome = ?run.delivery_outcome,
+                    "scheduled job ran"
+                );
             }
             for (job, _) in &report.errors {
                 warn!(%job, "scheduled job had an error");

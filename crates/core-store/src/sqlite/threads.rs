@@ -507,6 +507,87 @@ impl ThreadStore for SqliteStore {
         })
         .await
     }
+
+    async fn create_scheduled_thread(&self, thread: &ChatThread, job_id: Uuid) -> StoreResult<()> {
+        let thread = thread.clone();
+        self.with_writer(move |conn, cipher| {
+            let id_str = thread.id.to_string();
+            let title_enc = cipher.encrypt_str(&thread_title_aad(&id_str), &thread.title)?;
+            let domains_json = serialize_domains(&thread.taint_domains)?;
+            conn.execute(
+                "INSERT INTO chat_threads
+                    (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                     archived_at, scheduled_job_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    id_str,
+                    title_enc,
+                    domains_json,
+                    thread.trust.as_str(),
+                    i64::from(thread.locked_local),
+                    fmt_ts(thread.created_at),
+                    fmt_ts(thread.updated_at),
+                    thread.archived_at.map(|at| at.timestamp_millis()),
+                    job_id.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn reap_scheduled_threads(
+        &self,
+        job_id: Uuid,
+        keep_newest: usize,
+    ) -> StoreResult<Vec<Uuid>> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let job_id_str = job_id.to_string();
+            let candidate_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT t.id
+                     FROM (
+                         SELECT id
+                         FROM chat_threads
+                         WHERE scheduled_job_id = ?1
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT -1 OFFSET ?2
+                     ) t
+                     WHERE (
+                         SELECT COUNT(*)
+                         FROM chat_messages m
+                         WHERE m.thread_id = t.id AND m.role = 'user'
+                     ) <= 1",
+                )?;
+                let rows = stmt.query_map(
+                    params![&job_id_str, limit_to_i64(keep_newest)],
+                    |row| row.get::<_, String>(0),
+                )?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut deleted = Vec::with_capacity(candidate_ids.len());
+            for id_str in candidate_ids {
+                let changed = tx.execute(
+                    "DELETE FROM chat_threads
+                     WHERE id = ?1
+                       AND scheduled_job_id = ?2
+                       AND (
+                           SELECT COUNT(*)
+                           FROM chat_messages
+                           WHERE thread_id = ?1 AND role = 'user'
+                       ) <= 1",
+                    params![&id_str, &job_id_str],
+                )?;
+                if changed > 0 {
+                    deleted.push(parse_uuid(&id_str)?);
+                }
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })
+        .await
+    }
 }
 
 /// The SQL condition of an archive filter on `column` (a `chat_threads.archived_at`).
@@ -705,6 +786,182 @@ impl MessageAad<'_> {
                 "chat_messages row has unknown aad_version {other}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod scheduled_reaper_tests {
+    use chrono::Duration;
+
+    use super::*;
+    use crate::StoreKey;
+
+    fn make_thread(title: &str, created_at: DateTime<Utc>) -> ChatThread {
+        ChatThread {
+            id: Uuid::new_v4(),
+            title: title.to_owned(),
+            taint_domains: BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: true,
+            created_at,
+            updated_at: created_at,
+            archived_at: None,
+        }
+    }
+
+    fn make_msg(thread_id: Uuid, role: ChatRole, content: &str, at: DateTime<Utc>) -> ChatMessage {
+        ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id,
+            role,
+            content: content.to_owned(),
+            domains: BTreeSet::from([DomainTag::Tasks]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: at,
+            cards: Vec::new(),
+            pinned_local: true,
+        }
+    }
+
+    /// Issue #101b (fail-without-fix): `reap_scheduled_threads(job_id, 14)` deletes untouched
+    /// scheduled threads beyond the newest 14 per job, strictly skipping any thread where the
+    /// user sent a follow-up message (>= 2 `user` messages), and never touching other jobs'
+    /// threads or regular user chats.
+    #[tokio::test]
+    async fn reap_scheduled_threads_keeps_newest_14_and_never_deletes_user_replied_threads() {
+        let store =
+            SqliteStore::open_in_memory(StoreKey::from_bytes([19; 32])).expect("in-memory store");
+        let job_a = Uuid::new_v4();
+        let job_b = Uuid::new_v4();
+        let base = Utc::now() - Duration::days(30);
+
+        // Regular non-scheduled user chat: must NEVER be reaped.
+        let regular_thread = make_thread("Regular chat", base);
+        store.create_thread(&regular_thread).await.expect("regular");
+        store
+            .append_message(&make_msg(
+                regular_thread.id,
+                ChatRole::User,
+                "hello",
+                base,
+            ))
+            .await
+            .expect("msg");
+
+        // 20 scheduled RunPrompt threads for job_a (t[0] oldest .. t[19] newest).
+        let mut job_a_threads = Vec::new();
+        for i in 0..20_i64 {
+            let at = base + Duration::days(i);
+            let t = make_thread(&format!("Briefing day {i}"), at);
+            store
+                .create_scheduled_thread(&t, job_a)
+                .await
+                .expect("scheduled thread");
+            // Initial scheduled prompt (1 user message) + assistant briefing reply.
+            store
+                .append_message(&make_msg(t.id, ChatRole::User, "Daily briefing prompt", at))
+                .await
+                .expect("prompt");
+            store
+                .append_message(&make_msg(
+                    t.id,
+                    ChatRole::Assistant,
+                    "Here is your briefing",
+                    at + Duration::seconds(2),
+                ))
+                .await
+                .expect("reply");
+            job_a_threads.push(t.id);
+        }
+
+        // User sends a follow-up message in two OLD threads beyond the newest 14: t[0] and t[3].
+        for &replied_id in &[job_a_threads[0], job_a_threads[3]] {
+            store
+                .append_message(&make_msg(
+                    replied_id,
+                    ChatRole::User,
+                    "Follow-up question from user",
+                    base + Duration::days(25),
+                ))
+                .await
+                .expect("follow-up");
+        }
+
+        // 3 scheduled threads for a different job (job_b): must NEVER be touched when reaping job_a.
+        let mut job_b_threads = Vec::new();
+        for i in 0..3_i64 {
+            let at = base + Duration::days(i);
+            let t = make_thread(&format!("Other job {i}"), at);
+            store
+                .create_scheduled_thread(&t, job_b)
+                .await
+                .expect("job_b thread");
+            store
+                .append_message(&make_msg(t.id, ChatRole::User, "Other prompt", at))
+                .await
+                .expect("prompt");
+            job_b_threads.push(t.id);
+        }
+
+        // Reap job_a with keep N = 14.
+        let deleted = store
+            .reap_scheduled_threads(job_a, 14)
+            .await
+            .expect("reap");
+
+        // Old threads beyond newest 14 are indices 0..6:
+        // - indices 0 and 3 have user follow-ups -> MUST BE KEPT
+        // - indices 1, 2, 4, 5 are untouched -> MUST BE DELETED
+        let expected_deleted: BTreeSet<Uuid> = [
+            job_a_threads[1],
+            job_a_threads[2],
+            job_a_threads[4],
+            job_a_threads[5],
+        ]
+        .into_iter()
+        .collect();
+        let actual_deleted: BTreeSet<Uuid> = deleted.into_iter().collect();
+        assert_eq!(actual_deleted, expected_deleted);
+
+        // Verify newest 14 (indices 6..20) and the 2 user-replied old threads (0, 3) all exist.
+        for (idx, &tid) in job_a_threads.iter().enumerate() {
+            let exists = store.get_thread(tid).await.expect("get").is_some();
+            let should_exist = idx >= 6 || idx == 0 || idx == 3;
+            assert_eq!(exists, should_exist, "thread index {idx} existence mismatch");
+        }
+
+        // Verify messages of user-replied threads are intact, and messages of deleted threads cascaded.
+        assert_eq!(
+            store
+                .list_messages(job_a_threads[0], None)
+                .await
+                .expect("msgs")
+                .len(),
+            3
+        );
+        assert!(store
+            .list_messages(job_a_threads[1], None)
+            .await
+            .expect("msgs")
+            .is_empty());
+
+        // Verify regular user chat and job_b threads are completely untouched.
+        assert!(store
+            .get_thread(regular_thread.id)
+            .await
+            .expect("get")
+            .is_some());
+        for tid in job_b_threads {
+            assert!(store.get_thread(tid).await.expect("get").is_some());
+        }
+
+        // Reaping again is a clean idempotent no-op (never deletes user-replied threads even on repeat).
+        assert!(store
+            .reap_scheduled_threads(job_a, 14)
+            .await
+            .expect("reap again")
+            .is_empty());
     }
 }
 

@@ -513,6 +513,23 @@ pub trait ThreadStore: Send + Sync {
     /// thread's summary. Never locks the thread (Issue #38).
     async fn append_message(&self, message: &ChatMessage) -> StoreResult<()>;
     async fn list_messages(&self, thread_id: Uuid, limit: Option<usize>) -> StoreResult<Vec<ChatMessage>>;
+    /// Issue #101b: creates a thread tagged as owned by scheduled job `job_id` so the
+    /// scheduled-thread auto-reaper can prune old untouched briefing threads per job.
+    async fn create_scheduled_thread(&self, thread: &ChatThread, job_id: Uuid) -> StoreResult<()> {
+        let _ = job_id;
+        self.create_thread(thread).await
+    }
+    /// Issue #101b: deletes untouched scheduled threads owned by `job_id` beyond the newest
+    /// `keep_newest` threads (`created_at DESC, id DESC`), strictly skipping any thread where the
+    /// user has sent a follow-up message (more than one `user` message). Returns deleted thread IDs.
+    async fn reap_scheduled_threads(
+        &self,
+        job_id: Uuid,
+        keep_newest: usize,
+    ) -> StoreResult<Vec<Uuid>> {
+        let _ = (job_id, keep_newest);
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -867,13 +884,15 @@ pub trait ScheduledJobStore: Send + Sync {
         disable_after_claim: bool,
         updated_at: DateTime<Utc>,
     ) -> StoreResult<bool>;
-    /// Updates only `last_run_at`, `last_outcome_enc`, and `updated_at` for an existing job.
-    /// Returns `Ok(false)` without inserting if the job was deleted mid-run.
+    /// Updates only `last_run_at`, `last_outcome_enc`, `consecutive_failures` (when `Some`), and
+    /// `updated_at` for an existing job. Returns `Ok(false)` without inserting if the job was
+    /// deleted mid-run.
     async fn record_scheduled_job_outcome(
         &self,
         id: Uuid,
         last_run_at: DateTime<Utc>,
         last_outcome: &str,
+        consecutive_failures: Option<u32>,
         updated_at: DateTime<Utc>,
     ) -> StoreResult<bool>;
     async fn record_job_run(&self, run: &JobRun) -> StoreResult<()>;
