@@ -22,6 +22,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 7. **#105 (`v1.0`, Tier A — Carbon Prior-Art Rank #5):** **Single-Binary Ephemeral Read-Only SQLite Tabular Engine (`data__inspect` / `data__query`)** — sandboxed in-memory `rusqlite` authorizer (`SELECT`-only, 2s deadline, `ForceLocal`, zero external binaries) for exact queries over attached CSV/TSV/JSONL spreadsheets.
 8. **#106 (`v1.0`, Tier B/C — Carbon Prior-Art Rank #2b):** **`centerpieced doctor [--json]` Security Self-Audit & Privacy Diagnostics Card** — read-only OS ACL, SQLCipher pragma, Ollama remote-tag, MCP integrity, and LAN TLS pin verification.
 9. **#107 (`v1.0`, Tier A + B — Carbon Prior-Art Rank #6):** **Taint-Scoped "Spaces"** — non-destructive project contexts with `VaultCipher`-encrypted `<= 400`-char brief, pinned drop-folder/repo sources, and a `DomainTag` policy floor pinning every turn in that Space `LocalOnly`.
+10. **#108 (`v0.9`–`v1.0` Voice Track — Pure-Rust ONNX Speed, Quality & Privacy Upgrades, inspired by Leon):**
+    - **#108a (Tier B, quick win):** Kokoro-82M multi-voice selector & speaking-rate control in `Settings → Models & Voice` (zero new model downloads) + optional high-prosody `Chatterbox ONNX` voice profile.
+    - **#108b (Tier B, speed win):** Streaming VAD-endpointed STT (Silero VAD auto-stop + chunked 16 kHz WebSocket audio streaming on desktop Quick Chat & mobile, cutting ~400–800 ms off voice turnaround).
+    - **#108c (Tier B, hands-free desktop):** Pure-Rust `openWakeWord` ONNX (`melspectrogram.onnx` + `embedding.onnx`) inside `core-voice` (`ort`, ~1% CPU, zero Python/cloud) for always-on desktop wake-word.
+    - **#108d (Tier A, room-mic privacy):** Local `ECAPA-TDNN` ONNX speaker verification in `core-voice` for ESP32-S3 room satellites — guests/TV audio stay restricted to `Public`/`SmartHome`, while the Owner's enrolled voiceprint unlocks personal vault domains.
 
 ---
 
