@@ -256,6 +256,9 @@ pub struct AppState {
     entities: Arc<chat::entities::VaultEntityIndex>,
     /// Issue #99 (`ADR-060`): Stage 3, the local intent router (loopback Ollama only).
     intent: Arc<dyn chat::intent::IntentClassifier>,
+    /// Issue #112: MCP tool domains configured before built-in servers (`personal`, paired `hue`,
+    /// connected `spotify`) register or disconnect live.
+    base_mcp_domains: Arc<std::collections::BTreeSet<core_types::DomainTag>>,
 }
 
 impl AppState {
@@ -312,6 +315,7 @@ impl AppState {
             ContradictionJudgeConfig::default(),
         ));
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+        let base_mcp_domains = Arc::new(router.os_topology().mcp_tool_domains);
         let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
         let google = Arc::new(GoogleOAuth::new(
             &store,
@@ -373,6 +377,7 @@ impl AppState {
             quota_probe: None,
             entities: Arc::default(),
             intent,
+            base_mcp_domains,
         }
     }
 
@@ -709,6 +714,38 @@ impl AppState {
     /// The host to register MCP servers with.
     pub fn mcp(&self) -> &McpHost {
         &self.mcp
+    }
+
+    /// Issue #112: recomputes `OsTopology.mcp_tool_domains` from the `config.toml` base domains
+    /// plus active built-in MCP servers (`personal`, paired `hue`, connected `spotify`), so Zone 1
+    /// topology reflects live tool availability instead of `Tool domains: none`.
+    pub(crate) fn refresh_mcp_tool_topology(&self) {
+        let mut domains = (*self.base_mcp_domains).clone();
+        if self.mcp.locality(os_tools::PERSONAL_SERVER_ID).is_some() {
+            if let Some(domain) = self.mcp.domain(os_tools::PERSONAL_SERVER_ID) {
+                domains.insert(domain);
+            }
+        }
+        if self.hue.has_bridges() && self.mcp.locality(hue_tools::HUE_SERVER_ID).is_some() {
+            if let Some(domain) = self.mcp.domain(hue_tools::HUE_SERVER_ID) {
+                domains.insert(domain);
+            }
+        }
+        if self
+            .spotify
+            .tools_registered
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .mcp
+                .locality(spotify_tools::SPOTIFY_SERVER_ID)
+                .is_some()
+        {
+            if let Some(domain) = self.mcp.domain(spotify_tools::SPOTIFY_SERVER_ID) {
+                domains.insert(domain);
+            }
+        }
+        self.router
+            .update_os_topology(|topology| topology.mcp_tool_domains = domains);
     }
 
     /// To be ticked by the daemon, like [`Self::scheduler`].

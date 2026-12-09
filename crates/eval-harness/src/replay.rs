@@ -856,6 +856,9 @@ pub fn score_case(case: &ReplayCase, recording: Recording) -> CaseResult {
                     "prefix stability {min:.4} below the required {required:.4}"
                 ));
             }
+            if required >= 1.0 && turns.iter().any(|t| !t.zone1_identical) {
+                failures.push("Zone 1 changed across turns".to_owned());
+            }
         }
         PrefixReport {
             turns,

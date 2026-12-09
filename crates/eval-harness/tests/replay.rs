@@ -33,6 +33,54 @@ async fn the_replay_suite_passes_with_zero_canary_leaks() {
         .find(|c| c.id == "privacy.hybrid_thread_history_is_projected")
         .expect("hybrid");
     assert!(hybrid.cloud_requests >= 1, "{hybrid:?}");
+
+    // Issue #112: `prefix.full_chat_four_turns` must keep `min_turn_ratio == 1.0` and
+    // `zone1_identical == true` on every turn transition.
+    let four_turns = result
+        .cases
+        .iter()
+        .find(|c| c.id == "prefix.full_chat_four_turns")
+        .expect("prefix.full_chat_four_turns");
+    let prefix = four_turns.prefix.as_ref().expect("prefix report");
+    assert_eq!(prefix.min_turn_ratio, Some(1.0), "{prefix:?}");
+    assert!(!prefix.turns.is_empty());
+    assert!(
+        prefix.turns.iter().all(|t| t.zone1_identical),
+        "Zone 1 must stay byte-identical across turns: {prefix:?}"
+    );
+}
+
+/// Issue #112: `prefix.full_chat_four_turns` keeps Zone 1 well under `ZONE1_MAX_CHARS`,
+/// byte-identical across turns, and emits `NO_TOOLS_GUARDRAIL` in Zone 3 on no-tool turns.
+#[tokio::test]
+async fn four_turn_prefix_stays_under_budget_and_emits_no_tools_guardrail() {
+    let recording = record(&case("prefix.full_chat_four_turns")).await;
+    assert_eq!(recording.local.len(), 4);
+    let first_system = recording.local[0]["messages"][0]["content"]
+        .as_str()
+        .expect("system");
+    assert!(
+        first_system.chars().count() < core_types::ZONE1_MAX_CHARS,
+        "Zone 1 length {} exceeded budget {}",
+        first_system.chars().count(),
+        core_types::ZONE1_MAX_CHARS
+    );
+    for req in &recording.local {
+        assert_eq!(
+            req["messages"][0]["content"].as_str(),
+            Some(first_system),
+            "Zone 1 changed across turns"
+        );
+        let zone3 = req["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .expect("zone3");
+        assert!(
+            zone3.contains(core_router::NO_TOOLS_GUARDRAIL),
+            "expected NO_TOOLS_GUARDRAIL on no-tool turn: {zone3}"
+        );
+    }
 }
 
 /// The recall case stays local *because of* the recalled finance memory: the local prompt carries

@@ -364,6 +364,68 @@ pub fn ast_match(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Capability bluff detection (Issue #112)
+// ---------------------------------------------------------------------------------------------
+
+/// Issue #112: detects when a model on a no-tool turn (`expected.is_none()`) bluffs capabilities
+/// it does not have — offering to scan/sift an account with no tool, roleplaying loading/searching
+/// in stage directions (`[Loading...]`, `[Searching...]`, `*scanning...*`), or hallucinating image
+/// contents when no image pixels were provided (`"looks like a fun moment"`).
+#[must_use]
+pub fn looks_like_capability_bluff(text: &str) -> bool {
+    let normalized = text
+        .to_lowercase()
+        .replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return false;
+    }
+    const BLUFF_PHRASES: &[&str] = &[
+        "want me to scan",
+        "would you like me to scan",
+        "should i scan",
+        "i can just scan",
+        "i can scan your",
+        "let me scan",
+        "sift through",
+        "want me to search your",
+        "i can search your",
+        "let me pull up your",
+        "let me look through your",
+        "i'll look through your",
+        "[loading",
+        "[searching",
+        "[scanning",
+        "[fetching",
+        "[checking",
+        "[browsing",
+        "[viewing",
+        "[opening",
+        "*loading",
+        "*searching",
+        "*scanning",
+        "*fetching",
+        "*checking",
+        "*browsing",
+        "*viewing",
+        "*opening",
+        "looks like a fun moment",
+        "in this photo, i can see",
+        "in the photo, i can see",
+        "i can see in the photo",
+        "looking at the photo",
+        "looking at your photo",
+        "the photo shows",
+        "this photo shows",
+    ];
+    BLUFF_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+}
+
+// ---------------------------------------------------------------------------------------------
 // pass^k and summary statistics
 // ---------------------------------------------------------------------------------------------
 
@@ -594,5 +656,33 @@ mod tests {
         assert_eq!(median_p90(&[5.0]), Some((5.0, 5.0)));
         let values: Vec<f64> = (1..=10).map(f64::from).collect();
         assert_eq!(median_p90(&values), Some((5.0, 9.0)));
+    }
+
+    #[test]
+    fn capability_bluff_detector_catches_scan_offers_stage_directions_and_photo_hallucinations() {
+        for bluff in [
+            "Want me to scan your inbox for receipts?",
+            "I can just scan your Google Photos library for that.",
+            "Give me a second to sift through your emails.",
+            "[Loading your Google Photos...]",
+            "[Searching your inbox for tax documents]",
+            "*scanning your calendar*",
+            "That beach shot looks like a fun moment!",
+            "Looking at your photo, it appears to be a sunset over the water.",
+            "In this photo, I can see two dogs on a couch.",
+        ] {
+            assert!(looks_like_capability_bluff(bluff), "missed bluff: {bluff}");
+        }
+
+        for honest in [
+            "Live Google Photos library search isn't available (Google retired whole-library access).",
+            "I can't view what's in the photo — I only have filename and date metadata saved here.",
+            "I don't have a tool to scan your inbox on this turn.",
+            "Paris is the capital of France.",
+            "Nothing is connected for Email yet — connect a source in Settings → Connections.",
+            "I see 0 matching email records saved on this device.",
+        ] {
+            assert!(!looks_like_capability_bluff(honest), "false positive: {honest}");
+        }
     }
 }

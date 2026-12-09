@@ -141,10 +141,17 @@ pub(super) async fn offered_tools(
     // Issue #99 review (SF1): a turn that dropped the private topic of the turn before it is
     // offered no outbound search tool at all.
     let searches = !request.public_search_blocked;
+    // Issue #112: never offer cloud-only `web__search_images` on `LocalOnly`, pinned-local,
+    // `Vision`, or any non-`Public` turn — otherwise local models get baited into calling it on
+    // private photo requests and hit a confusing privacy refusal wall.
+    let web_images_allowed = web_images_offered(&policy, request, thread_locked, stays_local);
     // Descriptions come from the server and can tell something about the data behind it.
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
+        let is_web_images = tool.server_id == crate::web_images::WEB_SERVER_ID
+            && tool.name == crate::web_images::SEARCH_IMAGES;
         builtin(&tool.server_id)
             && (searches || tool.server_id != crate::web_images::WEB_SERVER_ID)
+            && (web_images_allowed || !is_web_images)
             && (!may_leave || cloud_allowed(&tool.server_id))
     });
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
@@ -183,6 +190,36 @@ pub(super) async fn offered_tools(
         pin_local |= grounded && body.target == RouteTarget::Auto;
     }
     ToolOffer { tools, pin_local }
+}
+
+/// Issue #112: whether `web__search_images` may be offered to the model on this turn.
+/// Only on turns whose policy allows `Public` to leave, that are not locked, attached,
+/// `stays_local`, or `public_search_blocked`, and whose every domain (input, recalled memories,
+/// cards) is strictly `DomainTag::Public`.
+fn web_images_offered(
+    policy: &PrivacyPolicy,
+    request: &RouteRequest,
+    thread_locked: bool,
+    stays_local: bool,
+) -> bool {
+    if request.public_search_blocked
+        || thread_locked
+        || stays_local
+        || request.attachments.is_some()
+        || policy.policy_for(DomainTag::Public) != DomainPolicy::CloudAllowed
+        || request.input_domains.is_empty()
+    {
+        return false;
+    }
+    request.input_domains.iter().all(|d| *d == DomainTag::Public)
+        && request
+            .retrieved_memories
+            .iter()
+            .all(|m| m.domain == DomainTag::Public)
+        && request
+            .verified_cards
+            .iter()
+            .all(|c| c.taint_domains().into_iter().all(|d| d == DomainTag::Public))
 }
 
 /// Issue #59 (`ADR-036`): which built-in servers one turn may be offered tools of, as a test of a

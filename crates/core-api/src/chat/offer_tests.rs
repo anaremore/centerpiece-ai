@@ -954,3 +954,110 @@ async fn an_unconnected_turn_with_something_to_answer_from_still_runs_locally() 
     ask(json!({ "thread_id": thread, "message": "I'm trying to understand my blood test" })).await;
     hub.state.hue.shutdown().await;
 }
+
+/// Issue #112: `web__search_images` must NEVER be offered on `LocalOnly`, pinned-local, `Vision`,
+/// or any non-`Public` turn — otherwise local models get baited into calling it on private photo
+/// requests and hit a privacy refusal wall. Fails without the `web_images_offered` guard.
+#[tokio::test]
+async fn web_search_images_is_not_offered_on_vision_or_local_only_turns() {
+    let hub = cli_hub(false).await;
+    let prompt = "show the 1 photo we imported from google photos";
+
+    // Auto-classified as `Vision` (`("google", "photos")` bigram) -> never offered `web__search_images`.
+    let (auto_req, _) = build_request(&hub.state, &auto_body(prompt, false))
+        .await
+        .expect("auto request");
+    assert!(
+        auto_req.input_domains.contains(&DomainTag::Vision),
+        "{:?}",
+        auto_req.input_domains
+    );
+    assert!(
+        !names(&auto_req).contains(&"web__search_images"),
+        "web__search_images must not be offered on Vision turns: {:?}",
+        names(&auto_req)
+    );
+
+    // Explicit `Vision`, `Finance` (`LocalOnly`), and `Notes` (`AskBeforeCloud`, non-`Public`):
+    // none may be offered `web__search_images`.
+    for domain in ["vision", "finance", "notes"] {
+        let (req, _) = build_request(&hub.state, &body(prompt, &[domain], "force_local"))
+            .await
+            .expect("explicit domain request");
+        assert!(
+            !names(&req).contains(&"web__search_images"),
+            "{domain} must not be offered web__search_images: {:?}",
+            names(&req)
+        );
+    }
+
+    // Positive control: a strictly `Public` visual turn on `force_local` STILL gets `web__search_images`.
+    let (public_req, _) = build_request(
+        &hub.state,
+        &body("Show me photos of nudibranchs", &["public"], "force_local"),
+    )
+    .await
+    .expect("public request");
+    assert!(
+        names(&public_req).contains(&"web__search_images"),
+        "strictly Public visual turn should still offer web__search_images: {:?}",
+        names(&public_req)
+    );
+
+    hub.state.hue.shutdown().await;
+}
+
+/// Issue #112: a fresh personal `Vision` question on an empty vault is answered deterministically
+/// via `not_connected_guide` (`REFLEX_MODEL`, 0 LLM tokens, no cards event, no model woken),
+/// while a drafting negative control (`"draft an email..."`) still reaches the model.
+#[tokio::test]
+async fn cardless_vision_question_gets_reflex_guide_and_negative_control_passes_through() {
+    let hub = cli_hub(false).await;
+    let thread = fresh_thread(&hub.state).await;
+    let sse = chat_sse(
+        &hub.state,
+        json!({ "thread_id": thread, "message": "Show my Google Photos from last summer" }),
+    )
+    .await;
+    assert_eq!(event_names(&sse), ["start", "delta", "done"], "{sse}");
+    assert!(sse.contains("Settings → Connections → Google Photos"), "{sse}");
+    assert_eq!(hub.local.load(Ordering::SeqCst), 0, "local model must not wake");
+    assert_eq!(hub.cloud.load(Ordering::SeqCst), 0, "cloud model must not wake");
+
+    let stored = hub.state.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].model_used.as_deref(), Some(REFLEX_MODEL));
+    assert!(stored[1].cards.is_empty());
+    assert!(stored.iter().all(|m| m.pinned_local));
+
+    // Negative control: drafting request still reaches the model.
+    let draft_thread = fresh_thread(&hub.state).await;
+    let draft_sse = chat_sse(
+        &hub.state,
+        json!({
+            "thread_id": draft_thread,
+            "message": "Draft an email to my friend about our trip",
+            "target": "force_local",
+        }),
+    )
+    .await;
+    assert!(draft_sse.contains("local answer"), "{draft_sse}");
+    assert_eq!(hub.local.load(Ordering::SeqCst), 1);
+
+    hub.state.hue.shutdown().await;
+}
+
+/// Issue #112: built-in MCP servers (`personal`, paired `hue`, connected `spotify`) populate
+/// `OsTopology.mcp_tool_domains` on registration so Zone 1 isn't `Tool domains: none`.
+#[tokio::test]
+async fn builtin_mcp_servers_populate_os_topology_mcp_tool_domains() {
+    let hub = cli_hub(true).await;
+    // `cli_hub` called low-level `register_*_tools` directly; `start_personal_tools` and
+    // `refresh_mcp_tool_topology` are what the daemon runs. Verify live refresh updates topology.
+    hub.state.refresh_mcp_tool_topology();
+    let domains = hub.state.router.os_topology().mcp_tool_domains;
+    assert!(domains.contains(&DomainTag::Tasks), "{domains:?}");
+    assert!(domains.contains(&DomainTag::SmartHome), "{domains:?}");
+    assert!(domains.contains(&DomainTag::Media), "{domains:?}");
+    hub.state.hue.shutdown().await;
+}

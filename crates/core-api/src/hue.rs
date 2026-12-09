@@ -470,6 +470,7 @@ pub async fn start_hue_bridges(state: &AppState) -> StoreResult<()> {
             Err(reason) => warn!(%slug, reason, "a paired Hue bridge is not usable; left out"),
         }
     }
+    state.refresh_mcp_tool_topology();
     Ok(())
 }
 
@@ -616,6 +617,7 @@ pub async fn pair(
         ) {
             old.live.stop().await;
         }
+        state.refresh_mcp_tool_topology();
         audit(&state, actor, "hue_paired", &slug, Some(&bridge_id)).await?;
         info!(%slug, "Hue bridge paired");
         Ok(Json(json!({
@@ -694,6 +696,7 @@ pub async fn delete(
         if !existed && !stopped {
             return Err(ApiError::not_found("Hue bridge"));
         }
+        state.refresh_mcp_tool_topology();
         audit(&state, actor, "hue_disconnected", &slug, bridge_id.as_deref()).await?;
         info!(%slug, "Hue bridge disconnected");
         Ok(Json(json!({ "deleted": true, "slug": slug })))

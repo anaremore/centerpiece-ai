@@ -277,3 +277,71 @@ fn a_tasks_card_never_gets_the_guide() {
     });
     assert_eq!(guide_reply(&request, &[], GUIDE), None);
 }
+
+/// Issue #112: cardless personal domains (`Vision`, `Audio`, `Activity`) get deterministic plain
+/// guidance when nothing is in the vault yet, while drafting/advice negative controls, recalled
+/// memories, prior domain turns, and `ForceCloud` still pass through to the model.
+#[test]
+fn cardless_personal_domains_get_deterministic_guides_and_respect_negative_controls() {
+    // Vision: plain Google Photos explanation + Settings → Connections → Google Photos + local image attach.
+    let vision = turn("Find my vacation photos in Google Photos", &[DomainTag::Vision], Vec::new());
+    let reply = guide_reply(&vision, &[], GUIDE).expect("vision guide");
+    assert!(reply.contains("Settings → Connections → Google Photos"), "{reply}");
+    assert!(reply.contains("attach or paste an image"), "{reply}");
+    assert!(!reply.contains("Centerpiece"), "{reply}");
+
+    // Audio & Activity: plain local-device empty message.
+    let audio = turn("Check my voice memos", &[DomainTag::Audio], Vec::new());
+    let audio_reply = guide_reply(&audio, &[], GUIDE).expect("audio guide");
+    assert!(audio_reply.contains("audio recordings"), "{audio_reply}");
+
+    let activity = turn("Show my activity today", &[DomainTag::Activity], Vec::new());
+    let activity_reply = guide_reply(&activity, &[], GUIDE).expect("activity guide");
+    assert!(activity_reply.contains("activity records"), "{activity_reply}");
+
+    // Asking twice still gets the guide (a stored guide reply is not model content).
+    let asked = stored(ChatRole::User, "Find my vacation photos in Google Photos", DomainTag::Vision, None);
+    let guided = stored(ChatRole::Assistant, &reply, DomainTag::Vision, Some(GUIDE));
+    assert!(guide_reply(&vision, &[asked.clone(), guided], GUIDE).is_some());
+
+    // Negative controls: drafting / advice / general questions pass through.
+    for (message, domain) in [
+        ("Draft an email about my trip", DomainTag::Email),
+        ("Draft an email to my boss about my photos", DomainTag::Vision),
+        ("How do I take better photos?", DomainTag::Vision),
+        ("Write a caption for my vacation photo", DomainTag::Vision),
+        ("How can I improve my audio recordings?", DomainTag::Audio),
+        ("Help me plan my daily activity", DomainTag::Activity),
+        ("Show the 1 photo we imported from google photos", DomainTag::Vision),
+    ] {
+        let req = turn(message, &[domain], Vec::new());
+        assert_eq!(guide_reply(&req, &[], GUIDE), None, "should pass through: {message}");
+    }
+
+    // Recalled memory -> pass through to model.
+    let mut with_mem = vision.clone();
+    with_mem.retrieved_memories.push(RetrievedContext {
+        content: "IMG_0001.JPG (2026-07-04)".to_owned(),
+        domain: DomainTag::Vision,
+        trust: TrustTaint::UntrustedExternal,
+        source_ref: Some("google:photos:1".to_owned()),
+    });
+    assert_eq!(guide_reply(&with_mem, &[], GUIDE), None, "recalled vision memory");
+
+    // Prior model answer in the same domain -> pass through.
+    let answered = stored(ChatRole::Assistant, "Earlier photo note", DomainTag::Vision, Some("qwen3:8b"));
+    assert_eq!(guide_reply(&vision, &[asked, answered], GUIDE), None, "prior model turn");
+
+    // Mixed cardless + Public -> pass through.
+    let mixed = turn(
+        "Show my photos and explain cameras",
+        &[DomainTag::Vision, DomainTag::Public],
+        Vec::new(),
+    );
+    assert_eq!(guide_reply(&mixed, &[], GUIDE), None, "mixed with public");
+
+    // ForceCloud -> pass through.
+    let mut forced = vision;
+    forced.target = RouteTarget::ForceCloud;
+    assert_eq!(guide_reply(&forced, &[], GUIDE), None, "force cloud");
+}

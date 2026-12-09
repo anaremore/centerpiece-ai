@@ -261,7 +261,7 @@ pub(super) async fn not_connected_guide(
     state: &AppState,
     request: &RouteRequest,
 ) -> Result<Option<Guide>, ApiError> {
-    if request.verified_cards.is_empty() {
+    if !crate::not_connected::may_guide(request) {
         return Ok(None);
     }
     let thread = state
@@ -352,7 +352,9 @@ async fn guide_turn(
     if events.send(start).await.is_err() {
         return Ok(None);
     }
-    let _ = events.send(cards_event(&request.verified_cards)).await;
+    if !request.verified_cards.is_empty() {
+        let _ = events.send(cards_event(&request.verified_cards)).await;
+    }
     let user = ChatMessage {
         id: Uuid::new_v4(),
         thread_id: request.thread_id,

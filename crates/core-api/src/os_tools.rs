@@ -133,7 +133,10 @@ pub async fn start_personal_tools(state: &crate::AppState) {
         .with_embeddings(Arc::clone(state.memory_embeddings()))
         .with_entities(Arc::clone(&state.entities));
     match register_personal_tools_with(&state.mcp, tools).await {
-        Ok(true) => tracing::info!("personal tools (tasks, notes, reminders) added"),
+        Ok(true) => {
+            state.refresh_mcp_tool_topology();
+            tracing::info!("personal tools (tasks, notes, reminders) added");
+        }
         Ok(false) => {}
         Err(err) => tracing::warn!(error = %err, "the personal tools could not be added"),
     }

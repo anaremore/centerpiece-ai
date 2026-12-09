@@ -117,6 +117,7 @@ pub async fn sync_spotify_tools(state: &AppState) {
     if !connected {
         if ours.swap(false, Ordering::SeqCst) {
             state.mcp.remove_server(SPOTIFY_SERVER_ID);
+            state.refresh_mcp_tool_topology();
             tracing::info!("Spotify tools removed");
         }
         return;
@@ -125,7 +126,10 @@ pub async fn sync_spotify_tools(state: &AppState) {
         return;
     }
     match register_spotify_tools(&state.mcp, state.spotify.api.clone(), Arc::clone(&state.store)).await {
-        Ok(true) => ours.store(true, Ordering::SeqCst),
+        Ok(true) => {
+            ours.store(true, Ordering::SeqCst);
+            state.refresh_mcp_tool_topology();
+        }
         Ok(false) => {}
         Err(err) => {
             tracing::warn!(error = %err, "the Spotify tools could not be added");

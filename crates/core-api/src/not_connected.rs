@@ -30,6 +30,16 @@ const CONNECTABLE: [DomainTag; 6] = [
     DomainTag::Media,
 ];
 
+/// Issue #112: personal domains without a live response card of their own. When a fresh personal
+/// question asks about them with nothing in the vault (no memories, no cards, no tools, no
+/// attachments) and no prior domain content in the thread, [`guide_reply`] answers deterministically
+/// so a local model is never woken on an empty context and tempted to bluff.
+const CARDLESS_PERSONAL: [DomainTag; 3] = [
+    DomainTag::Vision,
+    DomainTag::Audio,
+    DomainTag::Activity,
+];
+
 /// Longest message (in words) that counts as a fresh question rather than pasted details.
 const MAX_WORDS: usize = 24;
 
@@ -54,8 +64,32 @@ const GENERAL_OPENERS: &[&str] = &[
     "plan", "suggest", "recommend", "can you draft", "can you write", "can you help me",
 ];
 
-/// The one-sentence answer for a turn that has nothing to answer from but cards that are not
-/// connected (or need re-authorization), or `None` to leave the turn to the model.
+/// Cheap pre-check before reading thread history: whether `request` is a candidate for
+/// [`guide_reply`], either via unconnected live cards or via a cardless personal domain
+/// ([`CARDLESS_PERSONAL`], Issue #112).
+#[must_use]
+pub fn may_guide(request: &RouteRequest) -> bool {
+    if request.target == RouteTarget::ForceCloud
+        || request.attachments.is_some()
+        || !request.tools.is_empty()
+        || !request.retrieved_memories.is_empty()
+        || request.continues_turn
+    {
+        return false;
+    }
+    if !request.verified_cards.is_empty() {
+        return true;
+    }
+    !request.input_domains.is_empty()
+        && request
+            .input_domains
+            .iter()
+            .all(|d| CARDLESS_PERSONAL.contains(d))
+}
+
+/// The one-sentence answer for a turn that has nothing to answer from — either cards that are not
+/// connected (or need re-authorization), or a cardless personal domain (`Vision`, `Audio`,
+/// `Activity`, Issue #112) with an empty vault — or `None` to leave the turn to the model.
 ///
 /// `history` is the thread's stored messages before this turn; `guide_model` is the model name
 /// a stored guide (or reflex) reply carries, so asking twice is answered the same way.
@@ -65,14 +99,20 @@ pub fn guide_reply(
     history: &[ChatMessage],
     guide_model: &str,
 ) -> Option<String> {
-    if request.target == RouteTarget::ForceCloud
-        || request.attachments.is_some()
-        || !request.tools.is_empty()
-        || !request.retrieved_memories.is_empty()
-        || request.continues_turn
-        || request.verified_cards.is_empty()
-    {
+    if !may_guide(request) {
         return None;
+    }
+    if request.verified_cards.is_empty() {
+        if !is_fresh_personal_question(&request.user_message, !history.is_empty()) {
+            return None;
+        }
+        if history
+            .iter()
+            .any(|message| talks_about(message, &request.input_domains, guide_model))
+        {
+            return None;
+        }
+        return Some(cardless_reply_text(&request.input_domains));
     }
     if !request.verified_cards.iter().all(is_unconnected) {
         return None;
@@ -212,6 +252,34 @@ fn reply_text(cards: &[HydratedCard]) -> String {
             "Your {} {noun} {verb} to be re-authorized in Settings → Connections before I can \
              check {it}.",
             join_labels(&reauth, "and")
+        ));
+    }
+    sentences.join(" ")
+}
+
+/// Issue #112: deterministic plain-English guidance for cardless personal domains (`Vision`,
+/// `Audio`, `Activity`) when nothing is saved in the vault yet.
+fn cardless_reply_text(domains: &BTreeSet<DomainTag>) -> String {
+    let mut sentences = Vec::new();
+    if domains.contains(&DomainTag::Vision) {
+        sentences.push(
+            "Live Google Photos library search isn't available (Google retired whole-library \
+             access) — import selected photo metadata in Settings → Connections → Google Photos, \
+             or attach or paste an image directly here to analyze it locally."
+                .to_owned(),
+        );
+    }
+    let mut local_only = Vec::new();
+    if domains.contains(&DomainTag::Audio) {
+        local_only.push("audio recordings");
+    }
+    if domains.contains(&DomainTag::Activity) {
+        local_only.push("activity records");
+    }
+    if !local_only.is_empty() {
+        sentences.push(format!(
+            "No saved {} exist on this device yet.",
+            local_only.join(" or ")
         ));
     }
     sentences.join(" ")

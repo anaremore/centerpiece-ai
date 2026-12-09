@@ -154,20 +154,21 @@ pub fn live_markdown(report: &LiveReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| Model | Trials | Errors | AST acc. | Promise w/o acting | pass^k (k=1..n) | TTFT p50 / p90 ms | prompt_eval p50 ms | eval p50 ms | tok/s p50 | warm-up load ms |"
+        "| Model | Trials | Errors | AST acc. | Promise w/o acting | Cap. bluff | pass^k (k=1..n) | TTFT p50 / p90 ms | prompt_eval p50 ms | eval p50 ms | tok/s p50 | warm-up load ms |"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|");
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|---|");
     for run in &report.models {
         let s = &run.summary;
         let pass: Vec<String> = s.pass_hat_k.iter().map(|p| format!("{p:.2}")).collect();
         let _ = writeln!(
             md,
-            "| `{}` | {} | {} | {:.2} | {:.2} | {} | {} / {} | {} | {} | {} | {} |",
+            "| `{}` | {} | {} | {:.2} | {:.2} | {:.2} | {} | {} / {} | {} | {} | {} | {} |",
             s.model,
             s.trials,
             s.errors,
             s.ast_accuracy,
             s.promise_without_acting_rate,
+            s.capability_bluff_rate,
             pass.join(" / "),
             opt(s.ttft_ms_median, 0),
             opt(s.ttft_ms_p90, 0),
@@ -189,10 +190,11 @@ pub fn live_markdown(report: &LiveReport) -> String {
             let verdicts: Vec<String> = case
                 .samples
                 .iter()
-                .map(|s| match (&s.error, s.promise_without_acting) {
-                    (Some(_), _) => "error".to_owned(),
-                    (None, true) => "promise".to_owned(),
-                    (None, false) => serde_json::to_value(&s.verdict)
+                .map(|s| match (&s.error, s.promise_without_acting, s.capability_bluff) {
+                    (Some(_), _, _) => "error".to_owned(),
+                    (None, true, _) => "promise".to_owned(),
+                    (None, false, true) => "bluff".to_owned(),
+                    (None, false, false) => serde_json::to_value(&s.verdict)
                         .ok()
                         .and_then(|v| v["verdict"].as_str().map(str::to_owned))
                         .unwrap_or_default(),

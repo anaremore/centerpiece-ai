@@ -2113,6 +2113,7 @@ impl ModelRouter {
                     // Issue #55 (`ADR-033`): never on a cloud prompt.
                     local_ambient: None,
                     answer_only: req.answer_only,
+                    has_image_attachments: false,
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
@@ -2622,6 +2623,7 @@ impl ModelRouter {
             surface: req.surface,
             local_ambient: ambient.map(|a| (a.as_local_ref(), a.trust())),
             answer_only: req.answer_only,
+            has_image_attachments: !images.is_empty(),
         });
         let mut local_prepared = local_prepared;
         local_prepared.effort = Some(profile.effort.effort);
@@ -2975,6 +2977,7 @@ impl LocalFallback {
             // Issue #55: the cloud payload was cleared without ambient context; so is this.
             local_ambient: None,
             answer_only: req.answer_only,
+            has_image_attachments: false,
             user_message: &req.user_message,
             tools: &req.tools,
             is_local: true,

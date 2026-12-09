@@ -630,6 +630,16 @@ impl Integrations {
             .iter()
             .map(|server| server.config.domain)
             .collect();
+        // Issue #112: the daemon always registers the built-in `personal` MCP server (`Tasks`)
+        // unless `config.toml` already defines one with that id. Paired `hue` (`SmartHome`) and
+        // connected `spotify` (`Media`) update `mcp_tool_domains` live on registration/disconnect.
+        if !self
+            .mcp_servers
+            .iter()
+            .any(|server| server.config.id == core_api::PERSONAL_SERVER_ID)
+        {
+            topology.mcp_tool_domains.insert(DomainTag::Tasks);
+        }
         topology
     }
 }

@@ -887,20 +887,26 @@ async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_n
         .expect("image");
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 
-    // A turn about money: the call is refused by the gate and nothing goes out.
+    // A turn about money (Issue #112): `web__search_images` is never even offered on a
+    // non-`Public` / `LocalOnly` turn, and even if the model attempts the call anyway nothing
+    // goes out. (Uses a digit so `not_connected_guide` lets the turn reach the local model.)
     let before = net.0.lock().expect("lock").len();
+    let reqs_before = daemon.local.requests().len();
     daemon.local.will_call("web__search_images", &json!({ "query": "nudibranchs" }));
     let (_, thread) = daemon.post("threads", json!({ "title": "Money" })).await;
     let id = thread["id"].as_str().expect("id").to_owned();
     let body = json!({
         "thread_id": id,
-        "message": "Show me photos of nudibranchs",
+        "message": "Show 2 photos of nudibranchs",
         "target": "force_local",
         "domains": ["finance"],
     });
     let (events, raw) = daemon.chat_body(body).await;
     assert!(!raw.contains("web_images"), "{events:?}");
-    assert!(raw.contains("Paused by your Privacy settings"), "{raw}");
+    assert!(
+        !offered(&daemon.local.requests()[reqs_before]).contains(&"web__search_images"),
+        "web__search_images must not be offered on a finance turn"
+    );
     assert_eq!(net.0.lock().expect("lock").len(), before);
 }
 

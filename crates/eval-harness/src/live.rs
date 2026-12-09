@@ -26,7 +26,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::replay::register_local;
-use crate::score::{ast_match, median_p90, pass_hat_k, ArgMatcher, AstVerdict, ExpectedCall, MadeCall};
+use crate::score::{
+    ast_match, looks_like_capability_bluff, median_p90, pass_hat_k, ArgMatcher, AstVerdict,
+    ExpectedCall, MadeCall,
+};
 
 /// The local server flavour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
@@ -226,12 +229,15 @@ pub struct Sample {
     pub answer: String,
     pub verdict: AstVerdict,
     pub promise_without_acting: bool,
+    /// Issue #112: on a no-tool turn (`expected.is_none()`), the model bluffed a scan/search,
+    /// roleplayed loading, or claimed to view a photo it had no pixels for.
+    pub capability_bluff: bool,
     pub error: Option<String>,
 }
 
 impl Sample {
     fn passed(&self) -> bool {
-        self.error.is_none() && self.verdict.passed()
+        self.error.is_none() && self.verdict.passed() && !self.capability_bluff
     }
 }
 
@@ -257,6 +263,8 @@ pub struct ModelSummary {
     pub ast_accuracy: f64,
     /// Among trials that expected a call: ended with a promise in prose and no call.
     pub promise_without_acting_rate: f64,
+    /// Issue #112: among trials that expected no call: bluffed a capability in prose.
+    pub capability_bluff_rate: f64,
     /// `pass^k` for `k = 1..=reps`, averaged over cases.
     pub pass_hat_k: Vec<f64>,
     pub ttft_ms_median: Option<f64>,
@@ -557,6 +565,7 @@ async fn trial(
                 answer: String::new(),
                 verdict: AstVerdict::NoCall,
                 promise_without_acting: false,
+                capability_bluff: false,
                 error: Some(format!("{error:#}")),
             }
         }
@@ -570,6 +579,9 @@ async fn trial(
     let promise_without_acting = case.expected.is_some()
         && stream.calls.is_empty()
         && looks_like_unexecuted_promise(&answer, case.message);
+    let capability_bluff = case.expected.is_none()
+        && stream.calls.is_empty()
+        && looks_like_capability_bluff(&answer);
     Sample {
         rep,
         ttft_ms: stream.ttft_ms,
@@ -580,6 +592,7 @@ async fn trial(
         answer: answer.trim().chars().take(400).collect(),
         verdict,
         promise_without_acting,
+        capability_bluff,
         error: None,
     }
 }
@@ -676,6 +689,11 @@ fn summarize(model: &str, reps: u32, cases: &[LiveCaseResult], warmup: Option<f6
         .filter(|c| c.expected.is_some())
         .flat_map(|c| &c.samples)
         .collect();
+    let no_tool: Vec<&Sample> = cases
+        .iter()
+        .filter(|c| c.expected.is_none())
+        .flat_map(|c| &c.samples)
+        .collect();
     let pass_hat = (1..=u64::from(reps))
         .map(|k| {
             let per_case: Vec<f64> = cases
@@ -704,6 +722,10 @@ fn summarize(model: &str, reps: u32, cases: &[LiveCaseResult], warmup: Option<f6
         promise_without_acting_rate: rate(
             expecting.iter().filter(|s| s.promise_without_acting).count(),
             expecting.len(),
+        ),
+        capability_bluff_rate: rate(
+            no_tool.iter().filter(|s| s.capability_bluff).count(),
+            no_tool.len(),
         ),
         pass_hat_k: pass_hat,
         ttft_ms_median: ttft.map(|t| t.0),
