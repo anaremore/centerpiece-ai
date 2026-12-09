@@ -900,6 +900,16 @@ pub struct ScheduledJob {
     /// every tool call it makes waits for a fresh approval. Defaults to untrusted (fail closed).
     #[serde(default = "untrusted")]
     pub created_trust: TrustTaint,
+    /// Issue #101 review (B1/B2): the privacy domains of the turn that created the schedule
+    /// (after the ambient release of `ADR-038`). A scheduled tool call is tainted with them, so a
+    /// call made from a `health` turn can never carry its arguments to a remote server; a reminder
+    /// is stored under the strictest of them. Empty for a schedule the owner wrote in the app.
+    #[serde(default)]
+    pub origin_domains: BTreeSet<DomainTag>,
+    /// Issue #101 review (B1): the creating turn was locked to this device (a `locked_local`
+    /// thread, or a turn that saw `LocalOnly` data). Its scheduled tool calls stay local too.
+    #[serde(default)]
+    pub origin_local_only: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -933,6 +943,8 @@ impl ScheduledJob {
             allow_cloud: false,
             mutating_actions_require_approval: true,
             created_trust: TrustTaint::UntrustedExternal,
+            origin_domains: BTreeSet::new(),
+            origin_local_only: false,
             created_at: now,
             updated_at: now,
         }
@@ -954,6 +966,8 @@ impl fmt::Debug for ScheduledJob {
                 &self.mutating_actions_require_approval,
             )
             .field("created_trust", &self.created_trust)
+            .field("origin_domains", &self.origin_domains)
+            .field("origin_local_only", &self.origin_local_only)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()

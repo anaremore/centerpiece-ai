@@ -954,3 +954,35 @@ async fn an_unconnected_turn_with_something_to_answer_from_still_runs_locally() 
     ask(json!({ "thread_id": thread, "message": "I'm trying to understand my blood test" })).await;
     hub.state.hue.shutdown().await;
 }
+
+/// Issue #101 review SF1 (fails without the fix): a `public` question that merely says "every"
+/// is offered no `schedules__*` tool (which would keep it off a cloud that cannot use tools),
+/// while a turn that asks for a cadence is.
+#[tokio::test]
+async fn a_bare_every_is_offered_no_schedule_tools() {
+    let state = state().await;
+    assert!(crate::start_schedule_tools(&state).await);
+    let schedules = |request: &RouteRequest| {
+        names(request)
+            .iter()
+            .filter(|t| t.starts_with("schedules__"))
+            .map(|t| (*t).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for message in [
+        "Write a Python loop that prints every item in a list",
+        "Does every planet have a moon?",
+    ] {
+        let (request, _) = build_request(&state, &body(message, &[], "force_local"))
+            .await
+            .expect("request");
+        assert!(schedules(&request).is_empty(), "{message}: {:?}", names(&request));
+    }
+    let (request, _) = build_request(
+        &state,
+        &body("every night at 10 remind me to stretch", &[], "force_local"),
+    )
+    .await
+    .expect("request");
+    assert!(!schedules(&request).is_empty(), "{:?}", names(&request));
+}

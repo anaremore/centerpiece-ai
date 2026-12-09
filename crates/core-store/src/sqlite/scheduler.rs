@@ -3,7 +3,7 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Utc};
 use core_types::{
-    JobAction, JobRun, JobRunOutcome, JobStatus, MisfirePolicy, ScheduledJob, TriggerSpec,
+    DomainTag, JobAction, JobRun, JobRunOutcome, JobStatus, MisfirePolicy, ScheduledJob, TriggerSpec,
     TrustTaint, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_YEAR,
 };
 use rusqlite::{params, Row};
@@ -13,13 +13,13 @@ use crate::crypto::VaultCipher;
 use crate::error::{StoreError, StoreResult};
 use crate::traits::ScheduledJobStore;
 
-use super::{fmt_ts, limit_to_i64, parse_ts, parse_uuid, SqliteStore};
+use super::{fmt_ts, limit_to_i64, parse_domain, parse_ts, parse_uuid, SqliteStore};
 
 /// The columns `read_scheduled_job_row` reads, in its order.
 const JOB_COLUMNS: &str = "id, name_enc, trigger_json, misfire_policy_json, action_enc,
         enabled, next_run_at, last_run_at, last_outcome_enc,
         allow_cloud, mutating_actions_require_approval, created_at, updated_at,
-        action_kind, created_trust";
+        action_kind, created_trust, origin_domains, origin_local_only";
 
 fn parse_trust(raw: &str) -> StoreResult<TrustTaint> {
     match raw {
@@ -31,19 +31,39 @@ fn parse_trust(raw: &str) -> StoreResult<TrustTaint> {
     }
 }
 
+/// `scheduled_jobs.origin_domains`: the domains' names in their canonical order, comma-separated
+/// (empty for none). Also what [`payload_aad`] binds.
+fn origin_domains_column(job: &ScheduledJob) -> String {
+    job.origin_domains
+        .iter()
+        .map(|domain| domain.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_origin_domains(raw: &str) -> StoreResult<std::collections::BTreeSet<DomainTag>> {
+    raw.split(',')
+        .filter(|name| !name.is_empty())
+        .map(parse_domain)
+        .collect()
+}
+
 /// Issue #101 (`ADR-062`): the AAD of `action_enc` for every row written since schema v18. It
 /// binds the sealed payload (prompt, message, tool arguments) to its row id, its action kind, the
-/// trust it was created with and the two unattended safety flags, so swapping a payload between
-/// rows, relabelling its kind or raising its trust in the plaintext columns fails the AEAD open.
+/// trust it was created with, the privacy taint of the turn that created it (review B1) and the
+/// two unattended safety flags, so swapping a payload between rows, relabelling its kind, raising
+/// its trust or dropping its taint in the plaintext columns fails the AEAD open.
 fn payload_aad(
     id: &str,
     kind: &str,
     trust: TrustTaint,
+    origin_domains: &str,
+    origin_local_only: bool,
     allow_cloud: bool,
     mutating_actions_require_approval: bool,
 ) -> String {
     format!(
-        "scheduled_jobs:payload:{id}:{kind}:{}:{allow_cloud}:{mutating_actions_require_approval}",
+        "scheduled_jobs:payload:{id}:{kind}:{}:{origin_domains}:{origin_local_only}:{allow_cloud}:{mutating_actions_require_approval}",
         trust.as_str()
     )
 }
@@ -64,6 +84,9 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
     let updated_at_str: String = row.get(12)?;
     let action_kind: Option<String> = row.get(13)?;
     let created_trust = parse_trust(&row.get::<_, String>(14)?)?;
+    let origin_domains_raw: String = row.get(15)?;
+    let origin_local_only = row.get::<_, i64>(16)? != 0;
+    let origin_domains = parse_origin_domains(&origin_domains_raw)?;
 
     let allow_cloud = allow_cloud_int != 0;
     let mutating_actions_require_approval = require_approval_int != 0;
@@ -75,6 +98,8 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
                 &id_str,
                 kind,
                 created_trust,
+                &origin_domains_raw,
+                origin_local_only,
                 allow_cloud,
                 mutating_actions_require_approval,
             );
@@ -86,7 +111,7 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
             }
             action
         }
-        // A row from before schema v18, under its old AAD. It cannot hold an Issue #101 action:
+        // A row from before schema v18 (no origin taint can have been written for it), under its old AAD. It cannot hold an Issue #101 action:
         // those are only ever written under `payload_aad`.
         None => {
             let action_json = cipher.decrypt_str(
@@ -96,9 +121,9 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
                 &action_enc,
             )?;
             let action: JobAction = serde_json::from_str(&action_json)?;
-            if action.is_user_action() {
+            if action.is_user_action() || !origin_domains.is_empty() || origin_local_only {
                 return Err(StoreError::Integrity(format!(
-                    "scheduled job {id_str} has no kind but a scheduler action"
+                    "scheduled job {id_str} has no kind but a scheduler action or origin"
                 )));
             }
             action
@@ -128,6 +153,8 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
         allow_cloud,
         mutating_actions_require_approval,
         created_trust,
+        origin_domains,
+        origin_local_only,
         created_at: parse_ts(&created_at_str)?,
         updated_at: parse_ts(&updated_at_str)?,
     })
@@ -201,11 +228,14 @@ impl ScheduledJobStore for SqliteStore {
             let misfire_policy_json = serde_json::to_string(&job.misfire_policy)?;
             let action_json = serde_json::to_string(&job.action)?;
             let action_kind = job.action.kind();
+            let origin_domains = origin_domains_column(&job);
             let action_enc = cipher.encrypt_str(
                 &payload_aad(
                     &id_str,
                     action_kind,
                     job.created_trust,
+                    &origin_domains,
+                    job.origin_local_only,
                     job.allow_cloud,
                     job.mutating_actions_require_approval,
                 ),
@@ -224,9 +254,9 @@ impl ScheduledJobStore for SqliteStore {
                     id, name_enc, trigger_json, misfire_policy_json, action_enc,
                     enabled, next_run_at, last_run_at, last_outcome_enc,
                     allow_cloud, mutating_actions_require_approval, created_at, updated_at,
-                    action_kind, created_trust
+                    action_kind, created_trust, origin_domains, origin_local_only
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(id) DO UPDATE SET
                     name_enc = excluded.name_enc,
                     trigger_json = excluded.trigger_json,
@@ -240,7 +270,9 @@ impl ScheduledJobStore for SqliteStore {
                     mutating_actions_require_approval = excluded.mutating_actions_require_approval,
                     updated_at = excluded.updated_at,
                     action_kind = excluded.action_kind,
-                    created_trust = excluded.created_trust",
+                    created_trust = excluded.created_trust,
+                    origin_domains = excluded.origin_domains,
+                    origin_local_only = excluded.origin_local_only",
                 params![
                     id_str,
                     name_enc,
@@ -257,6 +289,8 @@ impl ScheduledJobStore for SqliteStore {
                     fmt_ts(job.updated_at),
                     action_kind,
                     job.created_trust.as_str(),
+                    origin_domains,
+                    i64::from(job.origin_local_only),
                 ],
             )?;
             Ok(())
@@ -665,6 +699,26 @@ mod tests {
         )
         .await;
         assert!(store.get_scheduled_job(untrusted.id).await.is_err());
+
+        // 2b. Drop the creating turn's taint (review B1): clear its domains, or its local lock.
+        let mut tainted = job(invoke_tool(), TrustTaint::TrustedUser);
+        tainted.origin_domains = [DomainTag::Health, DomainTag::Tasks].into();
+        tainted.origin_local_only = true;
+        store.upsert_scheduled_job(&tainted).await.expect("upsert");
+        assert_eq!(
+            store.get_scheduled_job(tainted.id).await.expect("get"),
+            Some(tainted.clone()),
+            "the taint round-trips"
+        );
+        for sql in [
+            "UPDATE scheduled_jobs SET origin_domains = ?2 WHERE id = ?1",
+            "UPDATE scheduled_jobs SET origin_local_only = CAST(?2 AS INTEGER) WHERE id = ?1",
+        ] {
+            store.upsert_scheduled_job(&tainted).await.expect("restore");
+            let value = if sql.contains("origin_domains") { "tasks" } else { "0" };
+            exec(&store, sql, tainted.id.to_string(), value.to_owned()).await;
+            assert!(store.get_scheduled_job(tainted.id).await.is_err(), "{sql}");
+        }
 
         // 3. Relabel the kind, or clear it so the row would be read under the pre-v18 AAD.
         for kind in [Some("run_prompt"), None] {

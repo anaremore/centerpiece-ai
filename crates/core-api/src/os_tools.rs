@@ -579,14 +579,14 @@ const fn is_open(status: TaskStatus) -> bool {
 }
 
 /// Sensitivity-preserving provenance carried from `TaintedContext<McpToolCall>` into storage.
-struct CallOrigin<'a> {
-    trust: TrustTaint,
-    domains: &'a [DomainTag],
-    force_local_only: bool,
+pub(crate) struct CallOrigin<'a> {
+    pub(crate) trust: TrustTaint,
+    pub(crate) domains: &'a [DomainTag],
+    pub(crate) force_local_only: bool,
 }
 
 impl<'a> CallOrigin<'a> {
-    const fn untrusted_default() -> Self {
+    pub(crate) const fn untrusted_default() -> Self {
         Self {
             trust: TrustTaint::UntrustedExternal,
             domains: &[],
@@ -638,7 +638,7 @@ pub(crate) async fn with_ambient_scope<F: std::future::Future>(
 
 /// The domains and local lock a personal tool stores `call` with: the call's own, less what only
 /// its turn's ambient context brought in ([`AmbientScope`]).
-fn storage_origin(call: &TaintedContext<McpToolCall>) -> (Vec<DomainTag>, bool) {
+pub(crate) fn storage_origin(call: &TaintedContext<McpToolCall>) -> (Vec<DomainTag>, bool) {
     let scope = AMBIENT_SCOPE
         .try_with(Clone::clone)
         .ok()
@@ -659,7 +659,10 @@ fn storage_origin(call: &TaintedContext<McpToolCall>) -> (Vec<DomainTag>, bool) 
 
 /// Strictest-first domain selection so `LocalOnly` data (e.g. `Health`, `Finance`, `Audio`)
 /// can never silently downgrade to `Tasks` or `Notes` (`AskBeforeCloud`).
-fn storage_domain(default: DomainTag, origin: &CallOrigin<'_>) -> Result<DomainTag, String> {
+pub(crate) fn storage_domain(
+    default: DomainTag,
+    origin: &CallOrigin<'_>,
+) -> Result<DomainTag, String> {
     const LOCAL_ONLY_PRIORITY: [DomainTag; 6] = [
         DomainTag::Health,
         DomainTag::Finance,
@@ -1005,7 +1008,7 @@ impl PersonalLocalTools {
             .map_err(|err| store_error(&err))?;
         self.record_creation();
         self.nudge_embeddings();
-        let notifies = self.schedule_reminder_notification(&task, at, origin.trust).await;
+        let notifies = self.schedule_reminder_notification(&task, at, origin).await;
         Ok(format!(
             "Reminder set for {}: {}.{}",
             day_and_time(at),
@@ -1015,13 +1018,14 @@ impl PersonalLocalTools {
     }
 
     /// Issue #101: the reminder's timed notification, a one-shot `Notify` bound to its task and
-    /// to the trust of the call. Returns whether it was scheduled; a failure leaves the task (the
-    /// overdue-tasks rule still raises it) and is logged without content.
+    /// to the trust and privacy taint of the call (review B2: its task's domain among them).
+    /// Returns whether it was scheduled; a failure leaves the task (the overdue-tasks rule still
+    /// raises it) and is logged without content.
     async fn schedule_reminder_notification(
         &self,
         task: &TaskItem,
         at: DateTime<Utc>,
-        trust: TrustTaint,
+        origin: &CallOrigin<'_>,
     ) -> bool {
         let Some(scheduler) = self.scheduler.as_ref().and_then(Weak::upgrade) else {
             return false;
@@ -1037,7 +1041,10 @@ impl PersonalLocalTools {
             Utc::now(),
         );
         job.misfire_policy = crate::schedule_tools::default_misfire_policy(&job.action);
-        job.created_trust = trust;
+        job.created_trust = origin.trust;
+        job.origin_domains = origin.domains.iter().copied().collect();
+        job.origin_domains.insert(task.domain);
+        job.origin_local_only = origin.force_local_only;
         match scheduler.schedule_job(job).await {
             Ok(_) => true,
             Err(err) => {

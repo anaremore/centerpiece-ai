@@ -638,16 +638,19 @@ CREATE INDEX IF NOT EXISTS idx_tasks_embedding_model ON tasks(embedding_model);
 
 /// Version 18 (Issue #101, ADR-062): the general-purpose wall-clock scheduler.
 ///
-/// `action_kind` (plaintext metadata, e.g. `notify`, `run_prompt`, `invoke_tool`) and
-/// `created_trust` (`trusted_user` / `untrusted_external`) are both bound into the AAD of
-/// `action_enc` for every row written from now on:
-/// `scheduled_jobs:payload:{id}:{kind}:{trust}:{allow_cloud}:{require_approval}`. A row from
+/// `action_kind` (plaintext metadata, e.g. `notify`, `run_prompt`, `invoke_tool`),
+/// `created_trust` (`trusted_user` / `untrusted_external`) and the creating turn's privacy taint
+/// (`origin_domains`, comma-separated domain names; `origin_local_only`) are all bound into the
+/// AAD of `action_enc` for every row written from now on:
+/// `scheduled_jobs:payload:{id}:{kind}:{trust}:{origin_domains}:{origin_local_only}:{allow_cloud}:{require_approval}`. A row from
 /// before this version keeps `action_kind = NULL` and its old AAD until it is next saved; such a
 /// row may only hold one of the pre-#101 actions. Existing rows were created by the owner (loopback
 /// REST or the daemon's own maintenance jobs), hence the `trusted_user` default.
 const MIGRATION_V18: &str = r#"
 ALTER TABLE scheduled_jobs ADD COLUMN action_kind TEXT;
 ALTER TABLE scheduled_jobs ADD COLUMN created_trust TEXT NOT NULL DEFAULT 'trusted_user';
+ALTER TABLE scheduled_jobs ADD COLUMN origin_domains TEXT NOT NULL DEFAULT '';
+ALTER TABLE scheduled_jobs ADD COLUMN origin_local_only INTEGER NOT NULL DEFAULT 0 CHECK (origin_local_only IN (0, 1));
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_created ON scheduled_jobs(created_at);
 "#;
 
@@ -1684,15 +1687,18 @@ mod tests {
         apply_migrations(&mut conn).expect("upgrade");
         apply_migrations(&mut conn).expect("reopen is a no-op");
 
-        let (v18, kind, trust): (i64, Option<String>, String) = conn
-            .query_row(
+        let (v18, kind, trust, origin, local_only): (i64, Option<String>, String, String, i64) =
+            conn.query_row(
                 "SELECT (SELECT count(*) FROM schema_migrations WHERE version = 18),
-                        action_kind, created_trust
+                        action_kind, created_trust, origin_domains, origin_local_only
                  FROM scheduled_jobs WHERE id = 'j1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .expect("row");
-        assert_eq!((v18, kind, trust.as_str()), (1, None, "trusted_user"));
+        assert_eq!(
+            (v18, kind, trust.as_str(), origin.as_str(), local_only),
+            (1, None, "trusted_user", "", 0)
+        );
     }
 }

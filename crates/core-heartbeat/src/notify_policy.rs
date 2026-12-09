@@ -47,6 +47,11 @@ pub const MIN_GAP_MINUTES: i64 = 30;
 /// it. What the notification says is unchanged (metadata only). No heartbeat rule has this id.
 pub const USER_REMINDER_RULE_ID: &str = "user_reminder";
 
+/// Issue #101 review (S3): the rule id of a reminder a schedule that is not the owner's own
+/// raised (one created by approving a proposal from untrusted content). It gets no exemption: it
+/// follows quiet hours, the daily cap, the fatigue guard and the user's choices like any rule.
+pub const SCHEDULED_REMINDER_RULE_ID: &str = "scheduled_reminder";
+
 /// Dismissals in a row after which a rule is demoted to `PulseOnly` (the fatigue guard).
 pub const FATIGUE_DISMISSALS: u32 = 3;
 /// The daily digest window, local time: the same hour as Pulse's "Tomorrow" snooze.

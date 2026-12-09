@@ -40,7 +40,10 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::os_tools::{clean_text, parse, parse_remind_at, MAX_TITLE_CHARS};
+use crate::os_tools::{
+    clean_text, parse, parse_remind_at, storage_domain, storage_origin, CallOrigin,
+    MAX_TITLE_CHARS,
+};
 
 /// The server id: tools are offered as `schedules__<tool>`.
 pub const SCHEDULES_SERVER_ID: &str = "schedules";
@@ -80,6 +83,38 @@ pub(crate) const fn default_misfire_policy(action: &JobAction) -> MisfirePolicy 
     }
 }
 
+/// Words that ask for a schedule by themselves.
+const SCHEDULE_WORDS: [&str; 13] = [
+    "schedule", "schedules", "scheduled", "nightly", "hourly", "daily", "weekly", "weekdays",
+    "weekends", "timer", "automation", "automations", "recurring",
+];
+
+/// What "every" must come with to ask for a cadence: "every night", "every 30 minutes",
+/// "every monday".
+const CADENCE_WORDS: [&str; 36] = [
+    "minute", "minutes", "hour", "hours", "day", "days", "night", "nights", "morning", "mornings",
+    "evening", "evenings", "afternoon", "afternoons", "week", "weeks", "weekday", "weekend",
+    "month", "months", "noon", "midnight", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday", "mondays", "tuesdays", "wednesdays", "thursdays", "fridays",
+    "saturdays", "sundays",
+];
+
+/// Issue #101 review (SF1): whether a chat message asks for a schedule, so the built-in
+/// `schedules` tools are offered to it. A schedule word does ("schedule", "nightly", "weekdays",
+/// "timer", ...); "every" only with a time unit or a day ("every night at 10", "every 30
+/// minutes"). "Write a Python loop that prints every item in a list" does not, so a `public`
+/// question never carries the tools (which would keep it off a cloud that cannot use them).
+#[must_use]
+pub(crate) fn asks_for_schedule(message: &str) -> bool {
+    let words: Vec<String> = message
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    has(&SCHEDULE_WORDS) || (has(&["every"]) && has(&CADENCE_WORDS))
+}
+
 /// The tools' effects and when they are offered.
 #[must_use]
 pub fn schedules_server_config() -> McpServerConfig {
@@ -87,14 +122,10 @@ pub fn schedules_server_config() -> McpServerConfig {
         .with_effect(CREATE_SCHEDULE, EffectClass::LowRiskLocal)
         .with_effect(LIST_SCHEDULES, EffectClass::ReadOnly)
         .with_effect(CHANGE_SCHEDULE, EffectClass::LowRiskLocal)
-        .with_keywords([
-            "schedule", "schedules", "scheduled", "every", "nightly", "daily", "weekly",
-            "weekdays", "weekends", "timer", "automation", "automations", "recurring",
-        ])
-        .with_required_keywords([
-            "schedule", "schedules", "scheduled", "every", "nightly", "daily", "weekly",
-            "weekdays", "weekends", "timer", "automation", "automations", "recurring",
-        ])
+        .with_keywords(SCHEDULE_WORDS.into_iter().chain(["every"]))
+        // "every" passes this word gate, but the chat offer also asks
+        // [`asks_for_schedule`]: alone ("prints every item in a list") it offers nothing.
+        .with_required_keywords(SCHEDULE_WORDS.into_iter().chain(["every"]))
         .with_tool_required_keywords(
             LIST_SCHEDULES,
             ["list", "show", "what", "which", "my", "all", "upcoming"],
@@ -537,10 +568,11 @@ fn pick<'a>(jobs: &'a [ScheduledJob], wanted: &str) -> Result<&'a ScheduledJob, 
 }
 
 impl ScheduleTools {
-    async fn create(&self, call: &McpToolCall, trust: TrustTaint) -> Result<String, String> {
+    async fn create(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> Result<String, String> {
         let args: CreateArgs = parse(call)?;
         let now = Utc::now();
         let host = self.host()?;
+        let trust = origin.trust;
         let action = match args.action.as_str() {
             "notify" => JobAction::Notify {
                 message: args.text.clone().unwrap_or_default(),
@@ -567,6 +599,25 @@ impl ScheduleTools {
             _ => return Err("action must be notify, run_prompt or invoke_tool.".to_owned()),
         };
         let action = normalize_user_action(&host, action)?;
+        match &action {
+            // Review B2: a reminder is stored under the strictest domain of its turn, so it can
+            // never be saved from a turn locked to this device without a `LocalOnly` domain to
+            // keep it there (the rule of the personal tools).
+            JobAction::Notify { .. } => {
+                storage_domain(DomainTag::Tasks, origin)?;
+            }
+            // Review B1: a turn locked to this device cannot schedule a call to another server.
+            // (The call's arguments came from that turn; the gate refuses it when it fires too.)
+            JobAction::InvokeTool { server_id, .. }
+                if origin.force_local_only
+                    && host.locality(server_id) != Some(McpServerLocality::LocalStdio) =>
+            {
+                return Err("This conversation is locked to this device only; a tool on another \
+                            server cannot be scheduled from it. Nothing was scheduled."
+                    .to_owned());
+            }
+            _ => {}
+        }
         let trigger = trigger_of(&args, now)?;
         let name = match args.name.as_deref().filter(|n| !n.trim().is_empty()) {
             Some(name) => clean_text("name", name, MAX_TITLE_CHARS, false)?,
@@ -609,6 +660,8 @@ impl ScheduleTools {
         let mut job = ScheduledJob::new(name, trigger, action, now);
         job.misfire_policy = default_misfire_policy(&job.action);
         job.created_trust = trust;
+        job.origin_domains = origin.domains.iter().copied().collect();
+        job.origin_local_only = origin.force_local_only;
         let job = scheduler.schedule_job(job).await.map_err(|err| {
             tracing::warn!(error = %err, "a schedule could not be saved");
             "The schedule could not be saved; nothing was added.".to_owned()
@@ -639,12 +692,20 @@ impl ScheduleTools {
         Ok(text)
     }
 
-    async fn list(&self) -> Result<String, String> {
-        let jobs = self
+    /// The user's own schedules (review S1): the daemon's maintenance jobs (heartbeat,
+    /// consolidation, briefings) are neither listed nor changed from a chat.
+    async fn user_schedules(&self, enabled_only: bool) -> Result<Vec<ScheduledJob>, String> {
+        let mut jobs = self
             .store
-            .list_scheduled_jobs(false)
+            .list_scheduled_jobs(enabled_only)
             .await
             .map_err(|err| store_error(&err))?;
+        jobs.retain(|job| job.action.is_user_action());
+        Ok(jobs)
+    }
+
+    async fn list(&self) -> Result<String, String> {
+        let jobs = self.user_schedules(false).await?;
         if jobs.is_empty() {
             return Ok("There are no schedules.".to_owned());
         }
@@ -679,11 +740,7 @@ impl ScheduleTools {
         let wanted = clean_text("schedule", &args.schedule, MAX_TITLE_CHARS, false)?;
         let scheduler = self.scheduler()?;
         let _write = self.write.lock().await;
-        let jobs = self
-            .store
-            .list_scheduled_jobs(false)
-            .await
-            .map_err(|err| store_error(&err))?;
+        let jobs = self.user_schedules(false).await?;
         let job = pick(&jobs, &wanted)?.clone();
         let name = quoted(&job.name);
         match args.change.as_str() {
@@ -710,6 +767,13 @@ impl ScheduleTools {
                         ));
                     }
                 }
+                let active = jobs.iter().filter(|j| j.status.enabled).count();
+                if active >= MAX_ACTIVE_USER_SCHEDULES {
+                    return Err(format!(
+                        "There are already {MAX_ACTIVE_USER_SCHEDULES} active schedules; pause or \
+                         delete one first. Nothing was changed."
+                    ));
+                }
                 let mut resumed = job;
                 resumed.status.enabled = true;
                 let resumed = scheduler
@@ -732,9 +796,13 @@ impl ScheduleTools {
         }
     }
 
-    async fn dispatch(&self, call: &McpToolCall, trust: TrustTaint) -> McpResult<McpToolOutput> {
+    async fn dispatch(
+        &self,
+        call: &McpToolCall,
+        origin: &CallOrigin<'_>,
+    ) -> McpResult<McpToolOutput> {
         let result = match call.tool_name() {
-            CREATE_SCHEDULE => self.create(call, trust).await,
+            CREATE_SCHEDULE => self.create(call, origin).await,
             LIST_SCHEDULES => self.list().await,
             CHANGE_SCHEDULE => self.change(call).await,
             _ => return Err(McpError::UnknownTool),
@@ -768,14 +836,22 @@ impl LocalMcpTransport for ScheduleTools {
 
     /// Without its provenance, a call is assumed to come from untrusted content.
     async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
-        self.dispatch(call, TrustTaint::UntrustedExternal).await
+        self.dispatch(call, &CallOrigin::untrusted_default()).await
     }
 
+    /// The schedule keeps the call's trust and its turn's privacy taint, less only what the
+    /// turn's admitted ambient status lines alone added (`ADR-038`, as for the personal tools).
     async fn call_tool_tainted(
         &self,
         call: &TaintedContext<McpToolCall>,
     ) -> McpResult<McpToolOutput> {
-        self.dispatch(call.as_local_ref(), call.trust()).await
+        let (domains, force_local_only) = storage_origin(call);
+        let origin = CallOrigin {
+            trust: call.trust(),
+            domains: &domains,
+            force_local_only,
+        };
+        self.dispatch(call.as_local_ref(), &origin).await
     }
 }
 

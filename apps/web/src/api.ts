@@ -859,6 +859,10 @@ export interface ScheduledJob {
   mutating_actions_require_approval: boolean;
   /** Issue #101: whose schedule it is; an untrusted one's tool calls always wait for approval. */
   created_trust: "trusted_user" | "untrusted_external";
+  /** Issue #101 review: the privacy domains of the turn that created it (empty when made here). */
+  origin_domains: Domain[];
+  /** Issue #101 review: the creating turn was locked to this device, so its calls stay local. */
+  origin_local_only: boolean;
   created_at: string;
   updated_at: string;
 }

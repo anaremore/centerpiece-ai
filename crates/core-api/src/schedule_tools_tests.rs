@@ -666,3 +666,470 @@ fn days_and_times_parse_strictly() {
         assert!(parse_time(bad).is_err(), "{bad}");
     }
 }
+
+// ---- Issue #101 review round 1 -----------------------------------------------------------
+
+/// Calls a `schedules` tool as a present user in a turn of `domains`, locked to this device when
+/// `locked`. Returns the tool's text and whether it is an error.
+async fn tool_from(
+    daemon: &TestDaemon,
+    name: &str,
+    args: Value,
+    domains: &[DomainTag],
+    locked: bool,
+) -> (String, bool) {
+    let call = McpToolCall::new(SCHEDULES_SERVER_ID, name, args.as_object().expect("object"))
+        .expect("call");
+    let mut call = TaintedContext::new_multi(call, domains.iter().copied(), TrustTaint::TrustedUser);
+    if locked {
+        call = call.force_local();
+    }
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+    let outcome = daemon.state.mcp().invoke(call, gate).await.expect("invoke");
+    let McpInvokeOutcome::Completed { output } = outcome else {
+        panic!("not run: {outcome:?}");
+    };
+    let output = output.as_local_ref();
+    let text = output.content[0]["text"].as_str().expect("text").to_owned();
+    (text, output.is_error)
+}
+
+/// Makes the stored schedule `id` due now, as it would be once its time came.
+async fn make_due(daemon: &TestDaemon, id: Uuid) {
+    let mut job = daemon
+        .store
+        .get_scheduled_job(id)
+        .await
+        .expect("get")
+        .expect("job");
+    job.status.next_run_at = Some(Utc::now() - Duration::seconds(1));
+    job.status.enabled = true;
+    daemon.store.upsert_scheduled_job(&job).await.expect("due");
+}
+
+async fn only_job(daemon: &TestDaemon, wanted: impl Fn(&ScheduledJob) -> bool) -> ScheduledJob {
+    let jobs = daemon.store.list_scheduled_jobs(false).await.expect("jobs");
+    let mut found: Vec<ScheduledJob> = jobs.into_iter().filter(|j| wanted(j)).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
+const LITHIUM: &str = "take my 50mg lithium";
+
+/// Registers the remote `lookup` server (`public`), whose `read_page` is `ReadOnly`.
+async fn add_lookup(daemon: &TestDaemon) -> FakeMcpServer {
+    let lookup = FakeMcpServer::with_tools(vec![ToolDescriptor {
+        name: "read_page".to_owned(),
+        description: "Looks something up on the web".to_owned(),
+        input_schema: json!({ "type": "object" }),
+    }]);
+    let config =
+        McpServerConfig::new("lookup", DomainTag::Public).with_effect("read_page", EffectClass::ReadOnly);
+    let host = daemon.state.mcp();
+    host.register_remote(config, Arc::new(crate::test_support::FakeRemoteMcp(lookup.clone())))
+        .expect("lookup");
+    host.refresh_tools("lookup").await.expect("tools");
+    lookup
+}
+
+/// Review B1 (fails without the fix): a schedule created in a `health` turn whose tool call
+/// carries health text to a remote `public` read-only tool is refused when it fires (0 remote
+/// calls, no approval to launder it), under `OpenDefault` with background cloud use on. A turn
+/// locked to this device cannot schedule a remote call at all. The same schedule made in a
+/// `public` turn does reach the server, which shows the rig can see the call.
+#[tokio::test]
+async fn a_schedule_from_a_health_turn_never_sends_its_arguments_to_a_remote_server() {
+    let daemon = TestDaemon::with_policy(open_default()).await;
+    let lookup = add_lookup(&daemon).await;
+    assert!(start_schedule_tools(&daemon.state).await);
+    let create = |query: &str| {
+        json!({ "action": "invoke_tool", "tool": "lookup__read_page",
+                "arguments": { "query": query }, "in_minutes": 30 })
+    };
+
+    let (text, error) =
+        tool_from(&daemon, CREATE_SCHEDULE, create(LITHIUM), &[DomainTag::Health], false).await;
+    assert!(!error, "{text}");
+    let health = only_job(&daemon, |_| true).await;
+    assert!(health.origin_domains.contains(&DomainTag::Health), "{health:?}");
+    make_due(&daemon, health.id).await;
+    let report = daemon.state.scheduler().tick().await.expect("tick");
+    assert_eq!(report.runs_recorded.len(), 1, "{report:?}");
+    assert_eq!(report.runs_recorded[0].outcome, JobRunOutcome::Failed, "{report:?}");
+    assert!(lookup.calls().is_empty(), "health text left: {:?}", lookup.calls());
+    assert!(pending_approvals(&daemon).await.is_empty(), "no approval to launder it");
+
+    let (text, error) = tool_from(
+        &daemon,
+        CREATE_SCHEDULE,
+        create("weather in Lisbon"),
+        &[DomainTag::Tasks],
+        true,
+    )
+    .await;
+    assert!(error && text.contains("locked to this device"), "{text}");
+
+    // Control: from a `public` turn the same kind of schedule runs and reaches the server.
+    let (text, error) =
+        tool_from(&daemon, CREATE_SCHEDULE, create("weather in Porto"), &[DomainTag::Public], false)
+            .await;
+    assert!(!error, "{text}");
+    let public = only_job(&daemon, |j| j.id != health.id).await;
+    make_due(&daemon, public.id).await;
+    daemon.state.scheduler().tick().await.expect("tick");
+    assert_eq!(lookup.calls().len(), 1, "{:?}", lookup.calls());
+    assert!(!lookup.calls()[0].contains("lithium"));
+}
+
+/// Review B2 (fails without the fix): a reminder is raised under the strictest domain of its
+/// turn, its task and its own text: "take my 50mg lithium" (a dosage, `health`) from a `tasks`
+/// turn, and a plain "Take the pills" from a `health` turn, are both `health` insights. So a
+/// morning briefing that reads them stays local under `OpenDefault` with background cloud use
+/// on; before them, the same briefing goes to the cloud in this rig (the control).
+#[tokio::test]
+async fn a_health_reminder_is_a_health_insight_and_never_reaches_a_cloud_briefing() {
+    let daemon = TestDaemon::with_policy(open_default()).await;
+    assert!(start_schedule_tools(&daemon.state).await);
+    let mut briefing = ScheduledJob::new(
+        "Morning",
+        TriggerSpec::Interval { every_secs: 86_400 },
+        JobAction::MorningBriefing,
+        Utc::now(),
+    );
+    briefing.allow_cloud = true;
+    briefing.created_trust = TrustTaint::TrustedUser;
+    daemon.store.upsert_scheduled_job(&briefing).await.expect("briefing");
+    // Something to report that may leave: a `tasks` reminder.
+    due(
+        &daemon,
+        JobAction::Notify {
+            message: "Water the plants".to_owned(),
+            task_id: None,
+        },
+        TrustTaint::TrustedUser,
+    )
+    .await;
+    daemon.state.scheduler().tick().await.expect("tick");
+    daemon.state.jobs.run_now(&briefing).await.expect("control run");
+    assert!(!daemon.cloud.requests().is_empty(), "the rig would have seen a cloud briefing");
+    daemon.cloud.clear_requests();
+
+    for (text, domains) in [
+        (LITHIUM, &[DomainTag::Tasks][..]),
+        ("Take the pills", &[DomainTag::Health][..]),
+    ] {
+        let (answer, error) = tool_from(
+            &daemon,
+            CREATE_SCHEDULE,
+            json!({ "action": "notify", "text": text, "in_minutes": 30 }),
+            domains,
+            false,
+        )
+        .await;
+        assert!(!error, "{answer}");
+        let job = only_job(&daemon, |j| {
+            matches!(&j.action, JobAction::Notify { message, .. } if message == text)
+        })
+        .await;
+        make_due(&daemon, job.id).await;
+        daemon.state.scheduler().tick().await.expect("tick");
+        let insight = pulse(&daemon)
+            .await
+            .into_iter()
+            .find(|i| i.title == text)
+            .expect("raised");
+        assert_eq!(insight.domain, DomainTag::Health, "{text}");
+    }
+
+    daemon.state.jobs.run_now(&briefing).await.expect("briefing");
+    for request in daemon.cloud.requests() {
+        assert!(!request.to_string().contains("lithium"), "{request}");
+    }
+    assert!(daemon.cloud.requests().is_empty(), "the briefing stays on this device");
+}
+
+/// Review B2: a reminder cannot be saved from a turn locked to this device that has no
+/// `LocalOnly` domain to keep it there (the personal tools' rule).
+#[tokio::test]
+async fn a_locked_turn_without_a_local_domain_cannot_save_a_reminder() {
+    let daemon = TestDaemon::start().await;
+    assert!(start_schedule_tools(&daemon.state).await);
+    let (text, error) = tool_from(
+        &daemon,
+        CREATE_SCHEDULE,
+        json!({ "action": "notify", "text": "Stretch", "in_minutes": 30 }),
+        &[DomainTag::Tasks],
+        true,
+    )
+    .await;
+    assert!(error, "{text}");
+    assert!(daemon.store.list_scheduled_jobs(false).await.expect("jobs").is_empty());
+}
+
+/// Review S1 (fails without the fix): the chat tools neither list nor change the daemon's own
+/// maintenance jobs.
+#[tokio::test]
+async fn chat_tools_cannot_touch_built_in_jobs() {
+    let daemon = TestDaemon::start().await;
+    assert!(start_schedule_tools(&daemon.state).await);
+    let mut sweep = ScheduledJob::new(
+        "Heartbeat sweep",
+        TriggerSpec::Interval { every_secs: 600 },
+        JobAction::HeartbeatSweep,
+        Utc::now(),
+    );
+    sweep.created_trust = TrustTaint::TrustedUser;
+    daemon.store.upsert_scheduled_job(&sweep).await.expect("sweep");
+
+    for change in ["delete", "pause"] {
+        let (text, error) = tool(
+            &daemon,
+            CHANGE_SCHEDULE,
+            json!({ "schedule": "Heartbeat sweep", "change": change }),
+        )
+        .await;
+        assert!(error, "{change}: {text}");
+        let (text, error) = tool(
+            &daemon,
+            CHANGE_SCHEDULE,
+            json!({ "schedule": sweep.id.to_string(), "change": change }),
+        )
+        .await;
+        assert!(error, "{change} by id: {text}");
+    }
+    let stored = daemon.store.get_scheduled_job(sweep.id).await.expect("get").expect("kept");
+    assert!(stored.status.enabled);
+    let (list, _) = tool(&daemon, LIST_SCHEDULES, json!({})).await;
+    assert!(!list.contains("Heartbeat sweep"), "{list}");
+}
+
+/// Review SF1: "every" asks for a schedule only with a time unit or a day.
+#[test]
+fn every_alone_does_not_ask_for_a_schedule() {
+    for no in [
+        "Write a Python loop that prints every item in a list",
+        "Does every planet have a moon?",
+        "every time I open the app it crashes",
+    ] {
+        assert!(!asks_for_schedule(no), "{no}");
+    }
+    for yes in [
+        "dim the lights every night at 10",
+        "Every 30 minutes remind me to stretch",
+        "every Monday summarize my week",
+        "set a timer",
+        "schedule a reminder",
+        "what are my automations?",
+    ] {
+        assert!(asks_for_schedule(yes), "{yes}");
+    }
+}
+
+/// Review SF2 (fails without the fix): `POST /schedules` over an existing schedule never raises
+/// its trust or drops its creating turn's taint, even when it changes what the schedule does;
+/// and a one-time schedule whose time has passed is not switched on.
+#[tokio::test]
+async fn rest_re_saves_keep_trust_and_taint_and_refuse_a_passed_one_shot() {
+    let daemon = TestDaemon::start().await;
+    add_lights(&daemon).await;
+    let run_at = Utc::now() + Duration::hours(1);
+    let mut job = ScheduledJob::new("Lights", TriggerSpec::Once { run_at }, dim_lights(), Utc::now());
+    job.misfire_policy = default_misfire_policy(&job.action);
+    job.created_trust = TrustTaint::UntrustedExternal;
+    job.origin_domains = [DomainTag::Email].into();
+    job.origin_local_only = true;
+    job.status.next_run_at = Some(run_at);
+    daemon.store.upsert_scheduled_job(&job).await.expect("job");
+
+    let changed = JobAction::InvokeTool {
+        server_id: "lights".to_owned(),
+        tool_name: "dim".to_owned(),
+        arguments_json: json!({ "room": "Hall", "level": 5 }).to_string(),
+    };
+    let (status, body) = daemon
+        .post(
+            "schedules",
+            json!({ "id": job.id, "name": "Lights", "trigger": job.trigger, "action": changed }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["created_trust"], "untrusted_external", "{body}");
+    assert_eq!(body["origin_domains"], json!(["email"]), "{body}");
+    assert_eq!(body["origin_local_only"], true, "{body}");
+
+    let past = json!({ "kind": "once", "run_at": (Utc::now() - Duration::minutes(5)).to_rfc3339() });
+    let (status, body) = daemon
+        .post(
+            "schedules",
+            json!({ "name": "Late", "trigger": past, "enabled": true,
+                    "action": { "kind": "notify", "message": "Too late" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// Review S2 (fails without the fix): a recurring schedule whose call waits for approval queues
+/// no second approval while the first one waits, and nothing is pushed while notifications are
+/// off.
+#[tokio::test]
+async fn a_waiting_approval_is_not_queued_again_and_pushes_respect_the_switch() {
+    let (url, pushed) = mock_ntfy().await;
+    let daemon = TestDaemon::with_policy_and(open_default(), |state| {
+        state
+            .with_push(NtfyConfig::new(url, "reminders"))
+            .expect("push")
+    })
+    .await;
+    let lights = add_lights(&daemon).await;
+    let mut job = ScheduledJob::new(
+        "Every hour",
+        TriggerSpec::Interval { every_secs: 3600 },
+        dim_lights(),
+        Utc::now(),
+    );
+    job.misfire_policy = default_misfire_policy(&job.action);
+    job.created_trust = TrustTaint::UntrustedExternal;
+    job.status.next_run_at = Some(Utc::now() - Duration::seconds(1));
+    daemon.store.upsert_scheduled_job(&job).await.expect("job");
+
+    let first = daemon.state.scheduler().tick().await.expect("tick");
+    assert_eq!(first.runs_recorded[0].outcome, JobRunOutcome::ApprovalQueued, "{first:?}");
+    assert_eq!(pushed.lock().expect("lock").len(), 1, "announced once");
+    make_due(&daemon, job.id).await;
+    let second = daemon.state.scheduler().tick().await.expect("tick");
+    assert_eq!(second.runs_recorded.len(), 1, "{second:?}");
+    assert_eq!(second.runs_recorded[0].approval_ids, first.runs_recorded[0].approval_ids);
+    assert_eq!(pending_approvals(&daemon).await.len(), 1, "one waiting approval");
+    assert_eq!(
+        pulse(&daemon)
+            .await
+            .iter()
+            .filter(|i| i.title == crate::jobs::SCHEDULED_APPROVAL_TITLE)
+            .count(),
+        1
+    );
+    assert_eq!(pushed.lock().expect("lock").len(), 1, "not announced again");
+    assert!(lights.calls().is_empty());
+
+    // Notifications off: a reminder still shows in Pulse, but nothing is pushed.
+    let (status, body) = daemon
+        .call(Method::PUT, "notifications/prefs", Some(json!({ "enabled": false })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    due(
+        &daemon,
+        JobAction::Notify {
+            message: "Stretch".to_owned(),
+            task_id: None,
+        },
+        TrustTaint::TrustedUser,
+    )
+    .await;
+    daemon.state.scheduler().tick().await.expect("tick");
+    assert!(pulse(&daemon).await.iter().any(|i| i.title == "Stretch"));
+    let sent = pushed.lock().expect("lock").clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// Review S3 (fails without the fix): only a reminder the owner set skips the notification
+/// rules. With "urgent only" on, the owner's reminder still notifies now, while a reminder from
+/// an approved untrusted schedule does not (and is never pushed).
+#[tokio::test]
+async fn only_the_owners_reminders_skip_the_notification_rules() {
+    let (url, pushed) = mock_ntfy().await;
+    let daemon = TestDaemon::with_policy_and(open_default(), |state| {
+        state
+            .with_push(NtfyConfig::new(url, "reminders"))
+            .expect("push")
+    })
+    .await;
+    let (status, body) = daemon
+        .call(Method::PUT, "notifications/prefs", Some(json!({ "urgent_only": true })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (message, trust) in [
+        ("Owner's reminder", TrustTaint::TrustedUser),
+        ("Planted reminder", TrustTaint::UntrustedExternal),
+    ] {
+        due(
+            &daemon,
+            JobAction::Notify {
+                message: message.to_owned(),
+                task_id: None,
+            },
+            trust,
+        )
+        .await;
+    }
+    daemon.state.scheduler().tick().await.expect("tick");
+
+    let body = daemon.get("pulse").await;
+    let listed = body["insights"].as_array().expect("insights");
+    let notify_at = |title: &str| {
+        listed
+            .iter()
+            .find(|i| i["title"] == title)
+            .unwrap_or_else(|| panic!("{title} listed: {body}"))["notify_at"]
+            .clone()
+    };
+    assert!(!notify_at("Owner's reminder").is_null(), "{body}");
+    assert!(notify_at("Planted reminder").is_null(), "{body}");
+    let planted = pulse(&daemon)
+        .await
+        .into_iter()
+        .find(|i| i.title == "Planted reminder")
+        .expect("in Pulse");
+    assert!(planted
+        .fingerprint
+        .starts_with(&format!("{}:", core_heartbeat::SCHEDULED_REMINDER_RULE_ID)));
+    assert_eq!(pushed.lock().expect("lock").len(), 1, "only the owner's is pushed");
+}
+
+/// Review N1 (fails without the fix): a schedule is not switched back on past
+/// `MAX_ACTIVE_USER_SCHEDULES` active ones, from chat or over REST.
+#[tokio::test]
+async fn resuming_respects_the_active_schedule_cap() {
+    let daemon = TestDaemon::start().await;
+    assert!(start_schedule_tools(&daemon.state).await);
+    for n in 0..MAX_ACTIVE_USER_SCHEDULES {
+        let mut job = ScheduledJob::new(
+            format!("Reminder {n}"),
+            TriggerSpec::Interval { every_secs: 3600 },
+            JobAction::Notify {
+                message: format!("Reminder {n}"),
+                task_id: None,
+            },
+            Utc::now(),
+        );
+        job.created_trust = TrustTaint::TrustedUser;
+        job.status.next_run_at = Some(Utc::now() + Duration::hours(1));
+        daemon.store.upsert_scheduled_job(&job).await.expect("job");
+    }
+    let mut paused = ScheduledJob::new(
+        "Paused one",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::Notify {
+            message: "Paused one".to_owned(),
+            task_id: None,
+        },
+        Utc::now(),
+    );
+    paused.created_trust = TrustTaint::TrustedUser;
+    paused.status.enabled = false;
+    daemon.store.upsert_scheduled_job(&paused).await.expect("paused");
+
+    let (text, error) =
+        tool(&daemon, CHANGE_SCHEDULE, json!({ "schedule": "Paused one", "change": "resume" })).await;
+    assert!(error, "{text}");
+    let (status, body) = daemon
+        .post(&format!("schedules/{}/resume", paused.id), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let stored = daemon.store.get_scheduled_job(paused.id).await.expect("get").expect("job");
+    assert!(!stored.status.enabled);
+}

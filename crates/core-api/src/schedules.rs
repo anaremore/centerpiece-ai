@@ -5,13 +5,17 @@
 //! Issue #101 (`ADR-062`): `notify`, `run_prompt` and `invoke_tool` actions are checked like the
 //! chat tools check them (bounded text, an existing tool, never the `schedules` server), get the
 //! anti-stampede misfire default of their kind unless one is given (`catch_up` is refused), and are
-//! saved as `TrustedUser`: only the owner, on this machine, reaches `POST /schedules`. Audit events
-//! carry ids, the kind and the trigger, never the text or the tool arguments.
+//! saved as `TrustedUser`: only the owner, on this machine, reaches `POST /schedules`. Saving over
+//! an existing schedule never raises its trust or drops its creating turn's taint (review SF2): a
+//! schedule from an approved untrusted proposal stays untrusted until it is deleted. At most
+//! `MAX_ACTIVE_USER_SCHEDULES` of them are on at once (review N1), and a one-time schedule whose
+//! time has passed is never switched on. Audit events carry ids, the kind and the trigger, never
+//! the text or the tool arguments.
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::Utc;
 use core_heartbeat::HeartbeatError;
-use core_store::{AuditStore, ScheduledJobStore};
+use core_store::{AuditStore, ScheduledJobStore, SqliteStore};
 use core_types::{JobAction, MisfirePolicy, ScheduledJob, TriggerSpec, TrustTaint};
 use serde::Deserialize;
 use serde_json::json;
@@ -98,14 +102,22 @@ pub async fn save(
             Some(_) => (StatusCode::OK, "updated"),
             None => (StatusCode::CREATED, "created"),
         };
-        if let Some(existing) = existing {
+        if let Some(existing) = &existing {
             job.created_at = existing.created_at;
-            // Re-saving a schedule (renaming it, switching it on or off) without changing what it
-            // does is no endorsement of that action: an approved proposal from untrusted content
-            // keeps its trust, so its tool calls still wait for approval (Issue #101).
-            if existing.action == job.action {
-                job.created_trust = existing.created_trust;
-            }
+            // Re-saving a schedule (renaming it, switching it on or off, even changing what it
+            // does) is no endorsement of it: an approved proposal from untrusted content keeps its
+            // trust, and every schedule keeps the taint of the turn that created it, so its calls
+            // still wait for approval and stay where they may go (Issue #101 review SF2).
+            job.created_trust = existing.created_trust.combine(job.created_trust);
+            job.origin_domains.extend(existing.origin_domains.iter().copied());
+            job.origin_local_only |= existing.origin_local_only;
+        }
+        let was_on = existing.as_ref().is_some_and(|e| e.status.enabled && e.action.is_user_action());
+        if job.status.enabled && !was_on {
+            // A built-in job saved with a passed `once` still runs once, now: that is how the
+            // owner runs a maintenance job by hand. A user schedule would fire a stale action.
+            let refuse_passed_once = job.action.is_user_action();
+            may_switch_on(&state.store, &job, refuse_passed_once).await?;
         }
         let job = state
             .scheduler
@@ -179,13 +191,7 @@ async fn set_enabled(
             .await?
             .ok_or_else(|| ApiError::not_found("schedule"))?;
         if enabled && !job.status.enabled {
-            if let TriggerSpec::Once { run_at } = job.trigger {
-                if run_at <= Utc::now() {
-                    return Err(ApiError::invalid(
-                        "this one-time schedule's time has passed; create a new one",
-                    ));
-                }
-            }
+            may_switch_on(&state.store, &job, true).await?;
         }
         job.status.enabled = enabled;
         let job = state
@@ -203,4 +209,36 @@ async fn set_enabled(
         Ok(Json(job))
     })
     .await
+}
+
+/// Whether `job` may be switched on (created on, resumed, or saved on): with
+/// `refuse_passed_once`, not a one-time schedule whose time has passed, which would fire at once
+/// (review SF2); and, for one of the user's own schedules, not past `MAX_ACTIVE_USER_SCHEDULES`
+/// that are on already (review N1).
+async fn may_switch_on(
+    store: &SqliteStore,
+    job: &ScheduledJob,
+    refuse_passed_once: bool,
+) -> Result<(), ApiError> {
+    let passed_once = matches!(job.trigger, TriggerSpec::Once { run_at } if run_at <= Utc::now());
+    if refuse_passed_once && passed_once {
+        return Err(ApiError::invalid(
+            "this one-time schedule's time has passed; create a new one",
+        ));
+    }
+    if job.action.is_user_action() {
+        let active = store
+            .list_scheduled_jobs(true)
+            .await?
+            .iter()
+            .filter(|other| other.id != job.id && other.action.is_user_action())
+            .count();
+        if active >= crate::schedule_tools::MAX_ACTIVE_USER_SCHEDULES {
+            return Err(ApiError::invalid(format!(
+                "there are already {} active schedules; pause or delete one first",
+                crate::schedule_tools::MAX_ACTIVE_USER_SCHEDULES
+            )));
+        }
+    }
+    Ok(())
 }
