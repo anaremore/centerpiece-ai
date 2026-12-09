@@ -806,6 +806,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     // Built-in tasks, notes and reminders (Issue #29a). After the servers of `config.toml`, so
     // that one of them named `personal` is left alone.
     core_api::start_personal_tools(&state).await;
+    // Issue #101 (`ADR-062`): schedules in chat (reminders, local reports, timed tool calls). Also
+    // after `config.toml`, so a configured server named `schedules` is left alone.
+    core_api::start_schedule_tools(&state).await;
     // Web image search (Issue #39a): the remote, `public`, read-only `web__search_images` tool.
     // Also after `config.toml`, so a configured server named `web` is left alone.
     core_api::start_web_tools(&state).await;

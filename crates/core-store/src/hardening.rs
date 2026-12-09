@@ -37,6 +37,9 @@ pub struct ForgetCounts {
     pub custom_views: u64,
     /// Issue #83: dashboard revisions created since (of any view, with those of deleted views).
     pub custom_view_revisions: u64,
+    /// Issue #101: schedules created since (their reminder text, prompt or tool arguments came
+    /// from what was said), with their runs.
+    pub scheduled_jobs: u64,
 }
 
 impl ForgetCounts {
@@ -57,6 +60,7 @@ impl ForgetCounts {
             + self.memory_conflicts
             + self.custom_views
             + self.custom_view_revisions
+            + self.scheduled_jobs
     }
 }
 
@@ -84,6 +88,8 @@ pub trait ForgetStore: Send + Sync {
     ///
     /// Issue #83 (ADR-051): saved dashboards created since go with their history; revisions made
     /// since are deleted from older dashboards, which go back to their newest earlier revision.
+    ///
+    /// Issue #101 (ADR-062): schedules created since go with their runs.
     async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts>;
 }
 
@@ -132,6 +138,10 @@ impl ForgetStore for SqliteStore {
             counts.user_goals = delete("DELETE FROM user_goals WHERE created_at >= ?1")?;
             counts.profile_revisions =
                 delete("DELETE FROM profile_revisions WHERE created_at >= ?1")?;
+            // Issue #101 (`ADR-062`): a schedule made since (a reminder, a saved prompt, a tool
+            // call on a timer) goes with its runs (`ON DELETE CASCADE`), so nothing said in the
+            // window fires later.
+            counts.scheduled_jobs = delete("DELETE FROM scheduled_jobs WHERE created_at >= ?1")?;
             (counts.custom_views, counts.custom_view_revisions) =
                 crate::custom_views::forget_custom_views_tx(&tx, cipher, &since)?;
             tx.commit()?;

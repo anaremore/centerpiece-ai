@@ -1,11 +1,18 @@
-//! Recurring and one-shot jobs. Devices can only look at them: a job outlives the revocation of the
-//! device that created it.
+//! Recurring and one-shot jobs. Devices can only look at them and pause them: a job outlives the
+//! revocation of the device that created it, so creating, changing, resuming and deleting stay on
+//! this machine.
+//!
+//! Issue #101 (`ADR-062`): `notify`, `run_prompt` and `invoke_tool` actions are checked like the
+//! chat tools check them (bounded text, an existing tool, never the `schedules` server), get the
+//! anti-stampede misfire default of their kind unless one is given (`catch_up` is refused), and are
+//! saved as `TrustedUser`: only the owner, on this machine, reaches `POST /schedules`. Audit events
+//! carry ids, the kind and the trigger, never the text or the tool arguments.
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::Utc;
 use core_heartbeat::HeartbeatError;
 use core_store::{AuditStore, ScheduledJobStore};
-use core_types::{JobAction, MisfirePolicy, ScheduledJob, TriggerSpec};
+use core_types::{JobAction, MisfirePolicy, ScheduledJob, TriggerSpec, TrustTaint};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -43,8 +50,8 @@ pub struct NewSchedule {
     id: Option<Uuid>,
     name: String,
     trigger: TriggerSpec,
-    #[serde(default)]
-    misfire_policy: MisfirePolicy,
+    /// Defaults to the kind's own (`schedule_tools::default_misfire_policy`).
+    misfire_policy: Option<MisfirePolicy>,
     action: JobAction,
     #[serde(default = "yes")]
     enabled: bool,
@@ -67,12 +74,23 @@ pub async fn save(
             return Err(ApiError::invalid("prompt must not be empty"));
         }
     }
+    let action = if body.action.is_user_action() {
+        crate::schedule_tools::normalize_user_action(&state.mcp, body.action)
+            .map_err(ApiError::invalid)?
+    } else {
+        body.action
+    };
     let name = valid_title(&body.name)?;
-    let mut job = ScheduledJob::new(name, body.trigger, body.action, Utc::now());
-    job.misfire_policy = body.misfire_policy;
+    let misfire_policy = body
+        .misfire_policy
+        .unwrap_or_else(|| crate::schedule_tools::default_misfire_policy(&action));
+    let mut job = ScheduledJob::new(name, body.trigger, action, Utc::now());
+    job.misfire_policy = misfire_policy;
     job.allow_cloud = body.allow_cloud;
     job.status.enabled = body.enabled;
     job.id = body.id.unwrap_or(job.id);
+    // Only the owner, on this machine, reaches this route: what they write is `TrustedUser`.
+    job.created_trust = TrustTaint::TrustedUser;
 
     to_completion(async move {
         let existing = state.store.get_scheduled_job(job.id).await?;
@@ -82,6 +100,12 @@ pub async fn save(
         };
         if let Some(existing) = existing {
             job.created_at = existing.created_at;
+            // Re-saving a schedule (renaming it, switching it on or off) without changing what it
+            // does is no endorsement of that action: an approved proposal from untrusted content
+            // keeps its trust, so its tool calls still wait for approval (Issue #101).
+            if existing.action == job.action {
+                job.created_trust = existing.created_trust;
+            }
         }
         let job = state
             .scheduler
@@ -93,6 +117,7 @@ pub async fn save(
             })?;
         let detail = json!({
             "schedule_id": job.id,
+            "kind": job.action.kind(),
             "trigger": job.trigger,
             "enabled": job.status.enabled,
             "allow_cloud": job.allow_cloud,
@@ -117,6 +142,65 @@ pub async fn delete(
         let event = audit_event(actor, "schedule", "deleted", detail);
         state.store.append_audit_event(&event).await?;
         Ok(Json(json!({ "deleted": true })))
+    })
+    .await
+}
+
+/// `POST /schedules/:id/pause`: the schedule stops firing until it is resumed. Here and on paired
+/// devices. Answers the schedule; `404` for an unknown id.
+pub async fn pause(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    set_enabled(state, actor, id, false).await
+}
+
+/// `POST /schedules/:id/resume`: this machine only. A one-time schedule whose time has passed
+/// cannot be resumed (`400`): it would fire at once.
+pub async fn resume(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    set_enabled(state, actor, id, true).await
+}
+
+async fn set_enabled(
+    state: AppState,
+    actor: Actor,
+    id: Uuid,
+    enabled: bool,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let mut job = state
+            .store
+            .get_scheduled_job(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("schedule"))?;
+        if enabled && !job.status.enabled {
+            if let TriggerSpec::Once { run_at } = job.trigger {
+                if run_at <= Utc::now() {
+                    return Err(ApiError::invalid(
+                        "this one-time schedule's time has passed; create a new one",
+                    ));
+                }
+            }
+        }
+        job.status.enabled = enabled;
+        let job = state
+            .scheduler
+            .schedule_job(job)
+            .await
+            .map_err(|err| match err {
+                HeartbeatError::InvalidSchedule(_) => ApiError::invalid(err.to_string()),
+                err => ApiError::internal(err),
+            })?;
+        let outcome = if enabled { "resumed" } else { "paused" };
+        let detail = json!({ "schedule_id": id, "kind": job.action.kind() });
+        let event = audit_event(actor, "schedule", outcome, detail);
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(job))
     })
     .await
 }

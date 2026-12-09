@@ -20,6 +20,9 @@
 //!    after the previous notification (re-checking quiet hours). `Now` and urgent skip the gap.
 //! 5. Daily cap: once `daily_cap` notifications are planned for a local day, further non-urgent
 //!    insights of that day stay in Pulse only (`None`). Urgent ones always go through, and count.
+//!
+//! Issue #101: a reminder or timer the user set ([`USER_REMINDER_RULE_ID`]) skips 1–5 and
+//! notifies at once, unless the master switch is off.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -37,6 +40,13 @@ pub const MAX_DAILY_CAP: u8 = 50;
 pub const DEFAULT_DAILY_CAP: u8 = 8;
 /// Least time between two non-urgent `Auto` notifications.
 pub const MIN_GAP_MINUTES: i64 = 30;
+/// Issue #101 (`ADR-062`): the fingerprint namespace (`user_reminder:<job>:<slot>`) of an insight
+/// raised by a reminder or timer the user set themselves (`JobAction::Notify`). Such an insight
+/// notifies when it is raised: no quiet hours, minimum gap, daily cap, digest or fatigue demotion
+/// holds it back, because the user asked for exactly that time. Only the master switch silences
+/// it. What the notification says is unchanged (metadata only). No heartbeat rule has this id.
+pub const USER_REMINDER_RULE_ID: &str = "user_reminder";
+
 /// Dismissals in a row after which a rule is demoted to `PulseOnly` (the fatigue guard).
 pub const FATIGUE_DISMISSALS: u32 = 3;
 /// The daily digest window, local time: the same hour as Pulse's "Tomorrow" snooze.
@@ -364,6 +374,11 @@ pub fn schedule_notifications<Tz: TimeZone>(
     let gap = Duration::minutes(MIN_GAP_MINUTES);
 
     for candidate in ordered {
+        if candidate.rule_id == USER_REMINDER_RULE_ID {
+            // Explicitly requested by the user for this moment; not counted against the cap.
+            plan.insert(candidate.id, prefs.enabled.then_some(candidate.created_at));
+            continue;
+        }
         let urgent = candidate.severity == InsightSeverity::Urgent;
         let mode = prefs.rule_mode(candidate.rule_id);
         let silenced = !prefs.enabled

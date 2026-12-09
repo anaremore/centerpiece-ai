@@ -29,10 +29,13 @@
 //! A reminder is a task tagged [`REMINDER_REF`] and due at the reminder time: it shows in the
 //! `tasks` card at once, and the heartbeat's overdue-tasks rule raises it once the time has passed
 //! (see `docs/ARCHITECTURE.md`, "Personal tools", for what that does and does not deliver).
+//! Issue #101 (`ADR-062`): with the scheduler attached ([`PersonalLocalTools::with_scheduler`]), it
+//! also gets a one-shot `JobAction::Notify` at that time, bound to the task (a reminder whose task
+//! is already done is not sent) and to the call's trust, so it notifies on time.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
@@ -41,8 +44,12 @@ use core_mcp::{
     EffectClass, LocalMcpTransport, McpError, McpHost, McpResult, McpServerConfig, McpToolCall,
     McpToolOutput, ToolDescriptor,
 };
+use core_heartbeat::SchedulerEngine;
 use core_store::{MemoryStore, SqliteStore, TaskFilter, TaskStore};
-use core_types::{DomainTag, MemoryEntry, TaintedContext, TaskItem, TaskStatus, TrustTaint};
+use core_types::{
+    DomainTag, JobAction, MemoryEntry, ScheduledJob, TaintedContext, TaskItem, TaskStatus,
+    TriggerSpec, TrustTaint,
+};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -131,7 +138,8 @@ async fn register_personal_tools_with(mcp: &McpHost, tools: PersonalLocalTools) 
 pub async fn start_personal_tools(state: &crate::AppState) {
     let tools = PersonalLocalTools::new(Arc::clone(&state.store))
         .with_embeddings(Arc::clone(state.memory_embeddings()))
-        .with_entities(Arc::clone(&state.entities));
+        .with_entities(Arc::clone(&state.entities))
+        .with_scheduler(Arc::downgrade(&state.scheduler));
     match register_personal_tools_with(&state.mcp, tools).await {
         Ok(true) => tracing::info!("personal tools (tasks, notes, reminders) added"),
         Ok(false) => {}
@@ -161,6 +169,9 @@ pub struct PersonalLocalTools {
     embeddings: Option<Arc<crate::MemoryEmbeddings>>,
     /// Issue #99 review: rebuilt after every task, note or reminder this transport writes.
     entities: Option<Arc<crate::chat::entities::VaultEntityIndex>>,
+    /// Issue #101: a reminder also gets a one-shot `Notify` job. Weak: the scheduler's job runner
+    /// holds the MCP host, which holds this transport.
+    scheduler: Option<Weak<SchedulerEngine>>,
 }
 
 impl fmt::Debug for PersonalLocalTools {
@@ -178,7 +189,15 @@ impl PersonalLocalTools {
             created: StdMutex::new(VecDeque::new()),
             embeddings: None,
             entities: None,
+            scheduler: None,
         }
+    }
+
+    /// Issue #101: each reminder also schedules a one-shot `Notify` through `scheduler`.
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: Weak<SchedulerEngine>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
     }
 
     /// Every successful write invalidates `entities` (Issue #99, the vault entity index).
@@ -986,11 +1005,46 @@ impl PersonalLocalTools {
             .map_err(|err| store_error(&err))?;
         self.record_creation();
         self.nudge_embeddings();
+        let notifies = self.schedule_reminder_notification(&task, at, origin.trust).await;
         Ok(format!(
-            "Reminder set for {}: {}.",
+            "Reminder set for {}: {}.{}",
             day_and_time(at),
-            quoted(&task.title)
+            quoted(&task.title),
+            if notifies { " You will be notified then." } else { "" }
         ))
+    }
+
+    /// Issue #101: the reminder's timed notification, a one-shot `Notify` bound to its task and
+    /// to the trust of the call. Returns whether it was scheduled; a failure leaves the task (the
+    /// overdue-tasks rule still raises it) and is logged without content.
+    async fn schedule_reminder_notification(
+        &self,
+        task: &TaskItem,
+        at: DateTime<Utc>,
+        trust: TrustTaint,
+    ) -> bool {
+        let Some(scheduler) = self.scheduler.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let action = JobAction::Notify {
+            message: task.title.clone(),
+            task_id: Some(task.id),
+        };
+        let mut job = ScheduledJob::new(
+            task.title.clone(),
+            TriggerSpec::Once { run_at: at },
+            action,
+            Utc::now(),
+        );
+        job.misfire_policy = crate::schedule_tools::default_misfire_policy(&job.action);
+        job.created_trust = trust;
+        match scheduler.schedule_job(job).await {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "a reminder's notification could not be scheduled");
+                false
+            }
+        }
     }
 
     async fn dispatch(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> McpResult<McpToolOutput> {

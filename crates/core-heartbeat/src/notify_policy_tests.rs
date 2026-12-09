@@ -284,3 +284,29 @@ fn snoozed_insights_back_in_quiet_hours_wait() {
     assert_eq!(defer_past_quiet(&prefs, at(23, 0), InsightSeverity::Urgent, &Utc), at(23, 0));
     assert_eq!(defer_past_quiet(&prefs, at(12, 0), InsightSeverity::Info, &Utc), at(12, 0));
 }
+
+/// Issue #101: a reminder the user set notifies at its own time, in quiet hours, past the daily
+/// cap and the minimum gap, and even while `urgent_only` is on or its rule id carries a `PulseOnly`
+/// override; only the master switch silences it. Fails without the `USER_REMINDER_RULE_ID` branch
+/// (quiet hours would hold the 23:00 reminder until 07:00, the cap would drop it).
+#[test]
+fn explicit_user_reminders_notify_on_time_past_quiet_hours_and_the_cap() {
+    let mut prefs = NotificationPrefs {
+        daily_cap: 1,
+        urgent_only: true,
+        ..NotificationPrefs::default()
+    };
+    prefs
+        .rule_overrides
+        .insert(USER_REMINDER_RULE_ID.to_owned(), RuleOverride::PulseOnly);
+    // The cap is used up by an urgent insight earlier the same day.
+    let earlier = candidate(RULE, InsightSeverity::Urgent, at(12, 0));
+    let reminder = candidate(USER_REMINDER_RULE_ID, InsightSeverity::Info, at(23, 0));
+    let again = candidate(USER_REMINDER_RULE_ID, InsightSeverity::Info, at(23, 5));
+    let plan = schedule_notifications(&prefs, &[earlier, reminder, again], &Utc);
+    assert_eq!(plan[&reminder.id], Some(at(23, 0)));
+    assert_eq!(plan[&again.id], Some(at(23, 5)), "no minimum gap either");
+
+    prefs.enabled = false;
+    assert_eq!(plan_one(&prefs, reminder), None, "the master switch still wins");
+}

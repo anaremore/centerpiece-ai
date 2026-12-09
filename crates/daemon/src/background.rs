@@ -35,6 +35,12 @@ const EMBED_BACKFILL_PERIOD: Duration = Duration::from_secs(5 * 60);
 const EMBED_BACKFILL_MAX_BATCHES: usize = 8;
 /// How often the idle-time contradiction judge may run (Issue #80): its own 5-minute budget.
 const CONTRADICTION_JUDGE_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Issue #101 (`ADR-062`): longest the scheduler loop sleeps before it looks again. It sleeps
+/// less when a job is due sooner, and wakes at once when a job is saved, so a 20-minute timer
+/// fires within about a second of its time without polling.
+const SCHEDULER_MAX_SLEEP: Duration = Duration::from_secs(30);
+/// Shortest sleep, so a job whose run keeps failing to advance cannot spin the loop.
+const SCHEDULER_MIN_SLEEP: Duration = Duration::from_millis(500);
 const TOOL_REFRESH_PERIOD: Duration = Duration::from_secs(60 * 60);
 const TOOL_RETRY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -88,11 +94,14 @@ impl Background {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = JoinSet::new();
 
-        // Apart from each other, because a job can take minutes.
-        let scheduler = state.clone();
-        tasks.spawn(every(stopped.clone(), periods.tick, move || {
-            run_due_jobs(scheduler.clone())
-        }));
+        // Apart from each other, because a job can take minutes. Issue #101: the scheduler sleeps
+        // until its next due job (at most `periods.tick`, capped at `SCHEDULER_MAX_SLEEP`) and
+        // wakes when a job is saved.
+        tasks.spawn(scheduler_loop(
+            stopped.clone(),
+            state.clone(),
+            periods.tick.min(SCHEDULER_MAX_SLEEP),
+        ));
         let heartbeat = state.clone();
         tasks.spawn(every(stopped.clone(), periods.tick, move || {
             check_rules(heartbeat.clone())
@@ -233,6 +242,48 @@ async fn stopped_within(stop: &mut watch::Receiver<bool>, period: Duration) -> b
         // An error means that the other end is gone.
         _ = stop.wait_for(|stop| *stop) => true,
         () = sleep(period) => false,
+    }
+}
+
+/// How long to sleep from `now` until `next_due`: never past `max`, never under
+/// [`SCHEDULER_MIN_SLEEP`], and `max` when nothing is scheduled.
+fn scheduler_sleep(
+    now: chrono::DateTime<chrono::Utc>,
+    next_due: Option<chrono::DateTime<chrono::Utc>>,
+    max: Duration,
+) -> Duration {
+    let Some(next_due) = next_due else {
+        return max;
+    };
+    let until = (next_due - now).to_std().unwrap_or(Duration::ZERO);
+    until.clamp(SCHEDULER_MIN_SLEEP, max.max(SCHEDULER_MIN_SLEEP))
+}
+
+/// Issue #101: runs due jobs, then sleeps until the next one is due (or `max`), or until a job is
+/// saved, or until `stop` is set. Wall-clock time is re-read after every wake, so a sleep that a
+/// suspended laptop overslept is caught up at once, and the engine's misfire policy keeps that to
+/// at most one run per job.
+async fn scheduler_loop(mut stop: watch::Receiver<bool>, state: AppState, max: Duration) {
+    let wake = state.scheduler().wake_handle();
+    loop {
+        // Registered before the tick, so a job saved while it runs is not missed.
+        let woken = wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        run_due_jobs(state.clone()).await;
+        let next_due = match state.scheduler().next_due_at().await {
+            Ok(next) => next,
+            Err(_) => {
+                warn!("the scheduler could not read its next due time");
+                None
+            }
+        };
+        let period = scheduler_sleep(chrono::Utc::now(), next_due, max);
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return,
+            () = sleep(period) => {}
+            () = &mut woken => {}
+        }
     }
 }
 
@@ -412,6 +463,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// Issue #101: the loop sleeps until the next due job, within its bounds.
+    #[test]
+    fn the_scheduler_sleeps_until_the_next_due_job_within_bounds() {
+        let now = chrono::Utc::now();
+        let max = Duration::from_secs(30);
+        assert_eq!(scheduler_sleep(now, None, max), max);
+        assert_eq!(
+            scheduler_sleep(now, Some(now + chrono::Duration::seconds(7)), max),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            scheduler_sleep(now, Some(now + chrono::Duration::hours(3)), max),
+            max
+        );
+        // Overdue (a laptop that slept): look again almost at once, without spinning.
+        assert_eq!(
+            scheduler_sleep(now, Some(now - chrono::Duration::hours(3)), max),
+            SCHEDULER_MIN_SLEEP
+        );
+    }
 
     #[tokio::test]
     async fn repeated_work_stops_when_told_to() {

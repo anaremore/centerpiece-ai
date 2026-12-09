@@ -44,7 +44,7 @@ pub use error::{HeartbeatError, HeartbeatResult};
 pub use notify_policy::{
     defer_past_quiet, rule_id_of_fingerprint, schedule_notifications, ClockTime, FatigueState,
     NotificationPrefs, NotifyCandidate, RuleMode, RuleOverride, DEFAULT_DAILY_CAP, DIGEST_TIME,
-    FATIGUE_DISMISSALS, MAX_DAILY_CAP, MIN_DAILY_CAP, MIN_GAP_MINUTES,
+    FATIGUE_DISMISSALS, MAX_DAILY_CAP, MIN_DAILY_CAP, MIN_GAP_MINUTES, USER_REMINDER_RULE_ID,
 };
 pub use push::{validate_ntfy_endpoint, NtfyConfig, PushDispatchReport, PushDispatcher};
 pub use rules::{
@@ -55,7 +55,8 @@ pub use rules::{
 };
 pub use scheduler::{
     advance_next_run_after, compute_initial_next_run, next_wall_clock_after,
-    validate_misfire_policy, validate_timestamp, validate_trigger, JobExecutionContext,
+    validate_job_policy, validate_misfire_policy, validate_timestamp, validate_trigger,
+    JobExecutionContext,
     JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine, SchedulerTickReport,
     DEFAULT_RUN_TIMEOUT_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
 };

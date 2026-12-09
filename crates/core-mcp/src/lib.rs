@@ -18,7 +18,7 @@ pub mod transport;
 
 pub use call::{McpToolCall, McpToolOutput, MAX_ARGUMENT_BYTES};
 pub use error::{McpError, McpResult};
-pub use gate::{GateContext, McpHost, McpInvokeOutcome, DEFAULT_APPROVAL_TTL};
+pub use gate::{GateContext, McpHost, McpInvokeOutcome, WeakMcpHost, DEFAULT_APPROVAL_TTL};
 pub use http::{HttpServerConfig, HttpTransport};
 pub use protocol::MAX_MESSAGE_BYTES;
 pub use registry::{

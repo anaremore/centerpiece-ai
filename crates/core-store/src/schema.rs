@@ -636,6 +636,21 @@ CREATE INDEX IF NOT EXISTS idx_raw_captures_embedding_model ON raw_captures(embe
 CREATE INDEX IF NOT EXISTS idx_tasks_embedding_model ON tasks(embedding_model);
 "#;
 
+/// Version 18 (Issue #101, ADR-062): the general-purpose wall-clock scheduler.
+///
+/// `action_kind` (plaintext metadata, e.g. `notify`, `run_prompt`, `invoke_tool`) and
+/// `created_trust` (`trusted_user` / `untrusted_external`) are both bound into the AAD of
+/// `action_enc` for every row written from now on:
+/// `scheduled_jobs:payload:{id}:{kind}:{trust}:{allow_cloud}:{require_approval}`. A row from
+/// before this version keeps `action_kind = NULL` and its old AAD until it is next saved; such a
+/// row may only hold one of the pre-#101 actions. Existing rows were created by the owner (loopback
+/// REST or the daemon's own maintenance jobs), hence the `trusted_user` default.
+const MIGRATION_V18: &str = r#"
+ALTER TABLE scheduled_jobs ADD COLUMN action_kind TEXT;
+ALTER TABLE scheduled_jobs ADD COLUMN created_trust TEXT NOT NULL DEFAULT 'trusted_user';
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_created ON scheduled_jobs(created_at);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -828,6 +843,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![17_i64, &now],
+        )?;
+    }
+    let has_v18: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 18)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v18 {
+        tx.execute_batch(MIGRATION_V18)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![18_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1617,5 +1644,55 @@ mod tests {
                 .expect("columns");
             assert_eq!(plaintext, 0, "{table} must have no plaintext embedding column");
         }
+    }
+
+    /// Issue #101 (ADR-062): a version-17 database gains `action_kind` (NULL: the row keeps its
+    /// old AAD) and `created_trust` (the owner's existing schedules: `trusted_user`) once, and
+    /// keeps its schedules. Fails without V18 (no such column).
+    #[test]
+    fn version_17_database_gains_schedule_kind_and_trust_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, '');
+             INSERT INTO scheduled_jobs (id, name_enc, trigger_json, misfire_policy_json, action_enc, created_at, updated_at)
+                VALUES ('j1', x'00', '{}', '{}', x'00', '1', '1');",
+        )
+        .expect("v17 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let (v18, kind, trust): (i64, Option<String>, String) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM schema_migrations WHERE version = 18),
+                        action_kind, created_trust
+                 FROM scheduled_jobs WHERE id = 'j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("row");
+        assert_eq!((v18, kind, trust.as_str()), (1, None, "trusted_user"));
     }
 }

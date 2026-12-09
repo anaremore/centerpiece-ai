@@ -47,6 +47,7 @@ mod reflex;
 mod relay;
 mod satellites;
 pub mod rpc;
+mod schedule_tools;
 mod schedules;
 mod session;
 mod setup;
@@ -151,6 +152,7 @@ pub use memory_embed::{
     MemoryEmbeddings, EMBED_BACKFILL_BATCH, MAX_VAULT_EMBED_CHARS, SEMANTIC_MIN_SIMILARITY,
 };
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
+pub use schedule_tools::{start_schedule_tools, SCHEDULES_SERVER_ID};
 pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
     ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,
@@ -946,6 +948,9 @@ fn user_routes() -> Router<AppState> {
         .route("/mcp/tools", get(approvals::list_tools))
         .route("/schedules", get(schedules::list))
         .route("/schedules/:id/runs", get(schedules::runs))
+        // Issue #101: pausing only stops a schedule from firing, so paired devices may do it (a
+        // stolen phone can only silence schedules). Resuming starts it again: this machine only.
+        .route("/schedules/:id/pause", post(schedules::pause))
         // Runs a schedule the owner made once, now (Issue #22). Paired devices may use it: it
         // creates nothing that goes on running, and the job keeps its own privacy limits.
         .route("/schedules/:id/run", post(jobs::run_now))
@@ -1004,6 +1009,7 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/passkey/:id", delete(passkey::delete))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
+        .route("/schedules/:id/resume", post(schedules::resume))
         // Living System Prompts (Issue #12d): approving a proposal, undo and the prompt preview
         // are for this machine only. Reading and removing are in `user_routes` (Issue #65).
         .route("/profile/proposals/:id/decide", post(profile::decide))

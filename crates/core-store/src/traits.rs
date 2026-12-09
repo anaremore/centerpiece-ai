@@ -879,6 +879,12 @@ pub trait ScheduledJobStore: Send + Sync {
     async fn record_job_run(&self, run: &JobRun) -> StoreResult<()>;
     /// Returns recent `JobRun` records for `job_id`, newest first.
     async fn list_job_runs(&self, job_id: Uuid, limit: usize) -> StoreResult<Vec<JobRun>>;
+    /// Issue #101 (`ADR-062`): the earliest `next_run_at` of any enabled job, so the daemon's
+    /// scheduler loop can sleep until it instead of polling. Reads no encrypted column. The
+    /// default (`None`) only makes the loop fall back to its polling period.
+    async fn next_scheduled_run_at(&self) -> StoreResult<Option<DateTime<Utc>>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]

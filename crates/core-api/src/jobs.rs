@@ -11,6 +11,17 @@
 //! `ProactiveInsight` for Pulse and, if push is configured, a notification through the
 //! `PushDispatcher`'s privacy gate. Neither carries anything of the briefing, not even the
 //! schedule's name: only which kind of briefing is ready.
+//!
+//! Issue #101 (`ADR-062`): the general-purpose wall-clock scheduler's three primitives.
+//! - `Notify` raises an actionable `ProactiveInsight` (`user_reminder:` fingerprint, so its
+//!   `notify_at` is "now", past quiet hours, the daily cap and the fatigue guard); its push is a
+//!   fixed metadata-only copy, so the reminder text never crosses `ntfy`, whatever the policy says.
+//! - `RunPrompt` answers the saved prompt strictly on this device: a locked-local thread (its
+//!   messages are pinned), `ForceLocal`, background priority, no tools and no outbound search,
+//!   whatever the job's `allow_cloud` or the privacy preset says.
+//! - `InvokeTool` goes through `McpHost::invoke_scheduled`: read-only and `LowRiskLocal` tools of
+//!   local servers run for a schedule the owner made in person; everything else is queued as a
+//!   1-tap approval (and announced in Pulse) instead of running.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -22,11 +33,13 @@ use async_trait::async_trait;
 use axum::{extract::State, response::IntoResponse, Json};
 use chrono::{DateTime, Duration, Utc};
 use core_heartbeat::{
-    is_thread_digest, safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
-    JobExecutionOutput, JobExecutor, ProposedMutation, PushDispatcher, DEFAULT_RUN_TIMEOUT_SECS,
-    THREAD_DISTILL_REF_PREFIX,
+    is_thread_digest, safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatError,
+    HeartbeatResult, JobExecutionContext, JobExecutionOutput, JobExecutor, ProposedMutation,
+    PushDispatcher, DEFAULT_RUN_TIMEOUT_SECS, THREAD_DISTILL_REF_PREFIX, USER_REMINDER_RULE_ID,
 };
-use core_mcp::{EffectClass, GateContext, McpHost, McpInvokeOutcome, McpResult, McpServerLocality};
+use core_mcp::{
+    EffectClass, GateContext, McpHost, McpInvokeOutcome, McpResult, McpServerLocality, McpToolCall,
+};
 use core_router::{
     LocalPriority, ModelRouter, RetrievedContext, RouteRequest, RouteTarget, RouterError,
     RoutingDecision, StreamChunk, ToolCallDelta,
@@ -36,8 +49,9 @@ use core_store::{
     ScheduledJobStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
 use core_types::{
-    ApprovalStatus, ChatThread, DomainTag, InsightSeverity, JobAction, JobRun, JobRunOutcome,
-    PendingApproval, ProactiveInsight, ScheduledJob, TaskStatus, TrustTaint,
+    classify_prompt, ApprovalStatus, ChatThread, DomainTag, InsightSeverity, JobAction, JobRun,
+    JobRunOutcome, PendingApproval, ProactiveInsight, ScheduledJob, TaintedContext, TaskStatus,
+    TrustTaint,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -110,11 +124,21 @@ impl Executed {
             output: JobExecutionOutput {
                 summary: Some(summary.into()),
                 proposed_mutations: Vec::new(),
+                queued_approval_ids: Vec::new(),
             },
             thread_id: None,
         }
     }
 }
+
+/// Issue #101: the fixed copy of a reminder's push and OS notification. Never the reminder text.
+pub(crate) const REMINDER_PUSH_TITLE: &str = "Reminder";
+const REMINDER_PUSH_BODY: &str = "Open Pulse to see it.";
+/// Issue #101: the fixed copy of the Pulse card for a scheduled action waiting for approval.
+pub(crate) const SCHEDULED_APPROVAL_TITLE: &str = "A scheduled action is waiting for your approval";
+const SCHEDULED_APPROVAL_BODY: &str = "Open Approvals to allow or decline it.";
+/// Longest reminder text shown as a Pulse title.
+const MAX_REMINDER_TITLE_CHARS: usize = 200;
 
 #[async_trait]
 impl JobExecutor for JobRunner {
@@ -202,8 +226,199 @@ impl JobRunner {
                 }
                 return self.run(request).await;
             }
+            JobAction::Notify { message, task_id } => {
+                return self.notify(job, ctx, message, *task_id).await;
+            }
+            JobAction::RunPrompt { prompt, domains } => {
+                return self.run_prompt(job, ctx, prompt, domains).await;
+            }
+            JobAction::InvokeTool {
+                server_id,
+                tool_name,
+                arguments_json,
+            } => {
+                return self
+                    .invoke_tool(job, ctx, server_id, tool_name, arguments_json)
+                    .await;
+            }
         };
         Ok(Executed::summary(summary))
+    }
+
+    /// Issue #101: a reminder or timer. Pulse gets the text; the push gets fixed metadata only.
+    async fn notify(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+        message: &str,
+        task_id: Option<Uuid>,
+    ) -> HeartbeatResult<Executed> {
+        if let Some(task_id) = task_id {
+            let open = self
+                .store
+                .get_task(task_id)
+                .await?
+                .is_some_and(|task| matches!(task.status, TaskStatus::Open | TaskStatus::InProgress));
+            if !open {
+                return Ok(Executed::summary("Not sent: the reminder is already done"));
+            }
+        }
+        let title: String = message.trim().chars().take(MAX_REMINDER_TITLE_CHARS).collect();
+        let insight = ProactiveInsight {
+            id: Uuid::new_v4(),
+            // One per job and slot; a "run now" has a slot of its own.
+            fingerprint: format!(
+                "{USER_REMINDER_RULE_ID}:{}:{}",
+                job.id,
+                ctx.scheduled_for.timestamp()
+            ),
+            title: if title.is_empty() {
+                REMINDER_PUSH_TITLE.to_owned()
+            } else {
+                title
+            },
+            body: "A reminder you set.".to_owned(),
+            redacted_summary: REMINDER_PUSH_TITLE.to_owned(),
+            domain: DomainTag::Tasks,
+            trust: job.created_trust,
+            severity: InsightSeverity::Info,
+            acknowledged: false,
+            created_at: ctx.started_at,
+            snoozed_until: None,
+            task_id,
+        };
+        self.store.insert_insight(&insight).await?;
+        push_metadata_only(self.push.as_deref(), &insight, REMINDER_PUSH_TITLE, REMINDER_PUSH_BODY)
+            .await;
+        Ok(Executed::summary("Reminder sent"))
+    }
+
+    /// Issue #101: a saved prompt, answered strictly on this device. Nothing of it can reach a
+    /// cloud model: the thread is created locked to this device (so the router forces the turn
+    /// local and pins its messages), the target is `ForceLocal`, no tool is offered and outbound
+    /// search is blocked, whatever `job.allow_cloud` or the privacy preset says.
+    async fn run_prompt(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+        prompt: &str,
+        domains: &[DomainTag],
+    ) -> HeartbeatResult<Executed> {
+        let domains: Vec<DomainTag> = if domains.is_empty() {
+            classify_prompt(prompt).domains
+        } else {
+            domains.to_vec()
+        };
+        let context = self.related_memories(prompt, &domains).await?;
+        let thread = ChatThread {
+            id: Uuid::new_v4(),
+            title: job.name.clone(),
+            taint_domains: BTreeSet::new(),
+            trust: job.created_trust,
+            locked_local: true,
+            created_at: ctx.started_at,
+            updated_at: ctx.started_at,
+            archived_at: None,
+        };
+        let mut request = RouteRequest::new(
+            thread.id,
+            prompt,
+            domains.iter().copied(),
+            job.created_trust,
+        );
+        request.retrieved_memories = context;
+        request.verified_cards = self.briefing_cards(prompt, &domains).await?;
+        self.store.create_thread(&thread).await?;
+        request.priority = LocalPriority::Background;
+        request.surface = core_types::TurnSurface::ScheduledBriefing;
+        request.max_tokens = Some(MAX_TOKENS);
+        request.target = RouteTarget::ForceLocal;
+        request.public_search_blocked = true;
+        self.run(request).await
+    }
+
+    /// Issue #101: one tool call of a schedule, through the MCP gate's scheduled entry point.
+    async fn invoke_tool(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+        server_id: &str,
+        tool_name: &str,
+        arguments_json: &str,
+    ) -> HeartbeatResult<Executed> {
+        let invalid = |what: &str| HeartbeatError::InvalidSchedule(what.to_owned());
+        if server_id == crate::schedule_tools::SCHEDULES_SERVER_ID {
+            return Err(invalid("a schedule cannot change schedules"));
+        }
+        let arguments: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(arguments_json)
+                .map_err(|_| invalid("the tool arguments are not a JSON object"))?;
+        let domain = self
+            .mcp
+            .domain(server_id)
+            .ok_or_else(|| invalid("the tool's server is not available"))?;
+        let call = McpToolCall::new(server_id, tool_name, &arguments)
+            .map_err(|err| HeartbeatError::InvalidSchedule(err.to_string()))?;
+        let call = TaintedContext::new(call, domain, job.created_trust);
+        let policy = self.router.policy().await;
+        let outcome = self
+            .mcp
+            .invoke_scheduled(call, &policy)
+            .await
+            .map_err(|err| HeartbeatError::InvalidSchedule(format!("the tool call failed: {err}")))?;
+        match outcome {
+            McpInvokeOutcome::Completed { output } => {
+                if output.as_local_ref().is_error {
+                    return Err(invalid("the tool reported an error"));
+                }
+                Ok(Executed::summary(format!("Ran {server_id}__{tool_name}")))
+            }
+            McpInvokeOutcome::ApprovalRequired { approval_id, .. } => {
+                if let Err(err) = self.announce_approval(job, ctx, approval_id).await {
+                    tracing::warn!(error = %err, job_id = %job.id, "a scheduled approval could not be announced");
+                }
+                Ok(Executed {
+                    output: JobExecutionOutput {
+                        summary: Some(format!("{server_id}__{tool_name} is waiting for approval")),
+                        proposed_mutations: Vec::new(),
+                        queued_approval_ids: vec![approval_id],
+                    },
+                    thread_id: None,
+                })
+            }
+        }
+    }
+
+    /// Issue #101: a Pulse card (and a metadata-only push) for a scheduled call waiting for a tap.
+    async fn announce_approval(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+        approval_id: Uuid,
+    ) -> StoreResult<()> {
+        let insight = ProactiveInsight {
+            id: Uuid::new_v4(),
+            fingerprint: format!("scheduled_approval:{}:{approval_id}", job.id),
+            title: SCHEDULED_APPROVAL_TITLE.to_owned(),
+            body: SCHEDULED_APPROVAL_BODY.to_owned(),
+            redacted_summary: SCHEDULED_APPROVAL_TITLE.to_owned(),
+            domain: DomainTag::Tasks,
+            trust: job.created_trust,
+            severity: InsightSeverity::Info,
+            acknowledged: false,
+            created_at: ctx.started_at,
+            snoozed_until: None,
+            task_id: None,
+        };
+        self.store.insert_insight(&insight).await?;
+        push_metadata_only(
+            self.push.as_deref(),
+            &insight,
+            SCHEDULED_APPROVAL_TITLE,
+            SCHEDULED_APPROVAL_BODY,
+        )
+        .await;
+        Ok(())
     }
 
     /// Runs `job` once, now, outside its schedule (`POST /schedules/:id/run`). Like a scheduled
@@ -238,6 +453,9 @@ impl JobRunner {
             Ok(Ok(executed)) => {
                 thread_id = executed.thread_id;
                 run.summary = executed.output.summary;
+                // Issue #101: approvals the gate already queued (an `InvokeTool` that may not run
+                // unattended).
+                run.approval_ids = executed.output.queued_approval_ids;
                 // Never executed here either: every proposed change waits for the user.
                 for mutation in executed.output.proposed_mutations {
                     let ttl = match mutation.ttl_secs {
@@ -528,6 +746,7 @@ impl JobRunner {
             output: JobExecutionOutput {
                 summary: (!summary.is_empty()).then_some(summary),
                 proposed_mutations,
+                queued_approval_ids: Vec::new(),
             },
             thread_id: stored.then_some(request.thread_id),
         })
@@ -570,7 +789,32 @@ fn briefing_kind(action: &JobAction) -> Option<&'static str> {
         JobAction::MorningBriefing => Some("morning briefing"),
         JobAction::WeeklyReview => Some("weekly review"),
         JobAction::CustomPrompt { .. } => Some("scheduled briefing"),
-        JobAction::HeartbeatSweep | JobAction::ConsolidateMemories => None,
+        JobAction::RunPrompt { .. } => Some("scheduled report"),
+        JobAction::HeartbeatSweep
+        | JobAction::ConsolidateMemories
+        | JobAction::Notify { .. }
+        | JobAction::InvokeTool { .. } => None,
+    }
+}
+
+/// Issue #101: pushes a copy of `insight` that carries only fixed text (`title`, `body`), so the
+/// push is metadata-only whichever way the privacy gate decides (a `CloudAllowed` domain would
+/// otherwise let the real title cross a non-loopback relay). A failed push is logged only.
+async fn push_metadata_only(
+    push: Option<&PushDispatcher>,
+    insight: &ProactiveInsight,
+    title: &str,
+    body: &str,
+) {
+    let Some(push) = push else { return };
+    let copy = ProactiveInsight {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        redacted_summary: title.to_owned(),
+        ..insight.clone()
+    };
+    if let Err(err) = push.dispatch(&copy).await {
+        tracing::warn!(error = %err, "a scheduler notification could not be pushed");
     }
 }
 
@@ -702,6 +946,7 @@ mod tests {
             status: core_types::JobStatus::default(),
             allow_cloud: false,
             mutating_actions_require_approval: true,
+            created_trust: TrustTaint::TrustedUser,
             created_at: now,
             updated_at: now,
         }
