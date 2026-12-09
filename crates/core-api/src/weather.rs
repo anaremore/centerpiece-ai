@@ -778,15 +778,9 @@ const WEATHER_WORDS: &[&str] = &[
     "weather",
     "forecast",
     "forecasts",
-    "temperature",
-    "temperatures",
-    "temp",
-    "temps",
-    "rain",
     "raining",
     "rainy",
     "rainfall",
-    "snow",
     "snowing",
     "snowy",
     "snowfall",
@@ -804,6 +798,22 @@ const WEATHER_WORDS: &[&str] = &[
     "sunscreen",
     "fahrenheit",
     "celsius",
+];
+
+/// Issue #109 review (SF2): ambiguous words (`temperature`, `rain`, `snow`) that require a
+/// weather-context cue (and must not match LLM/music/OS noise like "model temperature" or
+/// "Purple Rain").
+const CONTEXTUAL_WEATHER_WORDS: &[&str] = &["temperature", "temperatures", "rain", "snow"];
+
+const WEATHER_CONTEXT_CUES: &[&str] = &[
+    "outside", "today", "tomorrow", "tonight", "this", "next", "week", "weekend", "forecast",
+    "weather", "currently", "current", "high", "low", "chance", "expect", "expected", "will",
+    "going", "degrees", "in",
+];
+
+const WEATHER_NOISE_WORDS: &[&str] = &[
+    "model", "llm", "ollama", "prompt", "sampling", "folder", "directory", "dir", "file",
+    "purple", "song", "album", "track", "play", "prince",
 ];
 
 const WEATHER_PHRASES: &[&[&str]] = &[
@@ -841,11 +851,24 @@ fn tokenize_lower(message: &str) -> Vec<String> {
 }
 
 /// Deterministic check for whether `message` asks about the weather.
-/// Avoids false positives on common tech/chat words like `"cloud"`, `"cold start"`, `"hot take"`.
+/// Avoids false positives on common tech/chat words like `"cloud"`, `"cold start"`, `"hot take"`,
+/// `"model temperature"`, `"temp folder"`, or `"Purple Rain"`.
 #[must_use]
 pub fn asks_for_weather(message: &str) -> bool {
     let tokens = tokenize_lower(message);
     if tokens.iter().any(|t| WEATHER_WORDS.contains(&t.as_str())) {
+        return true;
+    }
+    if tokens
+        .iter()
+        .any(|t| CONTEXTUAL_WEATHER_WORDS.contains(&t.as_str()))
+        && tokens
+            .iter()
+            .any(|t| WEATHER_CONTEXT_CUES.contains(&t.as_str()))
+        && !tokens
+            .iter()
+            .any(|t| WEATHER_NOISE_WORDS.contains(&t.as_str()))
+    {
         return true;
     }
     WEATHER_PHRASES.iter().any(|phrase| {
@@ -1109,14 +1132,20 @@ pub(crate) async fn with_prehydrated_card(
 }
 
 /// Hydrates `ResponseCard::Weather` for scheduled morning briefings (#101) when
-/// `VaultSettings::weather_location` is configured and `DomainTag::Public` is `CloudAllowed`.
-/// Never fails the briefing on network error; returns `None` under `StrictLocal`.
+/// `VaultSettings::weather_location` is configured, `allow_cloud` is enabled for the job,
+/// `policy.background_allow_cloud` is true, and `DomainTag::Public` is `CloudAllowed`.
+/// Never fails the briefing on network error; returns `None` when background cloud is off or under
+/// `StrictLocal` (Issue #109 review B1).
 pub(crate) async fn hydrate_morning_briefing_card(
     service: &WeatherService,
     store: &SqliteStore,
     policy: &PrivacyPolicy,
+    allow_cloud: bool,
 ) -> Option<HydratedCard> {
-    if policy.policy_for(DomainTag::Public) != DomainPolicy::CloudAllowed {
+    if !allow_cloud
+        || !policy.background_allow_cloud
+        || policy.policy_for(DomainTag::Public) != DomainPolicy::CloudAllowed
+    {
         return None;
     }
     let loc = load_vault_settings(store)
@@ -1127,6 +1156,7 @@ pub(crate) async fn hydrate_morning_briefing_card(
         .validated()
         .ok()?;
     let cleared = TaintedContext::new(loc, DomainTag::Public, TrustTaint::TrustedUser)
+        .as_background()
         .try_into_cloud_payload(policy, None)
         .ok()?;
     match service.fetch_forecast(cleared).await {

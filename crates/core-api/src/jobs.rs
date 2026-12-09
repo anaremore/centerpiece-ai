@@ -212,6 +212,7 @@ impl JobRunner {
                     &self.weather,
                     &self.store,
                     &policy,
+                    job.allow_cloud && ctx.allow_cloud,
                 )
                 .await;
                 if context.is_empty() && weather_card.is_none() {
@@ -384,16 +385,25 @@ impl JobRunner {
         );
         request.retrieved_memories = context;
         request.verified_cards = self.briefing_cards(prompt, &domains).await?;
-        // Issue #109: scheduled local reports asking for weather also get the configured
-        // weather card when `DomainTag::Public` is `CloudAllowed` (only static coords leave;
-        // the model prompt itself still runs strictly ForceLocal).
-        if crate::weather::asks_for_weather(prompt)
+        // Issue #109 (+ review B1 / SF1): scheduled local reports asking for weather also get the
+        // configured weather card only when `background_allow_cloud` & `allow_cloud` permit it and
+        // no weather card was already hydrated for this run (preventing double Open-Meteo fetches).
+        let has_weather_card = request
+            .verified_cards
+            .iter()
+            .any(|c| matches!(c.card, core_types::ResponseCard::Weather { .. }));
+        if !has_weather_card
+            && crate::weather::asks_for_weather(prompt)
             && request.verified_cards.len() < core_types::MAX_TURN_CARDS
         {
             let policy = self.router.policy().await;
-            if let Some(card) =
-                crate::weather::hydrate_morning_briefing_card(&self.weather, &self.store, &policy)
-                    .await
+            if let Some(card) = crate::weather::hydrate_morning_briefing_card(
+                &self.weather,
+                &self.store,
+                &policy,
+                job.allow_cloud && ctx.allow_cloud,
+            )
+            .await
             {
                 request.verified_cards =
                     crate::web_images::with_web_card(&request.verified_cards, card);

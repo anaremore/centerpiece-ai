@@ -563,21 +563,97 @@ async fn prehydration_and_morning_briefing_respect_config_and_privacy() {
         TrustTaint::TrustedUser,
     );
     assert!(prehydrate_weather_card(&state, &req).await.is_none());
-    assert!(hydrate_morning_briefing_card(&state.weather, &state.store, &policy)
-        .await
-        .is_none());
+    assert!(
+        hydrate_morning_briefing_card(&state.weather, &state.store, &policy, true)
+            .await
+            .is_none()
+    );
 
-    // Configured: both pre-hydration and morning briefing hydrate `ResponseCard::Weather`.
+    // Configured: interactive pre-hydration hydrates `ResponseCard::Weather`, while morning
+    // briefing MUST stay silent under default `BalancedAsk` (`background_allow_cloud == false`,
+    // Issue #109 review B1).
     save_weather_location(&state.store, Some(austin())).await;
     let card = prehydrate_weather_card(&state, &req)
         .await
         .expect("prehydrated weather card");
     assert!(matches!(card.card, ResponseCard::Weather { .. }));
 
-    let briefing_card = hydrate_morning_briefing_card(&state.weather, &state.store, &policy)
-        .await
-        .expect("briefing weather card");
+    assert!(
+        hydrate_morning_briefing_card(&state.weather, &state.store, &policy, true)
+            .await
+            .is_none(),
+        "default BalancedAsk has background_allow_cloud = false and must not fetch weather"
+    );
+
+    // When both `policy.background_allow_cloud` and `allow_cloud` are true, morning briefing hydrates.
+    let mut bg_policy = policy.clone();
+    bg_policy.background_allow_cloud = true;
+    assert!(
+        hydrate_morning_briefing_card(&state.weather, &state.store, &bg_policy, false)
+            .await
+            .is_none(),
+        "job allow_cloud = false must suppress briefing weather"
+    );
+    let briefing_card =
+        hydrate_morning_briefing_card(&state.weather, &state.store, &bg_policy, true)
+            .await
+            .expect("briefing weather card when background_allow_cloud and allow_cloud are true");
     assert!(matches!(briefing_card.card, ResponseCard::Weather { .. }));
+
+    // SF4: pre-hydration refuses a thread carrying private `taint_domains` or `locked_local`.
+    let tainted_thread = ChatThread {
+        id: Uuid::new_v4(),
+        title: "Finance".to_owned(),
+        taint_domains: BTreeSet::from([DomainTag::Finance]),
+        trust: TrustTaint::TrustedUser,
+        locked_local: false,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        archived_at: None,
+    };
+    state.store.create_thread(&tainted_thread).await.expect("tainted thread");
+    let tainted_req = RouteRequest::new(
+        tainted_thread.id,
+        "What's the weather today?",
+        [DomainTag::Public],
+        TrustTaint::TrustedUser,
+    );
+    assert!(prehydrate_weather_card(&state, &tainted_req).await.is_none());
+
+    let locked_thread = ChatThread {
+        id: Uuid::new_v4(),
+        title: "Locked".to_owned(),
+        taint_domains: BTreeSet::new(),
+        trust: TrustTaint::TrustedUser,
+        locked_local: true,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        archived_at: None,
+    };
+    state.store.create_thread(&locked_thread).await.expect("locked thread");
+    let locked_req = RouteRequest::new(
+        locked_thread.id,
+        "What's the weather today?",
+        [DomainTag::Public],
+        TrustTaint::TrustedUser,
+    );
+    assert!(prehydrate_weather_card(&state, &locked_req).await.is_none());
+
+    // SF2: negative controls for common LLM / OS / music phrases must not trigger weather.
+    for non_weather in [
+        "What temperature should I set for the local model?",
+        "clear the temp folder",
+        "play Purple Rain",
+    ] {
+        assert!(!asks_for_weather(non_weather), "false positive: {non_weather}");
+    }
+    for real_weather in [
+        "What's the temperature outside today?",
+        "Will it rain tomorrow?",
+        "Is snow expected this weekend?",
+    ] {
+        assert!(asks_for_weather(real_weather), "missed weather: {real_weather}");
+    }
 
     // Asking about another city skips pre-hydrating the saved home city.
     let tokyo_req = RouteRequest::new(
@@ -592,9 +668,11 @@ async fn prehydration_and_morning_briefing_respect_config_and_privacy() {
     let strict = PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal);
     state.router.update_policy(strict.clone()).await;
     assert!(prehydrate_weather_card(&state, &req).await.is_none());
-    assert!(hydrate_morning_briefing_card(&state.weather, &state.store, &strict)
-        .await
-        .is_none());
+    assert!(
+        hydrate_morning_briefing_card(&state.weather, &state.store, &strict, true)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
