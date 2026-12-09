@@ -147,15 +147,26 @@ pub fn follow_up(
         .iter()
         .take(MAX_ACTION_BREADCRUMBS)
         .map(|(call, _)| {
+            // Issue #110 review (N1): never echo the search query into stored action breadcrumbs.
+            let args_json = if call.server_id() == crate::os_tools::PERSONAL_SERVER_ID
+                && call.tool_name() == crate::os_tools::SEARCH_CONVERSATIONS
+            {
+                "{}"
+            } else {
+                call.arguments_json()
+            };
             action_breadcrumb(
                 &format!("{}__{}", call.server_id(), call.tool_name()),
-                call.arguments_json(),
+                args_json,
             )
         })
         .collect();
     for (call, output) in results {
         next.input_domains.extend(output.domains().iter().copied());
         next.input_trust = next.input_trust.combine(output.trust());
+        if output.is_force_local_only() {
+            next.force_local_only = true;
+        }
         let result = output.as_local_ref();
         let mut text = result.text();
         if text.is_empty() {

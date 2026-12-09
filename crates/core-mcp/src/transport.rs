@@ -1,6 +1,6 @@
 //! Transport traits, and the client for MCP servers that run as a child process (stdio).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_types::{CloudCleared, TaintedContext, ENV_PREFIX};
+use core_types::{CloudCleared, DomainTag, TaintedContext, ENV_PREFIX};
 #[cfg(windows)]
 use process_wrap::tokio::{CreationFlags, JobObject};
 #[cfg(unix)]
@@ -67,6 +67,17 @@ const INHERITED_ENV: &[&str] = &[
     "PATHEXT",
 ];
 
+/// Additional privacy taint observed by an in-process local transport while producing a tool
+/// output (for example, searching past conversations across multiple domains).
+///
+/// Monotonic only: [`crate::McpHost`] merges `domains` and `force_local_only` on top of the
+/// server's configured domain, `TrustTaint::UntrustedExternal`, and the input call's taint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalOutputTaint {
+    pub domains: BTreeSet<DomainTag>,
+    pub force_local_only: bool,
+}
+
 /// A server that keeps data on this device or the home network.
 #[async_trait]
 pub trait LocalMcpTransport: Send + Sync {
@@ -78,14 +89,27 @@ pub trait LocalMcpTransport: Send + Sync {
     async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput>;
 
     /// [`Self::call_tool`], with where the call came from: its trust, domains and whether a
-    /// person was waiting. The gate always calls this one. An in-process server that stores what
-    /// it is given overrides it to keep that provenance (a call proposed by untrusted content and
-    /// then approved is still untrusted content); every other server can ignore it.
+    /// person was waiting. The gate calls [`Self::call_tool_tainted_with_output`], which defaults
+    /// to this method. An in-process server that stores what it is given overrides it to keep
+    /// that provenance (a call proposed by untrusted content and then approved is still untrusted
+    /// content); every other server can ignore it.
     async fn call_tool_tainted(
         &self,
         call: &TaintedContext<McpToolCall>,
     ) -> McpResult<McpToolOutput> {
         self.call_tool(call.as_local_ref()).await
+    }
+
+    /// Like [`Self::call_tool_tainted`], also returning any extra [`LocalOutputTaint`] observed
+    /// while executing the call (for example, matched thread domains and a `force_local_only`
+    /// lock). Strictly monotonic: the host still merges `target.domain`, `UntrustedExternal`,
+    /// and the input call's taint on top.
+    async fn call_tool_tainted_with_output(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<(McpToolOutput, LocalOutputTaint)> {
+        let output = self.call_tool_tainted(call).await?;
+        Ok((output, LocalOutputTaint::default()))
     }
 }
 
