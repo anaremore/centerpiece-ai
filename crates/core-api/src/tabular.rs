@@ -1352,7 +1352,7 @@ impl TabularEngine {
     ) -> Result<QueryResult, TabularError> {
         let validated_sql = validate_readonly_sql(sql)?;
         let limit = max_rows.unwrap_or(MAX_QUERY_ROWS).clamp(1, MAX_QUERY_ROWS);
-        let _permit = Arc::clone(Self::query_semaphore())
+        let permit = Arc::clone(Self::query_semaphore())
             .acquire_owned()
             .await
             .map_err(|_| TabularError::Internal)?;
@@ -1361,6 +1361,7 @@ impl TabularEngine {
         let _abort_guard = AbortOnDrop(Arc::clone(&abort_flag));
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             execute_locked_query(&conn, &validated_sql, limit, timeout, &abort_flag)
         })
         .await
