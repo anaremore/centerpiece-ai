@@ -285,6 +285,20 @@ pub trait GoogleApiTransport: Send + Sync {
     async fn delete(&self, _url: &Url, _access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
         Err(ConnectorError::Http("this Google transport cannot DELETE".to_owned()))
     }
+
+    /// `GET` of a Google Photos Picker thumbnail (`baseUrl=w1280-h1280`, Issue #114, ADR-067)
+    /// bounded by `max_bytes`. Production enforces `.googleusercontent.com`/`.ggpht.com` host
+    /// pinning, public-only DNS, zero redirects, and no proxy.
+    async fn get_photo_bytes(
+        &self,
+        _url: &Url,
+        _access_token: &str,
+        _max_bytes: usize,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        Err(ConnectorError::Http(
+            "this Google transport cannot download photos".to_owned(),
+        ))
+    }
 }
 
 /// Requests over the public-only HTTPS client (`https_only`, `PublicOnlyResolver`, no proxy, no
@@ -365,6 +379,28 @@ impl GoogleApiTransport for HttpsGoogleApiTransport {
 
     async fn delete(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
         self.send(reqwest::Method::DELETE, url, access_token, None).await
+    }
+
+    async fn get_photo_bytes(
+        &self,
+        url: &Url,
+        access_token: &str,
+        max_bytes: usize,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        crate::google_photos::validate_google_photo_url(url.as_str())?;
+        require_public_https(url)?;
+        let cap = max_bytes.min(crate::google_photos::MAX_PHOTO_THUMB_BYTES);
+        let response = self
+            .client()?
+            .get(url.clone())
+            .header(AUTHORIZATION, build_bearer_header(access_token)?)
+            .header(ACCEPT, "image/jpeg, image/png, image/webp")
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error("Google Photos thumbnail download failed", err))?;
+        let status = response.status().as_u16();
+        let body = read_bounded_body(response, cap).await?;
+        Ok(GoogleApiResponse { status, body })
     }
 }
 

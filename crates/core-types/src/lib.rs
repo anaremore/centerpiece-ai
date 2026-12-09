@@ -11,6 +11,7 @@ pub mod logfile;
 pub mod models;
 pub mod privacy;
 pub mod profile;
+pub mod raster;
 pub mod scrub;
 pub mod surface;
 
@@ -33,9 +34,9 @@ pub use cards::{
     MAX_CALENDAR_EVENTS, MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES,
     MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
     MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
-    https_host, is_opaque_id, public_https_host, WeatherDayItem, WebImageItem, WebLinkItem,
-    WebSearchHit, MAX_WEATHER_DAYS, MAX_WEB_IMAGE_DIMENSION, MAX_WEB_IMAGE_ID_CHARS,
-    MAX_WEB_IMAGE_ITEMS, MAX_WEB_IMAGE_LINKS, MAX_WEB_SEARCH_RESULTS,
+    https_host, is_opaque_id, public_https_host, VaultPhotoCardItem, WeatherDayItem, WebImageItem,
+    WebLinkItem, WebSearchHit, MAX_VAULT_PHOTOS, MAX_WEATHER_DAYS, MAX_WEB_IMAGE_DIMENSION,
+    MAX_WEB_IMAGE_ID_CHARS, MAX_WEB_IMAGE_ITEMS, MAX_WEB_IMAGE_LINKS, MAX_WEB_SEARCH_RESULTS,
     MAX_WEB_SEARCH_SNIPPET_CHARS, MAX_WEB_SEARCH_TITLE_CHARS, MAX_WEB_URL_CHARS,
     WEB_SEARCH_SOURCE_LABELS,
 };
@@ -62,8 +63,12 @@ pub use models::{
     JobStatus, LedgerTransaction, MemoryEntry, MisfirePolicy, PairedDevice,
     ParseCalendarEventStatusError, ParseDeliveryOutcomeError, ParseInsightResolutionReasonError,
     ParseJobRunOutcomeError, PendingApproval, ProactiveInsight,
-    RawCapture, ScheduledJob, TaskItem, TaskStatus, TriggerSpec, UnknownName, MAX_SCHEDULER_YEAR,
-    MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
+    RawCapture, ScheduledJob, TaskItem, TaskStatus, TriggerSpec, UnknownName, VaultPhotoBlob,
+    VaultPhotoRecord, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
+};
+pub use raster::{
+    validate_raster_image, ImageFormat, ImageRejection, RasterInfo, MAX_RASTER_BYTES,
+    MAX_RASTER_PIXELS, MAX_RASTER_SIDE,
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,

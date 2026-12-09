@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use core_store::{MemoryFilter, MemoryStore, SqliteStore};
+use core_store::{MemoryFilter, MemoryStore, SqliteStore, VaultPhotoFilter, VaultPhotoStore};
 
 use super::*;
 use crate::google_test_support::{any, connected, FakeGoogleApi, ACCESS, ACCOUNT, REFRESH};
@@ -242,4 +242,303 @@ async fn no_page_is_fetched_past_the_cap() {
     let stats = h.client.list_and_ingest_media_items(SESSION, &h.sink).await.expect("import");
     assert_eq!(stats.items_ingested, MAX_PICKED_ITEMS);
     assert_eq!(h.api.calls_to("GET", ITEMS).len(), 1);
+}
+
+fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type, etc.
+    out.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+    out
+}
+
+fn minimal_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08,
+    ];
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]);
+    out
+}
+
+/// Issue #114 (`ADR-067`): live Picker import fetches `baseUrl=w1280-h1280` with Bearer auth,
+/// validates magic bytes & dimensions, and seals the thumbnail into `vault_photos` while never
+/// persisting `baseUrl` in memories, errors, or `Debug`.
+#[tokio::test]
+async fn picker_import_downloads_validates_and_encrypts_thumbnail() {
+    let h = Harness::picker().await;
+    let png = minimal_png(1280, 960);
+    h.api.on(
+        "GET",
+        ITEMS,
+        any,
+        200,
+        json!({ "mediaItems": [media_item("photo-1", "IMG_BEACH.png")] }).to_string(),
+    );
+    h.api.on_bytes(
+        "GET_PHOTO",
+        "/SECRET-PIXELS-LINK=w1280-h1280",
+        any,
+        200,
+        png.clone(),
+    );
+
+    let stats = h
+        .client
+        .list_and_ingest_media_items(SESSION, &h.sink)
+        .await
+        .expect("import");
+    assert_eq!(stats.items_ingested, 1);
+    assert!(stats.errors.is_empty(), "unexpected errors: {:?}", stats.errors);
+
+    // Confirm `=w1280-h1280` suffix and Bearer token were sent.
+    let photo_calls: Vec<_> = h
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "GET_PHOTO")
+        .collect();
+    assert_eq!(photo_calls.len(), 1);
+    assert_eq!(
+        photo_calls[0].url.as_str(),
+        "https://lh3.googleusercontent.com/SECRET-PIXELS-LINK=w1280-h1280"
+    );
+    assert_eq!(photo_calls[0].token, ACCESS);
+
+    // Confirm `vault_photos` holds the decrypted thumbnail with magic-byte MIME (`image/png`,
+    // overriding the JSON's claimed `image/jpeg`!) and real header dimensions.
+    let photos = h
+        .store
+        .list_vault_photos(&VaultPhotoFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(photos.len(), 1);
+    assert_eq!(photos[0].filename, "IMG_BEACH.png");
+    assert_eq!(photos[0].mime_type, "image/png");
+    assert_eq!((photos[0].width, photos[0].height), (1280, 960));
+    assert_eq!(photos[0].camera.as_deref(), Some("Google Pixel 9"));
+    assert_eq!((photos[0].original_width, photos[0].original_height), (Some(4032), Some(3024)));
+    assert_eq!(photos[0].trust, TrustTaint::UntrustedExternal);
+
+    let blob = h
+        .store
+        .get_vault_photo_blob(photos[0].id)
+        .await
+        .expect("blob")
+        .expect("some");
+    assert_eq!(blob.mime_type, "image/png");
+    assert_eq!(blob.bytes.as_slice(), png.as_slice());
+
+    // Confirm `baseUrl` never leaked into the metadata memory.
+    let memories = h.memories().await;
+    assert_eq!(memories.len(), 1);
+    assert!(!memories[0].content.contains("SECRET-PIXELS-LINK"));
+    assert!(!memories[0].content.contains("googleusercontent"));
+
+    // Existing `=` sizing suffix is preserved, not doubled.
+    let already_sized = photo_thumbnail_url("https://lh3.googleusercontent.com/abc=s512").expect("sized");
+    assert_eq!(already_sized.as_str(), "https://lh3.googleusercontent.com/abc=s512");
+    assert!(validate_google_photo_url("https://lh3.ggpht.com/xyz").is_ok());
+}
+
+/// Issue #114 (`ADR-067`): SSRF defense refuses every non-Google host, bare suffix, `http://`,
+/// explicit port, userinfo, private IP literal, and control/whitespace URL BEFORE touching the
+/// transport (0 network calls!), while still importing metadata cleanly with non-PII errors.
+#[tokio::test]
+async fn ssrf_base_urls_are_refused_with_zero_transport_calls() {
+    let h = Harness::picker().await;
+    let bad_urls = [
+        "https://evil.example/img",
+        "http://lh3.googleusercontent.com/img",
+        "https://googleusercontent.com/img",
+        "https://ggpht.com/img",
+        "https://evil-googleusercontent.com/img",
+        "https://lh3.googleusercontent.com.evil.example/img",
+        "https://lh3.googleusercontent.com:8443/img",
+        "https://user:pass@lh3.googleusercontent.com/img",
+        "https://127.0.0.1/img",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/img",
+        "https://10.0.0.1/img",
+        "https://lh3.googleusercontent.com/a b",
+        "https://lh3.googleusercontent.com/img\n",
+        "https://lh3.googleusercontent.com/img#frag",
+    ];
+    let items: Vec<_> = bad_urls
+        .iter()
+        .enumerate()
+        .map(|(i, url)| {
+            json!({
+                "id": format!("ssrf-{i}"),
+                "createTime": "2026-07-04T18:30:00Z",
+                "type": "PHOTO",
+                "mediaFile": {
+                    "baseUrl": url,
+                    "mimeType": "image/jpeg",
+                    "filename": format!("SSRF_{i}.jpg")
+                }
+            })
+        })
+        .collect();
+    h.api.on("GET", ITEMS, any, 200, json!({ "mediaItems": items }).to_string());
+
+    let stats = h
+        .client
+        .list_and_ingest_media_items(SESSION, &h.sink)
+        .await
+        .expect("import");
+    // Metadata memories still import, zero photo downloads attempted, zero vault_photos written.
+    assert_eq!(stats.items_ingested, bad_urls.len());
+    assert_eq!(
+        h.api.calls().into_iter().filter(|c| c.method == "GET_PHOTO").count(),
+        0,
+        "SSRF URLs must be rejected before any transport call"
+    );
+    assert!(h
+        .store
+        .list_vault_photos(&VaultPhotoFilter::default())
+        .await
+        .expect("list")
+        .is_empty());
+    // Errors never leak URLs or filenames.
+    for err in &stats.errors {
+        assert!(!err.contains("evil.example") && !err.contains("169.254") && !err.contains("SSRF_"), "{err}");
+    }
+}
+
+/// Issue #114 (`ADR-067`): > 1 MiB bodies, fake `Content-Type: image/jpeg` containing HTML/SVG,
+/// and pixel-bomb dimensions (> 4096x4096) are ALL refused before touching `vault_photos`.
+#[tokio::test]
+async fn oversized_non_raster_and_pixel_bomb_thumbnails_are_refused() {
+    let h = Harness::picker().await;
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("oversized", vec![0xFF; MAX_PHOTO_THUMB_BYTES + 1]),
+        ("html-spoof", b"<html><script>alert(1)</script></html>".to_vec()),
+        ("svg-spoof", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec()),
+        ("pixel-bomb", minimal_jpeg(4097, 4097)),
+    ];
+    let items: Vec<_> = cases
+        .iter()
+        .map(|(id, _)| {
+            json!({
+                "id": id,
+                "createTime": "2026-07-04T18:30:00Z",
+                "type": "PHOTO",
+                "mediaFile": {
+                    "baseUrl": format!("https://lh3.googleusercontent.com/{id}"),
+                    "mimeType": "image/jpeg",
+                    "filename": format!("{id}.jpg")
+                }
+            })
+        })
+        .collect();
+    h.api.on("GET", ITEMS, any, 200, json!({ "mediaItems": items }).to_string());
+    for (id, bytes) in cases {
+        h.api.on_bytes("GET_PHOTO", &format!("/{id}=w1280-h1280"), any, 200, bytes);
+    }
+
+    let stats = h
+        .client
+        .list_and_ingest_media_items(SESSION, &h.sink)
+        .await
+        .expect("import");
+    assert_eq!(stats.items_ingested, 4);
+    assert_eq!(stats.errors.len(), 4, "{:?}", stats.errors);
+    assert!(
+        h.store
+            .list_vault_photos(&VaultPhotoFilter::default())
+            .await
+            .expect("list")
+            .is_empty(),
+        "no rejected thumbnail may enter vault_photos"
+    );
+}
+
+/// Issue #114 (`SF-1`): re-picking an already-imported photo makes zero additional `GET_PHOTO`
+/// requests and preserves the original `ingested_at` timestamp so `forget_since` does not erase
+/// older thumbnails.
+#[tokio::test]
+async fn repicking_existing_photo_skips_redownload_and_preserves_ingested_at() {
+    use core_store::ForgetStore;
+
+    let h = Harness::picker().await;
+    let png = minimal_png(800, 600);
+    let source = google_photos_source(ACCOUNT);
+    let thumb_key = compute_dedup_key(&source, "google_photos_thumb", b"already-imported");
+    let photo_id = deterministic_uuid(&thumb_key);
+    let old_ingested = Utc::now() - chrono::Duration::hours(4);
+
+    h.store
+        .upsert_vault_photo(
+            &VaultPhotoRecord {
+                id: photo_id,
+                source,
+                external_id: "already-imported".to_owned(),
+                filename: "IMG_KEEP.png".to_owned(),
+                taken_at: Utc::now() - chrono::Duration::days(10),
+                ingested_at: old_ingested,
+                mime_type: "image/png".to_owned(),
+                byte_len: u32::try_from(png.len()).expect("len"),
+                width: 800,
+                height: 600,
+                camera: Some("Google Pixel 9".to_owned()),
+                original_width: Some(4032),
+                original_height: Some(3024),
+                trust: TrustTaint::UntrustedExternal,
+            },
+            &png,
+        )
+        .await
+        .expect("seed existing photo");
+
+    h.api.on(
+        "GET",
+        ITEMS,
+        any,
+        200,
+        json!({ "mediaItems": [media_item("already-imported", "IMG_KEEP.png")] }).to_string(),
+    );
+    h.api.on_bytes(
+        "GET_PHOTO",
+        "/SECRET-PIXELS-LINK=w1280-h1280",
+        any,
+        200,
+        png.clone(),
+    );
+
+    let stats = h
+        .client
+        .list_and_ingest_media_items(SESSION, &h.sink)
+        .await
+        .expect("re-import");
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+
+    let photo_calls = h
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "GET_PHOTO")
+        .count();
+    assert_eq!(photo_calls, 0, "already-stored thumbnail must not be re-downloaded");
+
+    let stored = h
+        .store
+        .list_vault_photos(&VaultPhotoFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].ingested_at.timestamp(), old_ingested.timestamp());
+
+    let counts = h
+        .store
+        .forget_since(Utc::now() - chrono::Duration::minutes(15))
+        .await
+        .expect("forget");
+    assert_eq!(counts.vault_photos, 0);
+    assert!(h.store.get_vault_photo_blob(photo_id).await.expect("get").is_some());
 }

@@ -751,6 +751,33 @@ CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_fingerprint
     ON proactive_insights(acknowledged, fingerprint);
 "#;
 
+/// Issue #114 (`ADR-067`): encrypted imported photo thumbnails (`vault_photos`).
+///
+/// Metadata (`external_id`, `filename`, `camera`, `original_width`, `original_height`) is sealed
+/// in `meta_enc` and raster thumbnail bytes (`<= 1 MiB`, `1..=4096` per side, `JPEG`/`PNG`/`WebP`)
+/// are sealed in `thumb_enc` via `VaultCipher` under row-bound AEAD AADs. Lookup/uniqueness uses
+/// only the keyed HMAC-SHA256 `VaultCipher::blind_index` (`external_id_index`).
+const MIGRATION_V22: &str = r#"
+CREATE TABLE IF NOT EXISTS vault_photos (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id_index TEXT NOT NULL,
+    taken_at TEXT NOT NULL,
+    ingested_at TEXT NOT NULL,
+    mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+    byte_len INTEGER NOT NULL CHECK (byte_len > 0 AND byte_len <= 1048576),
+    width INTEGER NOT NULL CHECK (width > 0 AND width <= 4096),
+    height INTEGER NOT NULL CHECK (height > 0 AND height <= 4096),
+    trust TEXT NOT NULL DEFAULT 'untrusted_external' CHECK (trust = 'untrusted_external'),
+    meta_enc BLOB NOT NULL,
+    thumb_enc BLOB NOT NULL,
+    UNIQUE(source, external_id_index)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_photos_taken_at ON vault_photos(taken_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vault_photos_source_taken_at ON vault_photos(source, taken_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vault_photos_ingested_at ON vault_photos(ingested_at);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -991,6 +1018,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![21_i64, &now],
+        )?;
+    }
+    let has_v22: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 22)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v22 {
+        tx.execute_batch(MIGRATION_V22)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![22_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -2096,6 +2135,97 @@ mod tests {
                 rusqlite::params![valid],
             )
             .unwrap_or_else(|err| panic!("reason {valid:?} should be accepted: {err}"));
+        }
+    }
+
+    /// Issue #114 (`ADR-067`): a version-21 database upgrades idempotently to version 22, gaining
+    /// `vault_photos` and its indexes while enforcing SQLite `CHECK` constraints on `mime_type`,
+    /// `byte_len`, `width`, `height`, and `trust`.
+    #[test]
+    fn version_21_database_gains_vault_photos_with_check_constraints() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+            MIGRATION_V18,
+            MIGRATION_V19,
+            MIGRATION_V20,
+            MIGRATION_V21,
+        ] {
+            conn.execute_batch(batch).expect("v21 schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''),
+                       (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, ''), (18, ''), (19, ''), (20, ''), (21, '');",
+        )
+        .expect("v21 seed");
+
+        apply_migrations(&mut conn).expect("upgrade to v22");
+        apply_migrations(&mut conn).expect("reopen is idempotent");
+
+        let v22: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 22",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v22");
+        assert_eq!(v22, 1);
+
+        for index in [
+            "idx_vault_photos_taken_at",
+            "idx_vault_photos_source_taken_at",
+            "idx_vault_photos_ingested_at",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |r| r.get(0),
+                )
+                .expect("index");
+            assert!(exists, "{index}");
+        }
+
+        // Valid insert succeeds.
+        conn.execute(
+            "INSERT INTO vault_photos
+                (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p1', 'google:photos:me', 'idx1', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/jpeg', 128, 640, 480, 'untrusted_external', x'00', x'00')",
+            [],
+        )
+        .expect("valid vault photo");
+
+        // Invalid MIME, oversized byte_len, invalid dimensions, or trusted_user must be refused.
+        for bad_sql in [
+            "INSERT INTO vault_photos (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p2', 's', 'i2', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/svg+xml', 128, 640, 480, 'untrusted_external', x'00', x'00')",
+            "INSERT INTO vault_photos (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p3', 's', 'i3', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/png', 1048577, 640, 480, 'untrusted_external', x'00', x'00')",
+            "INSERT INTO vault_photos (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p4', 's', 'i4', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/webp', 128, 4097, 480, 'untrusted_external', x'00', x'00')",
+            "INSERT INTO vault_photos (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p5', 's', 'i5', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/jpeg', 128, 640, 480, 'trusted_user', x'00', x'00')",
+            "INSERT INTO vault_photos (id, source, external_id_index, taken_at, ingested_at, mime_type, byte_len, width, height, trust, meta_enc, thumb_enc)
+             VALUES ('p6', 's', 'i6', '2026-07-04T00:00:00Z', '2026-12-09T00:00:00Z', 'image/jpeg', 0, 640, 480, 'untrusted_external', x'00', x'00')",
+        ] {
+            assert!(conn.execute(bad_sql, []).is_err(), "expected CHECK failure: {bad_sql}");
         }
     }
 }

@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use core_store::{
     CalendarEventStore, EmailStore, LedgerStore, MemoryStore, RawCaptureStore, StoreError,
-    TimeSeriesStore,
+    TimeSeriesStore, VaultPhotoStore,
 };
 use core_types::{
     DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, RawCapture, TaintedContext, TrustTaint,
@@ -209,6 +209,7 @@ pub trait IngestStore:
     + LedgerStore
     + EmailStore
     + CalendarEventStore
+    + VaultPhotoStore
     + Send
     + Sync
 {
@@ -221,6 +222,7 @@ impl<T> IngestStore for T where
         + LedgerStore
         + EmailStore
         + CalendarEventStore
+        + VaultPhotoStore
         + Send
         + Sync
 {

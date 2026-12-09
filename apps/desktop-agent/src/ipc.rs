@@ -374,6 +374,19 @@ pub async fn media_image(
     }
 }
 
+/// One decrypted imported vault photo thumbnail (Issue #114, ADR-067) as raw bytes so Quick Chat
+/// can display it from a `blob:` URL.
+#[tauri::command]
+pub async fn media_vault_photo(
+    state: State<'_, AgentState>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    match state.daemon.media_vault_photo(&id).await? {
+        Some(bytes) => Ok(tauri::ipc::Response::new(bytes)),
+        None => Err(MEDIA_NOT_FOUND.to_owned()),
+    }
+}
+
 /// `POST /api/v1/chat` for one turn, the WebView's `ChatRequest` forwarded as it came.
 ///
 /// Issue #51: the request is never parsed, filtered or size-capped here. Its `attachments`

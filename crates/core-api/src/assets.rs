@@ -54,8 +54,14 @@ fn respond(file: rust_embed::EmbeddedFile, cache: &'static str) -> Response {
 
 pub async fn security_headers(mut response: Response) -> Response {
     let headers: &mut HeaderMap = response.headers_mut();
+    // Preserve a stricter handler-set CSP (e.g. `default-src 'none'; sandbox` on binary media).
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        );
+    }
     for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),

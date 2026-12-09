@@ -1044,6 +1044,9 @@ fn user_routes() -> Router<AppState> {
         // Issue #39a: a validated web image held in RAM, by opaque id, for the `web_images` card.
         // Same-origin, so the web app never requests a third-party image; paired devices too.
         .route("/media/image/:id", get(web_images::serve_image))
+        // Issue #114 (`ADR-067`): a decrypted imported photo thumbnail from `vault_photos`, by
+        // UUID, for the `vault_photos` card. Same-origin and paired E2EE devices alike.
+        .route("/media/vault-photo/:id", get(google_photos::serve_vault_photo))
 }
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.

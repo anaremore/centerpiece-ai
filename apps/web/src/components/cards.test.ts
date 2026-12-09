@@ -53,7 +53,9 @@ function card(
   const domain =
     body.kind === "web_images" || body.kind === "web_search" || body.kind === "weather"
       ? "public"
-      : body.kind;
+      : body.kind === "vault_photos"
+        ? "vision"
+        : body.kind;
   return { domain, trust, sync, card: body };
 }
 
@@ -826,5 +828,63 @@ describe("weather cards (card.v1 `weather`, Issue #109)", () => {
     const tsx = source("./WeatherCard.tsx");
     assert.match(source("./cards.tsx"), /case "weather":\s*return <WeatherBody card=\{card\} compact=\{compact\} \/>;/u);
     assert.doesNotMatch(tsx, /dangerouslySetInnerHTML|innerHTML|<img|href=|centerpiece/iu);
+  });
+});
+
+describe("vault photos cards (card.v1 `vault_photos`, Issue #114)", () => {
+  const validId = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+  const photos: HydratedCard = {
+    domain: "vision",
+    trust: "untrusted_external",
+    sync: {
+      state: "synced",
+      sources: ["google:photos:personal"],
+      last_synced_at: "2026-12-09T08:00:00Z",
+    },
+    card: {
+      kind: "vault_photos",
+      total_stored: 9,
+      items: [
+        { id: "../etc/passwd", filename: "bad.jpg", taken_at: "2026-07-04T18:30:00Z", width: 100, height: 100 },
+        { id: "not-a-uuid", filename: "bad2.jpg", taken_at: "2026-07-04T18:30:00Z", width: 100, height: 100 },
+        { id: validId(0), filename: "zero.jpg", taken_at: "2026-07-04T18:30:00Z", width: 0, height: 100 },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: validId(i + 1),
+          filename: i === 0 ? "<b>IMG_BEACH</b>.jpg" : `IMG_${i + 1}.jpg`,
+          taken_at: "2026-07-04T18:30:00Z",
+          width: 1280,
+          height: 960,
+          camera: i === 0 ? "Google Pixel 9" : null,
+        })),
+      ],
+    },
+  };
+
+  it("draws only well-formed vault_photos cards, filters invalid UUIDs/zero dims, and caps at 6", async () => {
+    const { vaultPhotoItems } = await import("./cardModel.ts");
+    assert.equal(knownKind(photos), "vault_photos");
+    assert.equal(knownKind({ ...photos, card: { kind: "vault_photos", items: {} } }), null);
+    assert.equal(drawableCards([photos]).length, 1);
+    const items = vaultPhotoItems(photos.card as { items?: unknown });
+    assert.equal(items.length, 6);
+    assert.equal(items[0]?.id, validId(1));
+    assert.equal(items[0]?.filename, "bIMG_BEACH/b.jpg");
+    assert.equal(items[0]?.camera, "Google Pixel 9");
+    assert.equal(itemCount(photos.card), 6);
+  });
+
+  it("uses blob: URLs via fetchVaultPhotoBlob, revokes on cleanup, has a dialog lightbox, and zero brand/HTML leaks", () => {
+    const tsx = source("./VaultPhotos.tsx");
+    assert.match(source("./cards.tsx"), /case "vault_photos":\s*return <VaultPhotosBody card=\{card\} \/>;/u);
+    assert.doesNotMatch(tsx, /dangerouslySetInnerHTML|innerHTML|srcSet|srcset/u);
+    assert.doesNotMatch(tsx, /centerpiece/iu);
+    const sources = [...tsx.matchAll(/\bsrc=\{?([^\s}>]+)/gu)].map((m) => m[1]);
+    assert.deepEqual(sources, ["url", "url"]);
+    assert.match(tsx, /fetchVaultPhotoBlob\(id, controller\.signal\)/u);
+    assert.match(tsx, /URL\.createObjectURL\(blob\)/u);
+    assert.match(tsx, /URL\.revokeObjectURL\(url\)/u);
+    assert.match(tsx, /<dialog/u);
+    assert.match(tsx, /element\.showModal\(\)/u);
+    assert.match(tsx, /<MissingPhoto item=\{item\}/u);
   });
 });

@@ -275,6 +275,26 @@ pub fn media_image_path(id: &str) -> Result<String, String> {
     }
 }
 
+/// Validates a canonical hyphenated UUID (`8-4-4-4-12` ASCII hex digits).
+fn is_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The `/api/v1` path of an encrypted imported vault photo (Issue #114, ADR-067), or an error
+/// for anything that is not a canonical UUID.
+pub fn vault_photo_path(id: &str) -> Result<String, String> {
+    if is_uuid(id) {
+        Ok(format!("/media/vault-photo/{id}"))
+    } else {
+        Err("invalid photo id".to_owned())
+    }
+}
+
 /// Validates that an IPC HTTP method is one of the allowed REST verbs.
 pub fn parse_api_method(method: &str) -> Result<Method, String> {
     match method.to_ascii_uppercase().as_str() {
@@ -472,7 +492,18 @@ impl DaemonHandle {
     /// [`MAX_MEDIA_IMAGE_BYTES`]. `Ok(None)` when the daemon no longer holds it (`404`).
     pub async fn media_image(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
         let path = media_image_path(id)?;
-        let url = build_api_url(&self.settings.base_url(), &path)?;
+        self.fetch_bounded_media(&path).await
+    }
+
+    /// Reads one encrypted imported vault photo thumbnail from `GET /api/v1/media/vault-photo/:id`
+    /// (Issue #114, ADR-067), at most [`MAX_MEDIA_IMAGE_BYTES`]. `Ok(None)` on `404`.
+    pub async fn media_vault_photo(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = vault_photo_path(id)?;
+        self.fetch_bounded_media(&path).await
+    }
+
+    async fn fetch_bounded_media(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let url = build_api_url(&self.settings.base_url(), path)?;
         let token = self.settings.read_token()?;
         let mut response = self
             .http
@@ -801,6 +832,39 @@ mod tests {
         let url =
             build_api_url("http://127.0.0.1:4317", &media_image_path("abc").unwrap()).unwrap();
         assert_eq!(url.as_str(), "http://127.0.0.1:4317/api/v1/media/image/abc");
+    }
+
+    /// Issue #114 (B1): the `media_vault_photo` command reaches only
+    /// `/media/vault-photo/<canonical-uuid>`; non-UUIDs, traversal, and queries are refused.
+    #[test]
+    fn vault_photo_path_accepts_only_uuids() {
+        let valid = "12345678-9abc-4def-8123-456789abcdef";
+        assert_eq!(
+            vault_photo_path(valid).as_deref(),
+            Ok("/media/vault-photo/12345678-9abc-4def-8123-456789abcdef")
+        );
+        assert!(vault_photo_path("12345678-9ABC-4DEF-8123-456789ABCDEF").is_ok());
+        for bad in [
+            "",
+            "abc",
+            "123456789abc4def8123456789abcdef", // missing hyphens
+            "12345678-9abc-4def-8123-456789abcdeg", // non-hex 'g'
+            "12345678-9abc-4def-8123-456789abcdef0", // too long
+            "../health",
+            "12345678-9abc-4def-8123-456789abcdef?x=1",
+            "12345678-9abc-4def-8123-456789abcdef#frag",
+            "a/b",
+            "a%2e",
+            "https://evil.example/x.png",
+        ] {
+            assert!(vault_photo_path(bad).is_err(), "accepted {bad:?}");
+        }
+        let url =
+            build_api_url("http://127.0.0.1:4317", &vault_photo_path(valid).unwrap()).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:4317/api/v1/media/vault-photo/12345678-9abc-4def-8123-456789abcdef"
+        );
     }
 
     #[test]

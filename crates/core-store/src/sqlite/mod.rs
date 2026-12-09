@@ -33,6 +33,7 @@ mod tasks;
 mod threads;
 mod usage;
 mod vault;
+mod vault_photos;
 mod vault_search;
 
 pub(crate) use memories::upsert_memory_tx;

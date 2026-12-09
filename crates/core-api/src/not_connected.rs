@@ -21,13 +21,14 @@ use core_types::{ChatMessage, ChatRole, DomainSyncState, DomainTag, HydratedCard
 
 /// The card domains the user connects in Settings → Connections. A `tasks` card (stored on this
 /// device, nothing to connect) never gets the guide.
-const CONNECTABLE: [DomainTag; 6] = [
+const CONNECTABLE: [DomainTag; 7] = [
     DomainTag::Finance,
     DomainTag::Calendar,
     DomainTag::Email,
     DomainTag::Health,
     DomainTag::SmartHome,
     DomainTag::Media,
+    DomainTag::Vision,
 ];
 
 /// Issue #112: personal domains without a live response card of their own. When a fresh personal
@@ -208,6 +209,7 @@ fn domain_label(domain: DomainTag) -> &'static str {
         DomainTag::Health => "Health",
         DomainTag::SmartHome => "Smart Home",
         DomainTag::Media => "Music",
+        DomainTag::Vision => "Photos",
         other => other.as_str(),
     }
 }

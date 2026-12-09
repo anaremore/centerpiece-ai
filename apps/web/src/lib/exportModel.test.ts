@@ -25,7 +25,9 @@ function card(
   const domain =
     body.kind === "web_images" || body.kind === "web_search" || body.kind === "weather"
       ? "public"
-      : body.kind;
+      : body.kind === "vault_photos"
+        ? "vision"
+        : body.kind;
   return { domain, trust: "trusted_user", sync, card: body } as HydratedCard;
 }
 
@@ -245,6 +247,37 @@ describe("formatMessageForCopy", () => {
     const text = formatMessageForCopy("Mild afternoon.", [weather]);
     assert.ok(text.split("\n").includes("**Weather · Austin, Texas**"), text);
     assert.ok(text.split("\n").includes("- 72°F Partly cloudy · feels like 71°F · H 75°F / L 58°F"), text);
+  });
+
+  it("summarizes vault_photos cards as plain metadata lines without IDs or URLs (Issue #114)", () => {
+    const photos = card(
+      {
+        kind: "vault_photos",
+        total_stored: 1,
+        items: [
+          {
+            id: "12345678-1234-4123-8123-1234567890ab",
+            filename: "IMG_BEACH.jpg",
+            taken_at: "2026-07-04T18:30:00Z",
+            width: 1280,
+            height: 960,
+            camera: "Google Pixel 9",
+          },
+          {
+            id: "not-a-uuid",
+            filename: "IGNORED.jpg",
+            taken_at: "2026-07-04T18:30:00Z",
+            width: 100,
+            height: 100,
+          },
+        ],
+      },
+      { state: "synced", sources: ["google:photos:personal"], last_synced_at: "2026-12-09T08:00:00Z" },
+    );
+    const text = formatMessageForCopy("Here is your imported photo.", [photos]);
+    assert.ok(text.split("\n").includes("**Photos**"), text);
+    assert.match(text, /- IMG_BEACH\.jpg .*Google Pixel 9 · 1280×960/u);
+    assert.doesNotMatch(text, /12345678-1234|IGNORED/u);
   });
 
   it("ignores NotConnected and ReauthRequired placeholder cards", () => {

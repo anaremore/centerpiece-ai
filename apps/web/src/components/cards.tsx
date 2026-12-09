@@ -71,6 +71,7 @@ import {
   syncCaption,
 } from "./cardModel";
 import { INK_FILL, INK_WELL, type Ink, kindInk } from "./domainInk";
+import { VaultPhotosBody } from "./VaultPhotos";
 import { WebImagesBody } from "./WebImages";
 import { WebSearchBody } from "./WebSearch";
 import { WeatherBody } from "./WeatherCard";
@@ -131,6 +132,8 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
       return <WebSearchBody card={card} />;
     case "weather":
       return <WeatherBody card={card} compact={compact} />;
+    case "vault_photos":
+      return <VaultPhotosBody card={card} />;
     default:
       // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
       return null;
@@ -156,6 +159,7 @@ const kindIcon: Partial<Record<string, LucideIcon>> = {
   web_images: Image,
   web_search: Search,
   weather: CloudSun,
+  vault_photos: Image,
 };
 
 /** A header title per kind where the domain's own name says too little. */
@@ -163,6 +167,7 @@ const kindTitle: Partial<Record<string, string>> = {
   web_images: "Images",
   web_search: "Web sources",
   weather: "Weather",
+  vault_photos: "Photos",
 };
 
 /** The frame: domain, then a quiet line on where the data comes from. */

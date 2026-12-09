@@ -86,8 +86,9 @@ pub use ofx::{
 };
 pub use google_health::{GoogleHealthPoller, HealthDataType, HEALTH_INITIAL_LOOKBACK_DAYS};
 pub use google_photos::{
-    google_photos_source, valid_picker_session_id, valid_picker_uri, GooglePhotosPickerClient,
-    PickerSession, PollingConfig, MAX_PICKED_ITEMS,
+    google_photos_source, photo_thumbnail_url, valid_picker_session_id, valid_picker_uri,
+    validate_google_photo_url, GooglePhotosPickerClient, PickerSession, PollingConfig,
+    MAX_PHOTO_THUMB_BYTES, MAX_PICKED_ITEMS,
 };
 pub use google_workspace::{
     extract_bare_email_address, google_cursor_slug, has_invisible_or_bidi,

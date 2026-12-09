@@ -28,7 +28,7 @@ struct Route {
     path: String,
     matcher: Matcher,
     status: u16,
-    body: String,
+    body: Vec<u8>,
 }
 
 /// One request the fake saw.
@@ -61,7 +61,24 @@ impl FakeGoogleApi {
             path: path.to_owned(),
             matcher: Box::new(matcher),
             status,
-            body: body.into(),
+            body: body.into().into_bytes(),
+        });
+    }
+
+    pub(crate) fn on_bytes(
+        &self,
+        method: &'static str,
+        path: &str,
+        matcher: impl Fn(&Query) -> bool + Send + Sync + 'static,
+        status: u16,
+        body: Vec<u8>,
+    ) {
+        self.routes.lock().expect("routes").push(Route {
+            method,
+            path: path.to_owned(),
+            matcher: Box::new(matcher),
+            status,
+            body,
         });
     }
 
@@ -93,7 +110,7 @@ impl FakeGoogleApi {
         {
             Some(r) => GoogleApiResponse {
                 status: r.status,
-                body: r.body.clone().into_bytes(),
+                body: r.body.clone(),
             },
             None => GoogleApiResponse {
                 status: 599,
@@ -128,6 +145,22 @@ impl GoogleApiTransport for FakeGoogleApi {
 
     async fn delete(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
         Ok(self.answer("DELETE", url, access_token, None))
+    }
+
+    async fn get_photo_bytes(
+        &self,
+        url: &Url,
+        access_token: &str,
+        max_bytes: usize,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        let resp = self.answer("GET_PHOTO", url, access_token, None);
+        if resp.body.len() > max_bytes {
+            return Err(ConnectorError::PayloadTooLarge {
+                size: resp.body.len(),
+                max_bytes,
+            });
+        }
+        Ok(resp)
     }
 }
 
