@@ -288,3 +288,7 @@ mod memory_lifecycle_tests;
 #[cfg(test)]
 #[path = "../sqlite_mail_calendar_tests.rs"]
 mod mail_calendar_tests;
+
+#[cfg(test)]
+#[path = "../sqlite_mmr_decay_stem_tests.rs"]
+mod mmr_decay_stem_tests;
