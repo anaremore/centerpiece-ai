@@ -566,8 +566,7 @@ pub(crate) fn match_local_reply_at(message: &str, now: DateTime<Local>) -> Optio
         | "whats the time"
         | "what is the time"
         | "tell me the time"
-        | "current time"
-        | "time" => {
+        | "current time" => {
             let formatted = now.format("%-I:%M %p").to_string();
             Some(format!("It's {formatted}."))
         }
@@ -581,9 +580,7 @@ pub(crate) fn match_local_reply_at(message: &str, now: DateTime<Local>) -> Optio
         | "today's date"
         | "todays date"
         | "what day is it"
-        | "what day is today"
-        | "what's today"
-        | "whats today" => {
+        | "what day is today" => {
             let formatted = now.format("%A, %B %-d").to_string();
             Some(format!("Today is {formatted}."))
         }

@@ -345,9 +345,14 @@ pub(crate) trait SatelliteBrain: Send + Sync {
     /// One sentence as a WAV (any rate the satellite helpers accept; Kokoro answers 24 kHz).
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError>;
     /// One sentence directly as 16 kHz mono 16-bit LE PCM for a satellite. Defaults to
-    /// [`Self::synthesize`] + off-thread resampling; production caches short reflex confirmations
-    /// in RAM for 0 ms repeat TTS latency.
-    async fn synthesize_pcm(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+    /// [`Self::synthesize`] + off-thread resampling; production caches short static reflex
+    /// confirmations in RAM (only when `cacheable` is `true`, never private LLM text) for 0 ms
+    /// repeat TTS latency.
+    async fn synthesize_pcm(
+        &self,
+        sentence: &str,
+        _cacheable: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, TurnError> {
         let wav = self.synthesize(sentence).await?;
         tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
             .await
@@ -1251,7 +1256,14 @@ impl Pacer {
 
     async fn before(&mut self, bytes: usize) {
         let started = *self.started.get_or_insert_with(Instant::now);
-        let ahead = self.sent.saturating_sub(started.elapsed());
+        let elapsed = started.elapsed();
+        // Clamp `sent` up to wall-clock elapsed after any underrun (e.g. a backchannel cue
+        // followed by a slow LLM/TTS stall) so we never blast a multi-second burst into the
+        // ESP32-S3's playback buffer.
+        if self.sent < elapsed {
+            self.sent = elapsed;
+        }
+        let ahead = self.sent.saturating_sub(elapsed);
         if ahead > self.prebuffer {
             tokio::time::sleep(ahead - self.prebuffer).await;
         }
@@ -1324,6 +1336,17 @@ impl SatelliteChunker {
         let mut out = Vec::new();
         if !self.first_emitted {
             self.pending_first.push_str(delta);
+            // If the reply opens with a fenced code block (``` or ~~~), delegate immediately to
+            // `SentenceChunker` so its fence state machine stays synchronized and never speaks code.
+            let trimmed_start = self.pending_first.trim_start();
+            if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+                let rest = std::mem::take(&mut *self.pending_first);
+                self.first_emitted = true;
+                for chunk in self.inner.push(&rest) {
+                    self.push_cleaned(&chunk, &mut out);
+                }
+                return out;
+            }
             // Check if a sentence boundary or early clause boundary is ready in pending_first.
             if let Some(cut) = find_first_chunk_cut(&self.pending_first) {
                 let head: String = self.pending_first.drain(..cut).collect();
@@ -1416,7 +1439,7 @@ fn find_first_chunk_cut(buf: &str) -> Option<usize> {
             }
         }
         if chars_seen >= DEFAULT_SENTENCE_MAX_CHARS {
-            return Some(last_space.unwrap_or(i + c.len_utf8()));
+            return Some(last_space.filter(|&p| p > 0).unwrap_or(i + c.len_utf8()));
         }
     }
     None
@@ -1447,14 +1470,28 @@ async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
     }
     let synthesize = |sentence: Zeroizing<String>| {
         let brain = Arc::clone(&parts.brain);
-        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence).await })
+        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence, true).await })
     };
     let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
     let mut sentences_iter = sentences.drain(..);
     let mut next = sentences_iter.next().map(synthesize);
     let mut tts_started = false;
     while let Some(pending) = next.take() {
-        let pcm = pending.join().await.map_err(|_| TurnError::TtsFailed)??;
+        let pcm = match pending.join().await {
+            Ok(Ok(pcm)) => pcm,
+            Ok(Err(err)) => {
+                if tts_started {
+                    let _ = end_audio_stream(&parts.sender).await;
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                if tts_started {
+                    let _ = end_audio_stream(&parts.sender).await;
+                }
+                return Err(TurnError::TtsFailed);
+            }
+        };
         next = sentences_iter.next().map(synthesize);
         if !tts_started {
             emit_tts_begin(&parts.sender, bounded.as_str()).await?;
@@ -1479,7 +1516,8 @@ async fn speak_stream(
 ) -> Result<(), TurnError> {
     let synthesize = |sentence: Zeroizing<String>| {
         let brain = Arc::clone(&parts.brain);
-        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence).await })
+        // Never cache private LLM sentences in the static reflex PCM cache.
+        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence, false).await })
     };
 
     let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
@@ -1526,7 +1564,11 @@ async fn speak_stream(
             Some(deadline) if !tts_started => {
                 tokio::select! {
                     biased;
-                    res = &mut pending.0 => break res.map_err(|_| TurnError::TtsFailed)??,
+                    res = &mut pending.0 => break match res {
+                        Ok(Ok(pcm)) => pcm,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => return Err(TurnError::TtsFailed),
+                    },
                     () = tokio::time::sleep_until(deadline) => {
                         send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
                         emit_tts_begin(&parts.sender, first_text.as_str()).await?;
@@ -1536,7 +1578,23 @@ async fn speak_stream(
                     }
                 }
             }
-            _ => break pending.join().await.map_err(|_| TurnError::TtsFailed)??,
+            _ => {
+                break match pending.join().await {
+                    Ok(Ok(pcm)) => pcm,
+                    Ok(Err(err)) => {
+                        if tts_started {
+                            let _ = end_audio_stream(&parts.sender).await;
+                        }
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        if tts_started {
+                            let _ = end_audio_stream(&parts.sender).await;
+                        }
+                        return Err(TurnError::TtsFailed);
+                    }
+                }
+            }
         }
     };
 
@@ -1560,7 +1618,17 @@ async fn speak_stream(
                 None => break,
             },
         };
-        let pcm = current.join().await.map_err(|_| TurnError::TtsFailed)??;
+        let pcm = match current.join().await {
+            Ok(Ok(pcm)) => pcm,
+            Ok(Err(err)) => {
+                let _ = end_audio_stream(&parts.sender).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = end_audio_stream(&parts.sender).await;
+                return Err(TurnError::TtsFailed);
+            }
+        };
         next = sentences.try_recv().ok().map(synthesize);
         stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
     }
@@ -1609,16 +1677,20 @@ const MAX_PCM_CACHE_ENTRIES: usize = 64;
 /// Longest phrase eligible for the in-RAM reflex PCM cache.
 const MAX_PCM_CACHE_PHRASE_CHARS: usize = 64;
 
-/// RAM-only cache of 16 kHz mono PCM for short reflex confirmations, keyed by
-/// `(voice_and_speed_key, phrase)`. Every buffer is `Zeroizing` and wiped on drop.
-type PcmCacheMap = HashMap<(String, String), Zeroizing<Vec<u8>>>;
+/// RAM-only cache of 16 kHz mono PCM for short static reflex confirmations, scoped to the active
+/// `(voice, speed)` key. Every buffer is `Zeroizing` and wiped on drop or settings change.
+#[derive(Default)]
+struct ReflexPcmCache {
+    voice_key: String,
+    entries: HashMap<String, Zeroizing<Vec<u8>>>,
+}
 
 /// The hub's own STT, reflexes, local model and TTS.
 pub(crate) struct StateBrain {
     state: AppState,
     /// One `locked_local` thread per satellite for its local chat turns, made on first use.
     threads: tokio::sync::Mutex<HashMap<String, Uuid>>,
-    pcm_cache: StdMutex<PcmCacheMap>,
+    pcm_cache: StdMutex<ReflexPcmCache>,
 }
 
 impl StateBrain {
@@ -1630,12 +1702,15 @@ impl StateBrain {
         }
     }
 
-    fn tts_cache_key(&self) -> String {
-        let prefs = if self.state.setup.managed.audio {
+    fn effective_tts_prefs(&self) -> crate::setup::TtsPrefs {
+        if self.state.setup.managed.audio {
             crate::setup::TtsPrefs::default()
         } else {
             self.state.setup.tts_prefs()
-        };
+        }
+    }
+
+    fn tts_cache_key(prefs: &crate::setup::TtsPrefs) -> String {
         let voice = prefs.voice.as_deref().unwrap_or("");
         let speed = prefs.speed.map(|s| (s * 100.0).round() as i32).unwrap_or(100);
         format!("{voice}@{speed}")
@@ -1857,44 +1932,53 @@ impl SatelliteBrain for StateBrain {
 
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
         let service = self.state.tts_service().ok_or(TurnError::TtsUnavailable)?;
-        let prefs = if self.state.setup.managed.audio {
-            crate::setup::TtsPrefs::default()
-        } else {
-            self.state.setup.tts_prefs()
-        };
+        let prefs = self.effective_tts_prefs();
         service
             .synthesize_sentence(sentence, prefs.voice.as_deref(), prefs.speed)
             .await
             .map_err(|_| TurnError::TtsFailed)
     }
 
-    async fn synthesize_pcm(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
-        let cacheable = sentence.chars().count() <= MAX_PCM_CACHE_PHRASE_CHARS;
-        let cache_key = if cacheable {
-            let key = (self.tts_cache_key(), sentence.to_owned());
-            if let Some(hit) = self
-                .pcm_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-                .cloned()
-            {
+    async fn synthesize_pcm(
+        &self,
+        sentence: &str,
+        cacheable: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+        let prefs = self.effective_tts_prefs();
+        let voice_key = Self::tts_cache_key(&prefs);
+        // Only cache short static reflex confirmations (never private LLM replies or clock text).
+        let eligible = cacheable
+            && sentence.chars().count() <= MAX_PCM_CACHE_PHRASE_CHARS
+            && !sentence.starts_with("It's ")
+            && !sentence.starts_with("Today is ");
+        if eligible {
+            let mut cache = self.pcm_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.voice_key != voice_key {
+                cache.entries.clear();
+                cache.voice_key.clone_from(&voice_key);
+            } else if let Some(hit) = cache.entries.get(sentence).cloned() {
                 return Ok(hit);
             }
-            Some(key)
-        } else {
-            None
-        };
-        let wav = self.synthesize(sentence).await?;
+        }
+        let service = self.state.tts_service().ok_or(TurnError::TtsUnavailable)?;
+        let wav = service
+            .synthesize_sentence(sentence, prefs.voice.as_deref(), prefs.speed)
+            .await
+            .map_err(|_| TurnError::TtsFailed)?;
         let pcm = tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
             .await
             .map_err(|_| TurnError::TtsFailed)?
             .map_err(|_| TurnError::TtsFailed)?;
-        if let Some(key) = cache_key {
+        if eligible {
             let mut cache = self.pcm_cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if cache.len() < MAX_PCM_CACHE_ENTRIES {
-                cache.insert(key, pcm.clone());
+            if cache.voice_key != voice_key {
+                cache.entries.clear();
+                cache.voice_key = voice_key;
             }
+            if cache.entries.len() >= MAX_PCM_CACHE_ENTRIES {
+                cache.entries.clear();
+            }
+            cache.entries.insert(sentence.to_owned(), pcm.clone());
         }
         Ok(pcm)
     }

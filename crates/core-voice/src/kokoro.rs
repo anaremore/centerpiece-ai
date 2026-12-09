@@ -70,11 +70,13 @@ fn g2p() -> voice_g2p::G2P {
 
 pub(crate) fn build_session(model: &Path) -> VoiceResult<Session> {
     let runtime = |err: ort::Error| VoiceError::Runtime(err.to_string());
+    let intra_threads = std::thread::available_parallelism()
+        .map_or(INTRA_OP_THREADS, |n| n.get().clamp(1, INTRA_OP_THREADS));
     Session::builder()
         .map_err(runtime)?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| VoiceError::Runtime(err.to_string()))?
-        .with_intra_threads(INTRA_OP_THREADS)
+        .with_intra_threads(intra_threads)
         .map_err(|err| VoiceError::Runtime(err.to_string()))?
         .with_inter_threads(1)
         .map_err(|err| VoiceError::Runtime(err.to_string()))?

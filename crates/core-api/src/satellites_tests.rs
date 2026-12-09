@@ -2208,4 +2208,16 @@ fn satellite_chunker_splits_first_clause_early_and_never_packs() {
     let tail = chunker.finish();
     let all_rest: Vec<String> = rest.into_iter().chain(tail).map(|s| s.to_string()).collect();
     assert_eq!(all_rest, vec!["Keep water near 200 degrees."]);
+
+    // Review SF-1: a reply starting with a fenced code block must drop the code and still speak
+    // the prose that follows it (never inverting fence state).
+    let mut fenced = crate::satellites::SatelliteChunker::new(1200);
+    let mut spoken: Vec<String> = fenced
+        .push("```python\nprint(\"hello\")\n```\nHere is the explanation.")
+        .into_iter()
+        .chain(fenced.finish())
+        .map(|s| s.to_string())
+        .collect();
+    spoken.retain(|s| !s.is_empty());
+    assert_eq!(spoken, vec!["Here is the explanation."]);
 }
