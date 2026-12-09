@@ -4,7 +4,7 @@ Turn a **Waveshare ESP32-S3-Audio-Board** (`ESP32-S3R8` with 8 MB octal PSRAM, E
 
 - **LAN-only & Noise-encrypted:** Your hub connects outbound to the satellite over ESPHome's encrypted `Noise_NNpsk0_25519_ChaChaPoly_SHA256` API and verifies the device's MAC inside the encrypted session on every reconnect. Plaintext ESPHome API connections are refused unconditionally.
 - **Zero disk writes for audio:** Microphone capture, TTS replies, test chimes, and live Spotify audio streams stay strictly in bounded RAM buffers (`<= 512 KiB` per active satellite).
-- **Zero auto-downloads:** The optional `librespot` Spotify Connect bridge is never downloaded automatically; you install `librespot` yourself if you want on-device Spotify playback.
+- **Built-in Spotify Connect receiver (zero CLI setup):** Your hub embeds a pure-Rust Spotify Connect receiver directly inside the daemon—no terminal commands, no external installs, no downloads, and zero persisted Spotify credentials or audio cache on disk.
 
 ---
 
@@ -246,40 +246,33 @@ Note the device's LAN IP address and MAC address printed in the ESPHome log afte
 
 ---
 
-## 4. Optional: Native Spotify Connect Playback on the ESP32-S3 Speaker
+## 4. Native Spotify Connect Playback on the ESP32-S3 Speaker (Zero-CLI Built-In)
 
 You have two ways to associate a Spotify speaker with this room:
 
-1. **Existing Spotify Connect speaker:** In the satellite's **Room Spotify speaker** dropdown, pick any Sonos, desktop, phone, or dedicated speaker already linked to Spotify to record this room's preferred speaker.
-2. **On-device ESP32-S3 speaker (via `librespot`):** Stream Spotify directly out of the ESP32-S3's speaker via a local `librespot` process managed by your hub (zero disk cache, real-time paced RAM-only LAN WAV stream).
+1. **On-device ESP32-S3 speaker (built-in, ready out of the box):** Stream Spotify directly out of the ESP32-S3's speaker using your hub's embedded pure-Rust Spotify Connect receiver (zero CLI setup, zero external installs, zero persisted credentials or disk audio cache, real-time paced RAM-only LAN WAV stream).
+2. **Existing Spotify Connect speaker:** In the satellite's **Room Spotify speaker** dropdown, pick any Sonos, desktop, phone, or dedicated speaker already linked to Spotify to record this room's preferred speaker.
 
 > **Privacy note (ADR-057):** Satellite voice turns remain strictly local-only (`force_local`) and never send microphone transcripts to cloud services — including Spotify's Web API (`spotify__play` / `spotify__control`). Start and control Spotify playback on `"<Room> Speaker"` from the Spotify app or from your hub app; on the satellite itself, wake-word ducking automatically pauses the ESP32-S3 speaker locally on the LAN while listening and keeps it paused if you say `"pause"`, `"stop"`, or `"mute"`.
 >
-> **LAN visibility note:** When the on-device `librespot` bridge is enabled, `librespot` advertises `_spotify-connect._tcp.local.` on your local LAN with the plaintext speaker name (for example `Kitchen Speaker`) so Spotify apps on the same Wi-Fi network can discover and cast to it.
+> **LAN visibility note:** When the on-device speaker bridge is enabled, your hub advertises `_spotify-connect._tcp.local.` on your local LAN with the plaintext speaker name (for example `Kitchen Speaker`) so Spotify apps on the same Wi-Fi network can discover and cast to it.
 
-### Install `librespot` on Your Hub Machine
+### Enable the On-Device Speaker
 
-The hub never downloads `librespot` automatically. Install it once on the hub machine:
+1. Open **Settings → Devices → Voice satellites**.
+2. Under **Room Spotify speaker** for your satellite, choose **On-device ESP32 speaker (Kitchen Speaker)**.
+3. On your phone or PC, open Spotify, tap **Connect to a device**, and choose **Kitchen Speaker** (uses zero-conf LAN discovery—Spotify credentials are held strictly in RAM and dropped when the bridge stops).
+4. Play a track. Your hub decodes Spotify audio in pure Rust and pipes 44.1 kHz stereo PCM directly in RAM over a 256-bit token-authenticated LAN-only WAV stream (`GET /lan/satellite-audio/:token`) to the ESP32-S3's `media_player`.
+5. Say your wake word while music is playing: your hub immediately pauses (`MediaPlayerCommand::Pause`) the ESP32-S3 speaker so it hears you clearly, then resumes (`MediaPlayerCommand::Play`) once your voice turn finishes (unless you asked it to pause or stop).
 
-- **macOS (Homebrew):** `brew install librespot`
-- **Debian / Ubuntu / Raspberry Pi OS:** `sudo apt install librespot` (or `cargo install librespot`)
-- **Windows / Any OS with Rust:** `cargo install librespot`
+### Optional: Advanced `config.toml` Overrides
 
-Ensure `librespot` is on your `PATH`, or point directly to the binary in `config.toml`:
+No configuration is needed for the built-in receiver. Power users (or custom builds compiled without `embedded-spotify-bridge`) can optionally pin a fixed LAN audio port or point to an external `librespot` binary in `config.toml`:
 
 ```toml
 [daemon.satellites]
+# Optional: override the built-in receiver with an external librespot binary.
 librespot_path = "/path/to/librespot"
 # Optional: pin a fixed LAN port (>= 1024) for firewall rules; 0 chooses an ephemeral port.
 audio_port = 0
 ```
-
-Restart the daemon after installing `librespot`.
-
-### Enable the On-Device Bridge
-
-1. Open **Settings → Devices → Voice satellites**.
-2. Under **Room Spotify speaker** for your satellite, choose **On-device ESP32 speaker (via librespot — Kitchen Speaker)**.
-3. On your phone or PC, open Spotify, tap **Connect to a device**, and choose **Kitchen Speaker** (this uses zero-conf LAN discovery—no Spotify password is stored in `librespot`).
-4. Play a track. Your hub pipes 44.1 kHz stereo PCM directly in RAM over a 256-bit token-authenticated LAN-only WAV stream (`GET /lan/satellite-audio/:token`) to the ESP32-S3's `media_player`.
-5. Say your wake word while music is playing: your hub immediately pauses (`MediaPlayerCommand::Pause`) the ESP32-S3 speaker so it hears you clearly, then resumes (`MediaPlayerCommand::Play`) once your voice turn finishes (unless you asked it to pause or stop).

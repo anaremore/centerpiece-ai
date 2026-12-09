@@ -20,7 +20,12 @@ export const SATELLITE_BRIDGE_OPTION = "__bridge__";
 
 export const REMOTE_SATELLITES_NOTE = "Manage voice satellites from your hub computer.";
 export const LIBRESPOT_MISSING_NOTE =
-  "Install librespot on this hub (or set [daemon.satellites] librespot_path in config.toml) to stream Spotify directly to this ESP32 speaker. Nothing is downloaded automatically.";
+  "Spotify Connect receiver is unavailable in this build. Set [daemon.satellites] librespot_path in config.toml (or install librespot on PATH) to stream Spotify directly to this ESP32 speaker.";
+
+/** Friendly status hint shown when the built-in Spotify Connect bridge is ready. */
+export function builtInSpotifyBridgeHint(speakerName: string): string {
+  return `Built-in Spotify Connect receiver ready — select "${speakerName}" in Spotify or ask your hub to play music here.`;
+}
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/u;

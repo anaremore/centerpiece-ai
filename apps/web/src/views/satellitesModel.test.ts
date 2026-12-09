@@ -5,12 +5,14 @@ import type { DiscoveredVoiceSatellite, VoiceSatellite } from "../api.ts";
 import {
   bridgeSpeakerName,
   buildRoomSpeakerPatch,
+  builtInSpotifyBridgeHint,
   canManageSatellites,
   canTestSatelliteMedia,
   dedupeDiscoveredSatellites,
   formatMac,
   humanizeInstanceName,
   isLanUnicastIp,
+  LIBRESPOT_MISSING_NOTE,
   normalizeSatelliteMac,
   REMOTE_SATELLITES_NOTE,
   resolveRoomSpeakerSelection,
@@ -329,7 +331,9 @@ describe("SatellitesPanel source invariants", () => {
     assert.match(panel, /Test speaker/u);
     assert.match(panel, /api\.testSatelliteMedia/u);
     assert.match(panel, /Room Spotify speaker/u);
-    assert.match(panel, /On-device ESP32 speaker \(via librespot/u);
+    assert.match(panel, /On-device ESP32 speaker \(/u);
+    assert.match(panel, /builtInSpotifyBridgeHint\(speakerLabel\)/u);
+    assert.match(panel, /LIBRESPOT_MISSING_NOTE/u);
   });
 });
 
@@ -373,6 +377,14 @@ describe("media player and room Spotify speaker model", () => {
       spotify_device_id: "Kitchen Sonos",
       spotify_bridge_enabled: false,
     });
+  });
+
+  it("formats built-in Spotify Connect ready hint and fallback librespot_path note", () => {
+    assert.equal(
+      builtInSpotifyBridgeHint("Office Speaker"),
+      'Built-in Spotify Connect receiver ready — select "Office Speaker" in Spotify or ask your hub to play music here.',
+    );
+    assert.match(LIBRESPOT_MISSING_NOTE, /librespot_path/u);
   });
 
   it("validates custom Spotify device names safely", () => {
