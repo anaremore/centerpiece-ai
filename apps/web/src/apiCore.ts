@@ -163,6 +163,13 @@ export function isMediaImageId(id: unknown): id is string {
   return typeof id === "string" && MEDIA_ID.test(id);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/** Whether `id` is a canonical UUID string for `GET /media/vault-photo/:id` (Issue #114). */
+export function isVaultPhotoId(id: unknown): id is string {
+  return typeof id === "string" && UUID_RE.test(id);
+}
+
 /** The raster types the image proxy serves, by their magic bytes; `null` for anything else. */
 export function sniffImageType(bytes: Uint8Array): "image/png" | "image/jpeg" | "image/webp" | null {
   const at = (index: number) => bytes[index];
@@ -255,6 +262,38 @@ export async function fetchMediaBlobOver(
   if (response.status === 404) return null;
   if (!response.ok) throw await responseError(response);
   // Read `body` once: the relay transport hands its stream out a single time.
+  const body = response.body;
+  if (!body) return null;
+  const bytes = await readCapped(body, MAX_MEDIA_IMAGE_BYTES);
+  signal?.throwIfAborted();
+  return imageBlob(bytes);
+}
+
+/**
+ * `GET /media/vault-photo/:id` over `transport` (Issue #114, ADR-067): decrypted imported photo
+ * thumbnail as a `Blob` for `URL.createObjectURL`, or `null` when the id is not a UUID, the photo
+ * was forgotten/disconnected (`404`), or the bytes fail raster magic-byte / 1 MiB validation.
+ */
+export async function fetchVaultPhotoBlobOver(
+  transport: Pick<ApiTransport, "request" | "mediaVaultPhoto">,
+  id: string,
+  signal?: AbortSignal,
+): Promise<Blob | null> {
+  if (!isVaultPhotoId(id)) return null;
+  signal?.throwIfAborted();
+  if (transport.mediaVaultPhoto) {
+    const bytes = await transport.mediaVaultPhoto(id, signal);
+    signal?.throwIfAborted();
+    return imageBlob(bytes);
+  }
+  const response = await transport.request(
+    "GET",
+    `/media/vault-photo/${encodeURIComponent(id)}`,
+    undefined,
+    signal,
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) throw await responseError(response);
   const body = response.body;
   if (!body) return null;
   const bytes = await readCapped(body, MAX_MEDIA_IMAGE_BYTES);

@@ -44,6 +44,8 @@ pub struct ForgetCounts {
     pub emails: u64,
     /// Issue #115a (`ADR-063`): first-class encrypted calendar events ingested or updated since.
     pub calendar_events: u64,
+    /// Issue #114 (`ADR-067`): encrypted imported photo thumbnails ingested since.
+    pub vault_photos: u64,
 }
 
 impl ForgetCounts {
@@ -67,6 +69,7 @@ impl ForgetCounts {
             + self.scheduled_jobs
             + self.emails
             + self.calendar_events
+            + self.vault_photos
     }
 }
 
@@ -156,6 +159,8 @@ impl ForgetStore for SqliteStore {
             counts.calendar_events = delete(
                 "DELETE FROM calendar_events WHERE ingested_at >= ?1 OR updated_at >= ?1",
             )?;
+            // Issue #114 (`ADR-067`): erase encrypted imported photo thumbnails ingested since.
+            counts.vault_photos = delete("DELETE FROM vault_photos WHERE ingested_at >= ?1")?;
             (counts.custom_views, counts.custom_view_revisions) =
                 crate::custom_views::forget_custom_views_tx(&tx, cipher, &since)?;
             tx.commit()?;

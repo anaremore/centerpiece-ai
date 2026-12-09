@@ -14,6 +14,7 @@ fn main() {
                 "api_chat_stream",
                 "api_chat_cancel",
                 "media_image",
+                "media_vault_photo",
                 "ptt_start",
                 "ptt_preview",
                 "ptt_stop",

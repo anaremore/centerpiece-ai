@@ -8,10 +8,13 @@
 //!    checked to be `https://photos.google.com/…` or `https://photospicker.google.com/…` first.
 //! 2. [`GooglePhotosPickerClient::poll_session`] says whether the user finished picking.
 //! 3. [`GooglePhotosPickerClient::list_and_ingest_media_items`] pages through the picked items (at
-//!    most [`MAX_PICKED_ITEMS`]) and stores their metadata — filename, time, MIME type, camera and
-//!    dimensions — as `DomainTag::Vision`, `TrustTaint::UntrustedExternal` memories, one per item,
-//!    deduplicated by `google:photos:<account>:<media_item_id>`. No pixels are downloaded and the
-//!    short-lived `baseUrl` is never stored, logged or returned.
+//!    most [`MAX_PICKED_ITEMS`]), stores their metadata — filename, time, MIME type, camera and
+//!    dimensions — as `DomainTag::Vision`, `TrustTaint::UntrustedExternal` memories, and (Issue
+//!    #114, ADR-067) fetches a bounded `<= 1 MiB` raster thumbnail (`=w1280-h1280`) while the
+//!    short-lived `baseUrl` is live, validating host pinning (`.googleusercontent.com` /
+//!    `.ggpht.com`), public-only DNS, zero redirects, magic bytes, and pixel-bomb bounds before
+//!    sealing it into `vault_photos`. The short-lived `baseUrl` is never stored, logged or
+//!    returned.
 //! 4. [`GooglePhotosPickerClient::delete_session`] cleans the session up (best effort).
 //!
 //! Errors never carry a token, a response body or a URL.
@@ -20,11 +23,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use core_types::{DomainTag, MemoryEntry, TrustTaint};
+use core_types::{
+    validate_raster_image, DomainTag, MemoryEntry, TrustTaint, VaultPhotoRecord, MAX_RASTER_BYTES,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use url::Url;
+use url::{Host, Url};
+use zeroize::Zeroizing;
 
 use crate::error::ConnectorError;
 use crate::google_workspace::{
@@ -33,10 +39,16 @@ use crate::google_workspace::{
 };
 use crate::http::{finalize_capped_errors, push_capped_error};
 use crate::ingest::{compute_dedup_key, deterministic_uuid, IngestItem, IngestRecord, IngestSink, IngestStats, IngestStore};
+use crate::netguard::is_public_host;
 use crate::oauth::{valid_google_slug, GoogleScope, GoogleTokenProvider, GoogleTokenStatus};
 
 /// Items imported from one picking session, at most.
 pub const MAX_PICKED_ITEMS: usize = 200;
+/// Maximum accepted thumbnail download size (1 MiB, Issue #114 / ADR-067).
+pub const MAX_PHOTO_THUMB_BYTES: usize = MAX_RASTER_BYTES;
+const PHOTO_THUMB_SUFFIX: &str = "=w1280-h1280";
+/// Allowed Google Photos media host suffixes (subdomains only; bare suffix is refused).
+const PHOTO_MEDIA_HOST_SUFFIXES: [&str; 2] = [".googleusercontent.com", ".ggpht.com"];
 const MAX_MEDIA_PAGES: usize = 10;
 const MEDIA_PAGE_SIZE: &str = "100";
 const MAX_SESSION_ID_LEN: usize = 128;
@@ -79,6 +91,83 @@ pub fn valid_picker_uri(raw: &str) -> bool {
                 && url.password().is_none()
                 && url.host_str().is_some_and(|host| PICKER_URI_HOSTS.contains(&host))
         })
+}
+
+/// Validates a Google Photos Picker `baseUrl` (Issue #114, ADR-067):
+/// - `<= 2048` chars, no control or whitespace characters;
+/// - strictly `https://`, default port only (`port().is_none()`), no userinfo, no fragment;
+/// - DNS domain host only (no IP literals), public host (`is_public_host`), valid DNS labels;
+/// - host MUST end with `.googleusercontent.com` or `.ggpht.com` and have a non-empty subdomain
+///   label (never the bare suffix itself).
+///
+/// Errors never echo `raw`.
+pub fn validate_google_photo_url(raw: &str) -> Result<Url, ConnectorError> {
+    if raw.is_empty()
+        || raw.len() > MAX_PICKER_URI_LEN
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media URL is malformed".to_owned(),
+        ));
+    }
+    let url = Url::parse(raw)
+        .map_err(|_| ConnectorError::InvalidConfig("Google Photos media URL is malformed".to_owned()))?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media URL must be plain https:// without port or credentials".to_owned(),
+        ));
+    }
+    let Some(host) = url.host() else {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media URL has no host".to_owned(),
+        ));
+    };
+    if !is_public_host(&host) {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media host must be public".to_owned(),
+        ));
+    }
+    let Host::Domain(domain) = host else {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media host must be a Google Photos domain".to_owned(),
+        ));
+    };
+    let lower = domain.to_ascii_lowercase();
+    let valid_labels = !lower.ends_with('.')
+        && lower.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    let allowed_suffix = PHOTO_MEDIA_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix));
+    if !valid_labels || !allowed_suffix {
+        return Err(ConnectorError::InvalidConfig(
+            "Google Photos media host is not an allowed Google Photos CDN".to_owned(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Validates a live Picker `baseUrl` and appends `=w1280-h1280` if no `=` sizing suffix is
+/// already present in the final path segment. Re-validates the resulting URL before returning.
+pub fn photo_thumbnail_url(base_url: &str) -> Result<Url, ConnectorError> {
+    let mut url = validate_google_photo_url(base_url)?;
+    let last_segment = url.path().rsplit('/').next().unwrap_or_default();
+    if !last_segment.contains('=') {
+        let new_path = format!("{}{PHOTO_THUMB_SUFFIX}", url.path());
+        url.set_path(&new_path);
+    }
+    validate_google_photo_url(url.as_str())
 }
 
 /// A picking session as the web app sees it.
@@ -137,13 +226,22 @@ struct PickedMediaItem {
     media_file: Option<MediaFile>,
 }
 
-/// `baseUrl` is deliberately not deserialized: it is a bearer-like link to the pixels.
+/// Short-lived `baseUrl` is deserialized inside `Zeroizing<String>` solely to fetch the bounded
+/// thumbnail during the live import session; it is NEVER persisted, logged, or echoed in errors.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MediaFile {
+    #[serde(default, deserialize_with = "deserialize_zeroizing_opt")]
+    base_url: Option<Zeroizing<String>>,
     mime_type: Option<String>,
     filename: Option<String>,
     media_file_metadata: Option<MediaFileMetadata>,
+}
+
+fn deserialize_zeroizing_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
 }
 
 #[derive(Deserialize)]
@@ -327,6 +425,9 @@ impl GooglePhotosPickerClient {
                     Ok(false) => stats.items_skipped_duplicate += 1,
                     Err(err) => push_capped_error(&mut stats.errors, &mut suppressed, err.to_string()),
                 }
+                if let Err(reason) = self.ingest_thumbnail(item, sink).await {
+                    push_capped_error(&mut stats.errors, &mut suppressed, reason);
+                }
             }
             match page.next_page_token.filter(|t| !t.is_empty() && t.len() <= 1024) {
                 // At the cap, the next page would only be thrown away.
@@ -352,6 +453,104 @@ impl GooglePhotosPickerClient {
                 "Google Photos session cleanup answered HTTP {status}"
             ))),
         }
+    }
+
+    /// Downloads, validates (SSRF, size cap, magic bytes, pixel-bomb guard), and encrypts a
+    /// picked item's thumbnail into `VaultPhotoStore`. Returns `Ok(())` when stored or when no
+    /// `baseUrl` was provided; returns a strictly non-PII error string on refusal/failure so the
+    /// caller can skip gracefully without aborting metadata ingestion.
+    async fn ingest_thumbnail<S: IngestStore>(
+        &self,
+        item: &PickedMediaItem,
+        sink: &IngestSink<S>,
+    ) -> Result<(), String> {
+        let Some(file) = item.media_file.as_ref() else {
+            return Ok(());
+        };
+        let Some(base_url) = file.base_url.as_deref() else {
+            return Ok(());
+        };
+        let sized_url = photo_thumbnail_url(base_url)
+            .map_err(|_| "Google Photos thumbnail skipped: invalid media URL".to_owned())?;
+        let token = google_access_token(&self.provider, &self.account)
+            .await
+            .map_err(|_| "Google Photos thumbnail skipped: token unavailable".to_owned())?;
+        let response = self
+            .transport
+            .get_photo_bytes(&sized_url, &token, MAX_PHOTO_THUMB_BYTES)
+            .await;
+        drop(token);
+        let response = match response {
+            Ok(resp) => resp,
+            Err(ConnectorError::PayloadTooLarge { .. }) => {
+                return Err("Google Photos thumbnail skipped: payload exceeded 1 MiB".to_owned());
+            }
+            Err(ConnectorError::InvalidConfig(_)) => {
+                return Err("Google Photos thumbnail skipped: media URL refused".to_owned());
+            }
+            Err(_) => {
+                return Err("Google Photos thumbnail skipped: download failed".to_owned());
+            }
+        };
+        if !(200..=299).contains(&response.status) {
+            return Err(format!(
+                "Google Photos thumbnail skipped: HTTP {}",
+                response.status
+            ));
+        }
+        let bytes = Zeroizing::new(response.body);
+        if bytes.is_empty() || bytes.len() > MAX_PHOTO_THUMB_BYTES {
+            return Err("Google Photos thumbnail skipped: invalid byte length".to_owned());
+        }
+        let info = validate_raster_image(&bytes)
+            .map_err(|_| "Google Photos thumbnail skipped: invalid raster image".to_owned())?;
+
+        let meta = file.media_file_metadata.as_ref();
+        let filename = one_line(file.filename.as_deref(), MAX_FILENAME_BYTES);
+        let kind = match item.kind.as_deref() {
+            Some("VIDEO") => "Video",
+            _ => "Photo",
+        };
+        let display_filename = if filename.is_empty() {
+            format!("Google Photos {kind}")
+        } else {
+            filename
+        };
+        let make = one_line(meta.and_then(|m| m.camera_make.as_deref()), MAX_FIELD_BYTES);
+        let model = one_line(meta.and_then(|m| m.camera_model.as_deref()), MAX_FIELD_BYTES);
+        let camera = [make.as_str(), model.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let created = parse_rfc3339(item.create_time.as_deref());
+        let now = Utc::now();
+        let source = google_photos_source(&self.account);
+        let thumb_key = compute_dedup_key(&source, "google_photos_thumb", item.id.as_bytes());
+        let byte_len = u32::try_from(bytes.len())
+            .map_err(|_| "Google Photos thumbnail skipped: invalid byte length".to_owned())?;
+
+        let record = VaultPhotoRecord {
+            id: deterministic_uuid(&thumb_key),
+            source,
+            external_id: item.id.clone(),
+            filename: display_filename,
+            taken_at: created.unwrap_or(now),
+            ingested_at: now,
+            mime_type: info.format.mime().to_owned(),
+            byte_len,
+            width: info.width,
+            height: info.height,
+            camera: (!camera.is_empty()).then_some(camera),
+            original_width: meta.and_then(|m| m.width).filter(|&w| w > 0),
+            original_height: meta.and_then(|m| m.height).filter(|&h| h > 0),
+            trust: TrustTaint::UntrustedExternal,
+        };
+        sink.store()
+            .upsert_vault_photo(&record, &bytes)
+            .await
+            .map_err(|_| "Google Photos thumbnail skipped: vault write failed".to_owned())?;
+        Ok(())
     }
 
     /// The memory of one picked item; `None` if its id is not usable.

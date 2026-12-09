@@ -15,12 +15,18 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::State,
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use core_connectors::{
     oauth::valid_google_slug, valid_picker_session_id, ConnectorError, IngestSink,
 };
 use serde_json::json;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::{
     auth::Actor,
@@ -29,7 +35,7 @@ use crate::{
     records::audit_event,
     to_completion, AppState,
 };
-use core_store::AuditStore;
+use core_store::{AuditStore, VaultPhotoStore};
 
 /// A fixed, content-free `ApiError` for a Picker failure.
 fn picker_error(err: &ConnectorError) -> ApiError {
@@ -142,4 +148,49 @@ pub async fn import(
         })))
     })
     .await
+}
+
+/// `GET /api/v1/media/vault-photo/:id` (Issue #114, ADR-067): serves a decrypted imported photo
+/// thumbnail same-origin (loopback + CSRF) and over paired mobile E2EE RPC.
+///
+/// Validates `:id` strictly as a UUID, decrypts the `Zeroizing<Vec<u8>>` blob from
+/// `VaultPhotoStore`, enforces a closed raster MIME allowlist, and attaches `no-store`,
+/// `nosniff`, and `default-src 'none'; sandbox` CSP headers. Returns `404` when unknown,
+/// malformed, forgotten via `forget_since`, or erased on disconnect / scope narrowing.
+pub async fn serve_vault_photo(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let photo_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("photo"))?;
+    let blob = state
+        .store
+        .get_vault_photo_blob(photo_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("photo"))?;
+    let mime: &'static str = match blob.mime_type.as_str() {
+        "image/jpeg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        _ => return Err(ApiError::not_found("photo")),
+    };
+    let mut response = (StatusCode::OK, blob.bytes.to_vec()).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    Ok(response)
 }

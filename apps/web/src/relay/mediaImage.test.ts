@@ -10,7 +10,9 @@ import type { ApiTransport, TransportResponse } from "../api.ts";
 import {
   ApiError,
   fetchMediaBlobOver,
+  fetchVaultPhotoBlobOver,
   isMediaImageId,
+  isVaultPhotoId,
   MAX_MEDIA_IMAGE_BYTES,
   sniffImageType,
 } from "../apiCore.ts";
@@ -208,5 +210,30 @@ describe("web image and Brave Search wiring in api.ts (Issue #39b)", () => {
     assert.match(rust, /"\/connectors\/brave-search",\s*post\(web_images::brave_save\)\.delete\(web_images::brave_delete\)/u);
     assert.match(rust, /"\/media\/image\/:id", get\(web_images::serve_image\)/u);
     assert.match(source("../../../../crates/core-api/src/web_images.rs"), /pub struct BraveKeyRequest \{[\s\S]*?api_key:/u);
+  });
+
+  it("loads vault photos by UUID over loopback, relay, and desktop Tauri command (Issue #114)", async () => {
+    const uuid = "12345678-1234-4123-8123-1234567890ab";
+    assert.equal(isVaultPhotoId(uuid), true);
+    assert.equal(isVaultPhotoId("../etc/passwd"), false);
+    assert.equal(isVaultPhotoId("not-a-uuid"), false);
+
+    // Loopback fetch path + 404 handling
+    const { transport, sent } = fetchLike(() => new Response(PNG, { status: 200 }));
+    const blob = await fetchVaultPhotoBlobOver(transport, uuid);
+    assert.deepEqual(sent, [{ method: "GET", path: `/media/vault-photo/${uuid}`, body: undefined }]);
+    assert.equal(blob?.type, "image/png");
+    assert.equal(await fetchVaultPhotoBlobOver(transport, "not-a-uuid"), null);
+
+    const gone = fetchLike(() => new Response("{}", { status: 404 }));
+    assert.equal(await fetchVaultPhotoBlobOver(gone.transport, uuid), null);
+
+    // Tauri native mediaVaultPhoto wiring
+    const tauri = api.slice(api.indexOf("const tauriTransport"), api.indexOf("let activeTransport"));
+    assert.match(tauri, /invoke<unknown>\("media_vault_photo", \{ id \}\)/u);
+    assert.match(
+      source("../../../../crates/core-api/src/lib.rs"),
+      /"\/media\/vault-photo\/:id", get\(google_photos::serve_vault_photo\)/u,
+    );
   });
 });

@@ -4,7 +4,7 @@
  * untrusted plain text: nothing here builds HTML or a URL from one.
  */
 import type { DomainSyncState, HydratedCard, ResponseCard, TaskStatus } from "../api.ts";
-import { isMediaImageId } from "../apiCore.ts";
+import { isMediaImageId, isVaultPhotoId } from "../apiCore.ts";
 
 /** The card kinds this build knows how to draw. A newer daemon may send others. */
 export const KNOWN_CARD_KINDS = [
@@ -18,6 +18,7 @@ export const KNOWN_CARD_KINDS = [
   "web_images",
   "web_search",
   "weather",
+  "vault_photos",
 ] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
@@ -75,6 +76,8 @@ export function knownKind(card: unknown): KnownCardKind | null {
         Array.isArray(record.daily)
         ? "weather"
         : null;
+    case "vault_photos":
+      return Array.isArray(record.items) ? "vault_photos" : null;
   }
 }
 
@@ -113,6 +116,8 @@ export function itemCount(card: ResponseCard): number {
       return webSearchHits(card).length;
     case "weather":
       return (card.current_temp || card.condition ? 1 : 0) + weatherDays(card).length;
+    case "vault_photos":
+      return vaultPhotoItems(card).length;
     default:
       return 0;
   }
@@ -789,4 +794,50 @@ export function weatherDays(card: { daily?: unknown }): WeatherDayView[] {
     rows.push({ date, condition, high, low });
   }
   return rows;
+}
+
+/** Most thumbnails a `vault_photos` card draws (Issue #114, ADR-067). */
+export const MAX_VAULT_PHOTOS = 6;
+
+/** One validated imported photo thumbnail of a `vault_photos` card. No external URL. */
+export interface VaultPhotoView {
+  id: string;
+  filename: string;
+  takenAt: string;
+  width: number;
+  height: number;
+  camera: string | null;
+  sourceLabel: string | null;
+}
+
+/**
+ * Validated, bounded items of a `vault_photos` card: canonical UUID id, positive bounded
+ * dimensions, sanitized untrusted text, deduplicated by id, at most [`MAX_VAULT_PHOTOS`].
+ */
+export function vaultPhotoItems(card: { items?: unknown }): VaultPhotoView[] {
+  if (!Array.isArray(card.items)) return [];
+  const views: VaultPhotoView[] = [];
+  const seen = new Set<string>();
+  for (const raw of card.items) {
+    if (views.length >= MAX_VAULT_PHOTOS) break;
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (!isVaultPhotoId(item.id) || seen.has(item.id)) continue;
+    const width = dimension(item.width);
+    const height = dimension(item.height);
+    if (width === 0 || height === 0) continue;
+    seen.add(item.id);
+    const camera = untrustedText(item.camera, 160);
+    const sourceLabel = untrustedText(item.source_label, 160);
+    views.push({
+      id: item.id,
+      filename: untrustedText(item.filename, 160) || "Photo",
+      takenAt: untrustedText(item.taken_at, 64),
+      width,
+      height,
+      camera: camera || null,
+      sourceLabel: sourceLabel || null,
+    });
+  }
+  return views;
 }

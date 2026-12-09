@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::cards::HydratedCard;
 use crate::privacy::{DomainTag, TaintedContext, TrustTaint};
@@ -1380,6 +1381,89 @@ impl fmt::Debug for CalendarEventRecord {
     }
 }
 
+/// Encrypted imported photo metadata record stored in `vault_photos` (Issue #114, ADR-067).
+///
+/// The raster thumbnail bytes live in `thumb_enc` and are loaded separately via
+/// `VaultPhotoStore::get_vault_photo_blob` so metadata listing never pulls binary blobs into RAM.
+/// Every PII field (`external_id`, `filename`, `camera`) is redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPhotoRecord {
+    pub id: Uuid,
+    /// Connector source identifier (e.g. `google:photos:{slug}`).
+    pub source: String,
+    /// Upstream provider item ID (stored only inside `meta_enc` and keyed `external_id_index`).
+    pub external_id: String,
+    /// Original filename (stored only inside `meta_enc`).
+    pub filename: String,
+    /// When the photo was taken (RFC 3339 UTC).
+    pub taken_at: DateTime<Utc>,
+    /// When the thumbnail was imported into the vault (RFC 3339 UTC, used by `forget_since`).
+    pub ingested_at: DateTime<Utc>,
+    /// Validated raster MIME type (`image/jpeg`, `image/png`, or `image/webp`).
+    pub mime_type: String,
+    /// Byte length of the decrypted thumbnail (`1..=1_048_576`).
+    pub byte_len: u32,
+    /// Validated thumbnail width in pixels (`1..=4096`).
+    pub width: u32,
+    /// Validated thumbnail height in pixels (`1..=4096`).
+    pub height: u32,
+    /// Optional camera make/model (stored only inside `meta_enc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    /// Optional original photo width from upstream metadata (stored only inside `meta_enc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_width: Option<u32>,
+    /// Optional original photo height from upstream metadata (stored only inside `meta_enc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_height: Option<u32>,
+    /// Always `TrustTaint::UntrustedExternal` for external photo imports.
+    pub trust: TrustTaint,
+}
+
+impl fmt::Debug for VaultPhotoRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultPhotoRecord")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("external_id", &"[REDACTED]")
+            .field("filename", &"[REDACTED]")
+            .field("taken_at", &self.taken_at)
+            .field("ingested_at", &self.ingested_at)
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.byte_len)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("camera", &self.camera.as_ref().map(|_| "[REDACTED]"))
+            .field("original_width", &self.original_width)
+            .field("original_height", &self.original_height)
+            .field("trust", &self.trust)
+            .finish()
+    }
+}
+
+/// Decrypted thumbnail bytes of a `vault_photos` row (Issue #114, ADR-067).
+///
+/// Bytes are wrapped in [`Zeroizing`] so decrypted raster data is scrubbed from RAM on drop,
+/// and `Debug` prints only the MIME type, byte length, and dimensions — never raw bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultPhotoBlob {
+    pub mime_type: String,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl fmt::Debug for VaultPhotoBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultPhotoBlob")
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.bytes.len())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,6 +1689,34 @@ mod tests {
             updated_at: now,
         };
         assert!(!format!("{cal:?}").contains(sentinel));
+
+        let photo = VaultPhotoRecord {
+            id: Uuid::new_v4(),
+            source: "google:photos:personal".to_owned(),
+            external_id: format!("media-{sentinel}"),
+            filename: format!("IMG_{sentinel}.jpg"),
+            taken_at: now,
+            ingested_at: now,
+            mime_type: "image/jpeg".to_owned(),
+            byte_len: 1024,
+            width: 800,
+            height: 600,
+            camera: Some(format!("Camera {sentinel}")),
+            original_width: Some(4032),
+            original_height: Some(3024),
+            trust: TrustTaint::UntrustedExternal,
+        };
+        assert!(!format!("{photo:?}").contains(sentinel));
+
+        let blob = VaultPhotoBlob {
+            mime_type: "image/jpeg".to_owned(),
+            bytes: Zeroizing::new(sentinel.as_bytes().to_vec()),
+            width: 800,
+            height: 600,
+        };
+        let blob_dbg = format!("{blob:?}");
+        assert!(!blob_dbg.contains(sentinel));
+        assert!(!blob_dbg.contains(&format!("{}", sentinel.as_bytes()[0])));
 
         // Issue #101: the three scheduler primitives never print what the user wrote.
         for action in [

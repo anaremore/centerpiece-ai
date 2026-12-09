@@ -28,24 +28,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
-use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
+use core_connectors::oauth::{google_of_vault_key, GoogleScope, GoogleTokenStatus, GoogleVaultPart};
 use core_connectors::spotify_oauth::SpotifyTokenStatus;
-use core_connectors::{parse_simplefin_balance_memory, GoogleService};
+use core_connectors::{google_photos_source, parse_simplefin_balance_memory, GoogleService};
 use core_store::salient::{min_overlap, overlap, tokenize};
 use core_store::{
     salient_tokens, CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore,
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
     RawCaptureStore, SecretVaultStore, SqliteStore, SyncCursorStore, TaskFilter, TaskStore,
-    TimeSeriesStore,
+    TimeSeriesStore, VaultPhotoFilter, VaultPhotoStore,
 };
 use core_types::{
     AccountBalanceItem, CalendarCardItem, CalendarEventRecord, DomainSyncState, DomainTag,
     EmailCardItem, EmailRecord, HealthMetricItem, HydratedCard, MediaDeviceItem, MediaTrackItem,
     RawCapture, ResponseCard, SmartHomeLightItem, SmartHomeRoomItem, TaskCardItem, TaskStatus,
-    TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
-    MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
-    MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT, MAX_SMARTHOME_ROOMS,
-    MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
+    TransactionItem, TrustTaint, VaultPhotoCardItem, WorkoutCardItem, CARD_DOMAINS,
+    MAX_CALENDAR_EVENTS, MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES,
+    MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
+    MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
+    MAX_VAULT_PHOTOS,
 };
 use serde_json::Value;
 
@@ -577,6 +578,13 @@ pub async fn hydrate_cards(
             }
             continue;
         }
+        if domain == DomainTag::Vision {
+            if let Some(mut card) = vault_photos_card(sources, message).await? {
+                card.enforce_bounds();
+                cards.push(card);
+            }
+            continue;
+        }
         let (card, trust) = build_card(sources.store, domain, message, now).await?;
         let facts = sync_facts(sources, domain).await?;
         let mut card = HydratedCard {
@@ -654,6 +662,161 @@ async fn sync_facts(sources: CardSources<'_>, domain: DomainTag) -> Result<SyncF
         reauth,
         configured,
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vault photos (Issue #114, ADR-067)
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum encrypted photo metadata rows read for one `vault_photos` card.
+const VAULT_PHOTOS_SCAN_LIMIT: usize = 200;
+
+/// Generic words for photo queries that ask for imported photos broadly rather than filtering by
+/// a specific filename, camera, or date token.
+const PHOTO_INTENT_WORDS: &[&str] = &[
+    "photo", "photos", "picture", "pictures", "pic", "pics", "image", "images", "imported",
+    "import", "google", "vault", "album", "albums", "gallery", "camera", "roll", "library",
+    "libraries", "thumbnail", "thumbnails", "saved", "one", "two", "three", "all", "last",
+    "first",
+];
+
+fn photo_filter_tokens(message: &str) -> Vec<String> {
+    filter_tokens(message)
+        .into_iter()
+        .filter(|tok| {
+            !PHOTO_INTENT_WORDS.contains(&tok.as_str())
+                && !(tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect()
+}
+
+/// Issue #114 (`ADR-067`): hydrates a `ResponseCard::VaultPhotos` card (`DomainTag::Vision`,
+/// `TrustTaint::UntrustedExternal`) from `VaultPhotoStore`.
+///
+/// Follows the exact `DomainSyncState` pattern of other cards while returning `Ok(None)` when
+/// `VaultPhotoStore` is empty AND no Google account has `PhotosPicker` connected (so the `#112`
+/// empty-vault Vision guide continues to run without an empty card).
+pub(crate) async fn vault_photos_card(
+    sources: CardSources<'_>,
+    message: &str,
+) -> Result<Option<HydratedCard>, ApiError> {
+    let rows = sources
+        .store
+        .list_vault_photos(&VaultPhotoFilter {
+            source: None,
+            limit: Some(VAULT_PHOTOS_SCAN_LIMIT),
+        })
+        .await?;
+
+    let accounts: BTreeSet<String> = sources
+        .store
+        .list_secret_keys()
+        .await?
+        .iter()
+        .filter_map(|key| match google_of_vault_key(key) {
+            Some((slug, GoogleVaultPart::Tokens)) => Some(slug.to_owned()),
+            _ => None,
+        })
+        .collect();
+    let mut active_sources = Vec::new();
+    let mut reauth = None;
+    for slug in accounts {
+        let Ok(Some(summary)) = sources.google.provider.summary(&slug).await else {
+            continue;
+        };
+        if !summary.scopes.contains(&GoogleScope::PhotosPicker) {
+            continue;
+        }
+        match summary.status {
+            GoogleTokenStatus::Active => active_sources.push(google_photos_source(&slug)),
+            GoogleTokenStatus::ReauthRequired => {
+                if reauth.is_none() {
+                    reauth = Some(slug);
+                }
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        let sync = if let Some(source_label) = reauth {
+            DomainSyncState::ReauthRequired { source_label }
+        } else if !active_sources.is_empty() {
+            DomainSyncState::PendingFirstSync {
+                sources: active_sources,
+            }
+        } else {
+            return Ok(None);
+        };
+        return Ok(Some(HydratedCard {
+            domain: DomainTag::Vision,
+            trust: TrustTaint::UntrustedExternal,
+            sync,
+            card: ResponseCard::VaultPhotos {
+                items: Vec::new(),
+                total_stored: None,
+            },
+        }));
+    }
+
+    let total_stored = rows.len();
+    let max_ingested_at = rows.iter().map(|r| r.ingested_at).max().unwrap_or_else(Utc::now);
+    let tokens = photo_filter_tokens(message);
+    let selected: Vec<_> = if tokens.is_empty() {
+        rows.iter().take(MAX_VAULT_PHOTOS).collect()
+    } else {
+        let matched: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                let searchable = format!(
+                    "{} {} {}",
+                    r.filename,
+                    r.taken_at.format("%Y-%m-%d"),
+                    r.camera.as_deref().unwrap_or_default()
+                );
+                matches_tokens(&tokens, &searchable)
+            })
+            .take(MAX_VAULT_PHOTOS)
+            .collect();
+        if matched.is_empty() {
+            rows.iter().take(MAX_VAULT_PHOTOS).collect()
+        } else {
+            matched
+        }
+    };
+
+    let items = selected
+        .into_iter()
+        .map(|row| VaultPhotoCardItem {
+            id: row.id.to_string(),
+            filename: row.filename.clone(),
+            taken_at: row.taken_at,
+            width: row.width,
+            height: row.height,
+            camera: row.camera.clone(),
+            source_label: Some(row.source.clone()),
+        })
+        .collect();
+
+    let sync = if let Some(source_label) = reauth {
+        DomainSyncState::ReauthRequired { source_label }
+    } else if !active_sources.is_empty() {
+        DomainSyncState::Synced {
+            sources: active_sources,
+            last_synced_at: max_ingested_at,
+        }
+    } else {
+        DomainSyncState::LocalOnlyStore
+    };
+
+    Ok(Some(HydratedCard {
+        domain: DomainTag::Vision,
+        trust: TrustTaint::UntrustedExternal,
+        sync,
+        card: ResponseCard::VaultPhotos {
+            items,
+            total_stored: Some(total_stored),
+        },
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------

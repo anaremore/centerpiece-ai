@@ -297,6 +297,20 @@ pub(super) async fn not_connected_guide(
             if has_capture {
                 return Ok(None);
             }
+            if *domain == DomainTag::Vision {
+                use core_store::VaultPhotoStore;
+                let has_photo = !state
+                    .store
+                    .list_vault_photos(&core_store::VaultPhotoFilter {
+                        source: None,
+                        limit: Some(1),
+                    })
+                    .await?
+                    .is_empty();
+                if has_photo {
+                    return Ok(None);
+                }
+            }
         }
     }
     let thread = state

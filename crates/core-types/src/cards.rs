@@ -65,9 +65,11 @@ pub const MAX_WEB_SEARCH_SNIPPET_CHARS: usize = 280;
 pub const WEB_SEARCH_SOURCE_LABELS: [&str; 2] = ["Brave Search", "SearXNG"];
 /// Issue #109: most daily forecast items a `weather` card lists.
 pub const MAX_WEATHER_DAYS: usize = 5;
+/// Issue #114 (`ADR-067`): most imported thumbnails a `vault_photos` card shows.
+pub const MAX_VAULT_PHOTOS: usize = 6;
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
-pub const CARD_DOMAINS: [DomainTag; 7] = [
+pub const CARD_DOMAINS: [DomainTag; 8] = [
     DomainTag::Finance,
     DomainTag::Calendar,
     DomainTag::Email,
@@ -75,6 +77,7 @@ pub const CARD_DOMAINS: [DomainTag; 7] = [
     DomainTag::Health,
     DomainTag::SmartHome,
     DomainTag::Media,
+    DomainTag::Vision,
 ];
 
 /// A card with what it is about, how far it can be trusted and where its data comes from.
@@ -276,6 +279,15 @@ pub enum ResponseCard {
         low: String,
         daily: Vec<WeatherDayItem>,
     },
+    /// Issue #114 (`ADR-067`): imported local vault photo thumbnails (`vision`, `LocalOnly`,
+    /// `UntrustedExternal`). Carries **no** external image URL: the web app loads each thumbnail
+    /// by its UUID `id` from the daemon's own authenticated `GET /api/v1/media/vault-photo/:id`.
+    VaultPhotos {
+        items: Vec<VaultPhotoCardItem>,
+        /// Total imported photos stored in `vault_photos` before capping at [`MAX_VAULT_PHOTOS`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_stored: Option<usize>,
+    },
 }
 
 impl ResponseCard {
@@ -293,6 +305,7 @@ impl ResponseCard {
             Self::WebImages { .. } => "web_images",
             Self::WebSearch { .. } => "web_search",
             Self::Weather { .. } => "weather",
+            Self::VaultPhotos { .. } => "vault_photos",
         }
     }
 
@@ -310,6 +323,7 @@ impl ResponseCard {
             Self::WebImages { .. } | Self::WebSearch { .. } | Self::Weather { .. } => {
                 DomainTag::Public
             }
+            Self::VaultPhotos { .. } => DomainTag::Vision,
         }
     }
 
@@ -351,6 +365,7 @@ impl ResponseCard {
                 daily,
                 ..
             } => current_temp.is_empty() && condition.is_empty() && daily.is_empty(),
+            Self::VaultPhotos { items, .. } => items.is_empty(),
         }
     }
 
@@ -560,6 +575,10 @@ impl ResponseCard {
                     clean_untrusted_text(&mut day.low, MAX_CARD_FIELD_CHARS);
                 }
             }
+            Self::VaultPhotos { items, .. } => {
+                items.retain_mut(VaultPhotoCardItem::enforce_bounds);
+                items.truncate(MAX_VAULT_PHOTOS);
+            }
         }
     }
 }
@@ -641,6 +660,12 @@ impl fmt::Debug for ResponseCard {
             Self::Weather { daily, .. } => s
                 .field("location", &"[REDACTED]")
                 .field("daily_len", &daily.len()),
+            Self::VaultPhotos {
+                items,
+                total_stored,
+            } => s
+                .field("items_len", &items.len())
+                .field("total_stored", total_stored),
         };
         s.finish()
     }
@@ -882,6 +907,55 @@ pub struct WeatherDayItem {
     pub low: String,
 }
 
+/// One imported thumbnail of a `vault_photos` card (Issue #114, ADR-067).
+///
+/// There is deliberately no external URL: `id` is the UUID of the encrypted `vault_photos` row,
+/// served same-origin (or over paired E2EE RPC) by `GET /api/v1/media/vault-photo/:id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPhotoCardItem {
+    /// Canonical UUID string of the `vault_photos` row. Never put in a prompt.
+    pub id: String,
+    pub filename: String,
+    pub taken_at: DateTime<Utc>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+}
+
+impl VaultPhotoCardItem {
+    /// Whether the item is valid; cleans and bounds its untrusted text fields on the way.
+    fn enforce_bounds(&mut self) -> bool {
+        if Uuid::parse_str(&self.id).is_err() {
+            return false;
+        }
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        clean_untrusted_text(&mut self.filename, MAX_CARD_FIELD_CHARS);
+        if self.filename.is_empty() {
+            self.filename = "Photo".to_owned();
+        }
+        self.width = self.width.min(MAX_WEB_IMAGE_DIMENSION);
+        self.height = self.height.min(MAX_WEB_IMAGE_DIMENSION);
+        if let Some(camera) = &mut self.camera {
+            clean_untrusted_text(camera, MAX_CARD_FIELD_CHARS);
+            if camera.is_empty() {
+                self.camera = None;
+            }
+        }
+        if let Some(source_label) = &mut self.source_label {
+            clean_untrusted_text(source_label, MAX_CARD_FIELD_CHARS);
+            if source_label.is_empty() {
+                self.source_label = None;
+            }
+        }
+        true
+    }
+}
+
 impl WebSearchHit {
     /// Whether the hit is valid; cleans and bounds its text on the way.
     fn enforce_bounds(&mut self) -> bool {
@@ -1026,7 +1100,8 @@ redacted_debug!(
     WebImageItem,
     WebLinkItem,
     WebSearchHit,
-    WeatherDayItem
+    WeatherDayItem,
+    VaultPhotoCardItem
 );
 
 impl HydratedCard {
@@ -1720,5 +1795,91 @@ mod tests {
         assert_eq!(json["kind"], "weather");
         let back: ResponseCard = serde_json::from_value(json).expect("round trip");
         assert_eq!(back, card);
+    }
+
+    /// Issue #114 (`ADR-067`): `vault_photos` cards are strictly `DomainTag::Vision`, carry no
+    /// external image URL, drop items with non-UUID ids or zero dimensions, sanitize untrusted
+    /// filenames/camera labels, cap at `MAX_VAULT_PHOTOS`, and redact all metadata in `Debug`.
+    #[test]
+    fn vault_photos_card_is_validated_bounded_and_redacted() {
+        let mut items: Vec<VaultPhotoCardItem> = (0..10)
+            .map(|i| VaultPhotoCardItem {
+                id: Uuid::new_v4().to_string(),
+                filename: format!("Secret_Vacation_{i}\u{202E}<script>.jpg {}", "x".repeat(200)),
+                taken_at: DateTime::UNIX_EPOCH,
+                width: 9999,
+                height: 600,
+                camera: Some(format!("Pixel <9> {i}")),
+                source_label: Some("google:photos:personal".to_owned()),
+            })
+            .collect();
+        // Malformed IDs and zero-dimension items must be dropped.
+        for (bad_id, w, h) in [
+            ("../etc/passwd", 100, 100),
+            ("not-a-uuid", 100, 100),
+            ("", 100, 100),
+            (&Uuid::new_v4().to_string(), 0, 100),
+            (&Uuid::new_v4().to_string(), 100, 0),
+        ] {
+            items.insert(
+                0,
+                VaultPhotoCardItem {
+                    id: bad_id.to_owned(),
+                    filename: "bad.jpg".to_owned(),
+                    taken_at: DateTime::UNIX_EPOCH,
+                    width: w,
+                    height: h,
+                    camera: None,
+                    source_label: None,
+                },
+            );
+        }
+        let mut card = ResponseCard::VaultPhotos {
+            items,
+            total_stored: Some(12),
+        };
+        assert_eq!(card.kind(), "vault_photos");
+        assert_eq!(card.domain(), DomainTag::Vision);
+        assert!(!card.is_empty());
+        assert!(CARD_DOMAINS.contains(&DomainTag::Vision));
+
+        let printed = format!("{card:?}");
+        for secret in ["Secret_Vacation", "Pixel", "personal", "bad.jpg"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+
+        card.enforce_bounds();
+        let ResponseCard::VaultPhotos {
+            items,
+            total_stored,
+        } = &card
+        else {
+            panic!("vault_photos");
+        };
+        assert_eq!(items.len(), MAX_VAULT_PHOTOS);
+        assert_eq!(*total_stored, Some(12));
+        for item in items {
+            assert!(Uuid::parse_str(&item.id).is_ok(), "{}", item.id);
+            assert!(!item.filename.contains(['<', '>', '\u{202E}']));
+            assert_eq!(item.filename.chars().count(), MAX_CARD_FIELD_CHARS);
+            assert_eq!(item.width, MAX_WEB_IMAGE_DIMENSION);
+            assert_eq!(item.height, 600);
+            assert!(!item.camera.as_deref().unwrap_or_default().contains(['<', '>']));
+        }
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["kind"], "vault_photos");
+        let text = json.to_string();
+        assert!(!text.contains("http") && !text.contains("googleusercontent"), "{text}");
+        let back: ResponseCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
+
+        // Mislabelled HydratedCard still taints with DomainTag::Vision.
+        let hydrated = HydratedCard {
+            domain: DomainTag::Public,
+            trust: TrustTaint::UntrustedExternal,
+            sync: DomainSyncState::LocalOnlyStore,
+            card,
+        };
+        assert!(hydrated.taint_domains().contains(&DomainTag::Vision));
     }
 }

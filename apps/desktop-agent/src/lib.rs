@@ -167,6 +167,7 @@ pub fn run() {
             ipc::api_chat_stream,
             ipc::api_chat_cancel,
             ipc::media_image,
+            ipc::media_vault_photo,
             ipc::ptt_start,
             ipc::ptt_preview,
             ipc::ptt_stop,

@@ -1280,3 +1280,102 @@ async fn search_conversations_is_offered_only_on_local_past_chat_turns_and_never
 
     hub.state.hue.shutdown().await;
 }
+
+/// Issue #114 (`ADR-067`): `"show the photo we imported"` hydrates `ResponseCard::VaultPhotos`
+/// (`DomainTag::Vision`, `TrustTaint::UntrustedExternal`), keeps the turn strictly `LocalOnly`
+/// with ZERO cloud hits (even under `OpenDefault`!), emits the `cards` SSE event, never offers
+/// `web__search_images`, and stores the message pinned local.
+#[tokio::test]
+async fn vault_photos_card_hydrates_for_imported_photo_and_stays_strictly_local_only() {
+    use core_store::VaultPhotoStore;
+    use core_types::{PrivacyPreset, ResponseCard, TrustTaint, VaultPhotoRecord};
+
+    let hub = cli_hub(false).await;
+    // Even under the most permissive preset (`OpenDefault`), `DomainTag::Vision` is `LocalOnly`!
+    hub.state
+        .router
+        .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault))
+        .await;
+
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        0, 0, 0, 80, 0, 0, 0, 60, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let now = chrono::Utc::now();
+    let photo = VaultPhotoRecord {
+        id: uuid::Uuid::new_v4(),
+        source: "google:photos:personal".to_owned(),
+        external_id: "media-item-1".to_owned(),
+        filename: "PXL_20260704_BEACH.png".to_owned(),
+        taken_at: now - chrono::Duration::days(1),
+        ingested_at: now,
+        mime_type: "image/png".to_owned(),
+        byte_len: u32::try_from(png.len()).expect("len"),
+        width: 80,
+        height: 60,
+        camera: Some("Google Pixel 9".to_owned()),
+        original_width: Some(4032),
+        original_height: Some(3024),
+        trust: TrustTaint::UntrustedExternal,
+    };
+    hub.state
+        .store
+        .upsert_vault_photo(&photo, &png)
+        .await
+        .expect("upsert photo");
+
+    let (req, _) = build_request(&hub.state, &auto_body("show the photo we imported", true))
+        .await
+        .expect("build request");
+    assert!(
+        req.input_domains.contains(&DomainTag::Vision),
+        "expected Vision domain: {:?}",
+        req.input_domains
+    );
+    assert!(
+        !names(&req).contains(&"web__search_images"),
+        "web__search_images must never be offered for imported vault photos"
+    );
+    assert_eq!(req.verified_cards.len(), 1, "{:?}", req.verified_cards);
+    let card = &req.verified_cards[0];
+    assert_eq!(card.domain, DomainTag::Vision);
+    assert_eq!(card.trust, TrustTaint::UntrustedExternal);
+    match &card.card {
+        ResponseCard::VaultPhotos {
+            items,
+            total_stored,
+        } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, photo.id.to_string());
+            assert_eq!(items[0].filename, "PXL_20260704_BEACH.png");
+            assert_eq!(*total_stored, Some(1));
+        }
+        other => panic!("expected VaultPhotos card, got {other:?}"),
+    }
+
+    // Run full SSE chat turn on `auto` target -> MUST route locally, 0 cloud hits!
+    let thread = fresh_thread(&hub.state).await;
+    let sse = chat_sse(
+        &hub.state,
+        json!({ "thread_id": thread, "message": "show the photo we imported" }),
+    )
+    .await;
+    assert!(event_names(&sse).contains(&"cards"), "expected cards SSE event: {sse}");
+    assert!(sse.contains("vault_photos"), "{sse}");
+    assert!(sse.contains("PXL_20260704_BEACH.png"), "{sse}");
+    assert_eq!(hub.cloud.load(Ordering::SeqCst), 0, "VaultPhotos must NEVER hit cloud!");
+    assert_eq!(hub.local.load(Ordering::SeqCst), 1, "local model should answer");
+
+    let stored = hub.state.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|m| m.pinned_local), "Vision turn must be pinned_local");
+    assert!(
+        stored[1]
+            .cards
+            .iter()
+            .any(|c| matches!(c.card, ResponseCard::VaultPhotos { .. })),
+        "assistant message must persist VaultPhotos card"
+    );
+
+    hub.state.hue.shutdown().await;
+}

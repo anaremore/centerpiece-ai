@@ -12,7 +12,7 @@ use core_types::{
     LedgerTransaction, MemoryEntry,
     PairedDevice, PendingApproval, ProactiveInsight, ProfileProposal, ProfileRevision,
     ProposalDecision, ProposalDraft, RawCapture, ScheduledJob, TaskItem, TaskStatus, TrustTaint,
-    TrustedProposalSource, UserGoal, UserProfile,
+    TrustedProposalSource, UserGoal, UserProfile, VaultPhotoBlob, VaultPhotoRecord,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1207,4 +1207,30 @@ pub struct BackfillCounts {
     /// Malformed or unreadable `raw_captures` rows skipped during one-shot backfill so a single
     /// bad capture never aborts migration of the rest of the vault (Issue #115a review SF4).
     pub skipped_malformed: usize,
+}
+
+/// Filter parameters for querying encrypted `vault_photos` metadata (Issue #114, ADR-067).
+#[derive(Debug, Clone, Default)]
+pub struct VaultPhotoFilter {
+    pub source: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Encrypted imported photo thumbnail store (`vault_photos`, Issue #114, ADR-067).
+#[async_trait]
+pub trait VaultPhotoStore: Send + Sync {
+    /// Inserts or updates a photo row keyed by `(source, external_id)`. Enforces
+    /// `TrustTaint::UntrustedExternal`, validates MIME/size/dimension bounds, and seals metadata
+    /// (`meta_enc`) and thumbnail bytes (`thumb_enc`) under separate row-bound AEAD AADs.
+    async fn upsert_vault_photo(
+        &self,
+        record: &VaultPhotoRecord,
+        thumb_bytes: &[u8],
+    ) -> StoreResult<()>;
+    /// Lists matching photo metadata newest first (`taken_at DESC`) without reading `thumb_enc`.
+    async fn list_vault_photos(&self, filter: &VaultPhotoFilter) -> StoreResult<Vec<VaultPhotoRecord>>;
+    /// Loads and decrypts the thumbnail blob for `id` (`Zeroizing<Vec<u8>>`).
+    async fn get_vault_photo_blob(&self, id: Uuid) -> StoreResult<Option<VaultPhotoBlob>>;
+    /// Deletes every photo row belonging to `source` (OAuth disconnect / scope narrowing cleanup).
+    async fn delete_vault_photos_by_source(&self, source: &str) -> StoreResult<u64>;
 }

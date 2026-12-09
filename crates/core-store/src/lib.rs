@@ -47,7 +47,7 @@ pub use traits::{
     RawCaptureFilter, RawCaptureStore, RememberOutcome, ScheduledJobStore, SecretVaultStore,
     SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskInsertOutcome, TaskSearchFilter,
     TaskSearchHit, TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UndoOutcome,
-    UndoScope, UsageStore, VaultRecallStore,
+    UndoScope, UsageStore, VaultPhotoFilter, VaultPhotoStore, VaultRecallStore,
 };
 pub use usage::{
     sanitize_model_label, sanitize_profile_label, LaneTotals, PrivacyClass, ProfileTotals,

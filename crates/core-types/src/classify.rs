@@ -495,7 +495,16 @@ const VISION_BIGRAMS: &[(&str, &str)] = &[
     ("icloud", "photos"),
     ("apple", "photos"),
     ("amazon", "photos"),
+    ("imported", "photo"),
+    ("imported", "photos"),
+    ("imported", "picture"),
+    ("imported", "pictures"),
+    ("vault", "photo"),
+    ("vault", "photos"),
 ];
+/// Photo nouns that pair with `"imported"` (e.g. `"show the photo we imported"`,
+/// `"show the 1 photo we imported"`) to classify unambiguously as `DomainTag::Vision`.
+const IMPORTED_PHOTO_NOUNS: &[&str] = &["photo", "photos", "picture", "pictures", "pic", "pics"];
 // Issue #52: generic image nouns ("photo", "pics", "picture") are deliberately absent. They
 // name the world's images as often as the user's own, and no English-grammar rule told the two
 // apart reliably ("show me a picture of the Eiffel Tower" was kept local for its capital letters).
@@ -715,6 +724,9 @@ pub fn classify_floor_with_capabilities(
         if word(VISION_WORDS) || bigram(VISION_BIGRAMS) {
             mark(DomainTag::Vision);
         }
+    }
+    if tokens.contains(&"imported") && tokens.iter().any(|t| IMPORTED_PHOTO_NOUNS.contains(t)) {
+        mark(DomainTag::Vision);
     }
 
     let mut domains: Vec<DomainTag> = DomainTag::ALL

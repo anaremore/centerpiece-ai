@@ -12,6 +12,7 @@ import {
   ApiError,
   type AudioSource,
   fetchMediaBlobOver,
+  fetchVaultPhotoBlobOver,
   readSse,
   responseError,
   speakReplyOver,
@@ -25,6 +26,7 @@ export {
   ApiError,
   type AudioSource,
   isMediaImageId,
+  isVaultPhotoId,
   MAX_MEDIA_IMAGE_BYTES,
   MAX_VOICE_MEMO_BYTES,
   streamSseChat,
@@ -577,7 +579,25 @@ export type ResponseCard =
       high: string;
       low: string;
       daily: WeatherDayItem[];
+    }
+  | {
+      /** Issue #114 (`ADR-067`): imported encrypted vault photo thumbnails (`vision`, `LocalOnly`). */
+      kind: "vault_photos";
+      items: VaultPhotoCardItem[];
+      total_stored?: number | null;
     };
+
+/** One imported photo thumbnail of a `vault_photos` card (Issue #114, ADR-067). No external URL. */
+export interface VaultPhotoCardItem {
+  /** Canonical UUID of the `vault_photos` row, loaded via `GET /media/vault-photo/:id`. */
+  id: string;
+  filename: string;
+  taken_at: string;
+  width: number;
+  height: number;
+  camera?: string | null;
+  source_label?: string | null;
+}
 
 /** One day of a `weather` card's forecast (Issue #109). Plain text only. */
 export interface WeatherDayItem {
@@ -1427,6 +1447,11 @@ export interface ApiTransport {
    * read from `request`'s `body`.
    */
   mediaImage?(id: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null>;
+  /**
+   * The bytes of an encrypted imported vault photo (`GET /media/vault-photo/:id`), `null` when
+   * unknown/forgotten (`404`). Only on Tauri; elsewhere read from `request`'s `body`.
+   */
+  mediaVaultPhoto?(id: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null>;
 }
 
 /** The desktop companion's Quick Chat global shortcut. */
@@ -1585,6 +1610,23 @@ const tauriTransport: ApiTransport = {
     if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
     if (Array.isArray(bytes)) return Uint8Array.from(bytes as number[]);
     throw new ApiError("http", "The image came back in an unexpected shape.");
+  },
+  async mediaVaultPhoto(id, signal) {
+    signal?.throwIfAborted();
+    let bytes: unknown;
+    try {
+      bytes = await tauri().invoke<unknown>("media_vault_photo", { id });
+    } catch (cause) {
+      if (cause === TAURI_MEDIA_NOT_FOUND) return null;
+      throw new ApiError(
+        "unreachable",
+        typeof cause === "string" ? cause : "The daemon is not answering. Check that it is running.",
+      );
+    }
+    signal?.throwIfAborted();
+    if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+    if (Array.isArray(bytes)) return Uint8Array.from(bytes as number[]);
+    throw new ApiError("http", "The photo came back in an unexpected shape.");
   },
   speak: (text) => tauri().invoke<boolean>("tts_speak", { text }),
   stopSpeaking: () => tauri().invoke<void>("tts_stop"),
@@ -2188,6 +2230,15 @@ export const api = {
  */
 export function fetchMediaBlob(id: string, signal?: AbortSignal): Promise<Blob | null> {
   return fetchMediaBlobOver(activeTransport, id, signal);
+}
+
+/**
+ * An imported vault photo thumbnail of a `vault_photos` card (Issue #114, ADR-067) as a `Blob`
+ * for `URL.createObjectURL`, loaded from the daemon's authenticated `GET /media/vault-photo/:id`
+ * over loopback `fetch` (with `X-CP-CSRF`), the E2EE relay, or Tauri's native transport.
+ */
+export function fetchVaultPhotoBlob(id: string, signal?: AbortSignal): Promise<Blob | null> {
+  return fetchVaultPhotoBlobOver(activeTransport, id, signal);
 }
 
 /** Runs one chat turn. Aborting it stops the model; the daemon keeps what was written so far. */

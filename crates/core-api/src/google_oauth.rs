@@ -39,11 +39,13 @@ use core_connectors::oauth::{
     PendingAuthorizations, GOOGLE_CALLBACK_PATH,
 };
 use core_connectors::{
-    google_cursor_slug, ConnectorError, GoogleApiEndpoints, GoogleApiTransport,
-    GooglePhotosPickerClient, GoogleService, GoogleWorkspaceConfig, GoogleWorkspaceSource,
-    GoogleWorkspaceWriter, HttpsGoogleApiTransport,
+    google_cursor_slug, google_photos_source, ConnectorError, GoogleApiEndpoints,
+    GoogleApiTransport, GooglePhotosPickerClient, GoogleService, GoogleWorkspaceConfig,
+    GoogleWorkspaceSource, GoogleWorkspaceWriter, HttpsGoogleApiTransport,
 };
-use core_store::{AuditStore, InsightStore, SecretVaultStore, SqliteStore, SyncCursorStore};
+use core_store::{
+    AuditStore, InsightStore, SecretVaultStore, SqliteStore, SyncCursorStore, VaultPhotoStore,
+};
 use core_types::InsightResolutionReason;
 use serde::Deserialize;
 use serde_json::json;
@@ -172,11 +174,13 @@ impl GoogleOAuth {
 /// Runs exactly the pollers the account's stored grant allows: one per granted service while it is
 /// `active`, none once it needs reconnecting or is gone. Caller holds `connectors.write`.
 pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
-    let (services, active_grant) = match state.google.provider.summary(slug).await {
-        Ok(Some(summary)) if summary.status == GoogleTokenStatus::Active => {
-            (GoogleService::granted(&summary.scopes), true)
-        }
-        Ok(_) => (Vec::new(), false),
+    let (services, active_grant, has_photos_picker) = match state.google.provider.summary(slug).await {
+        Ok(Some(summary)) if summary.status == GoogleTokenStatus::Active => (
+            GoogleService::granted(&summary.scopes),
+            true,
+            summary.scopes.contains(&GoogleScope::PhotosPicker),
+        ),
+        Ok(_) => (Vec::new(), false, false),
         Err(err) => {
             warn!(%slug, error = %err, "cannot read the Google grant; its pollers stay as they are");
             return;
@@ -216,6 +220,14 @@ pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
                     }
                     _ => {}
                 }
+            }
+        }
+        // Issue #114 (`ADR-067`): when an active grant narrows scopes and drops `PhotosPicker`,
+        // erase all encrypted imported thumbnails for that Google account.
+        if !has_photos_picker {
+            let photos_src = google_photos_source(slug);
+            if let Err(err) = state.store.delete_vault_photos_by_source(&photos_src).await {
+                warn!(%slug, error = %err, "failed to erase Google Photos thumbnails after scope narrowing");
             }
         }
     }
@@ -656,6 +668,12 @@ pub async fn disconnect(
                 _ => {}
             }
         }
+        // Issue #114 (`ADR-067`): erase all encrypted imported photo thumbnails for the
+        // disconnected Google account.
+        state
+            .store
+            .delete_vault_photos_by_source(&google_photos_source(&slug))
+            .await?;
         if !stopped.is_empty() {
             info!(%slug, pollers = stopped.len(), "Google Workspace pollers stopped");
         }
@@ -1888,5 +1906,205 @@ mod tests {
         assert_eq!(by_id(prefix_trap.id).resolution_reason, None);
         assert!(!by_id(other.id).acknowledged);
         assert_eq!(by_id(other.id).resolution_reason, None);
+    }
+
+    /// Issue #114 (`ADR-067`): `GET /api/v1/media/vault-photo/:id` serves exact decrypted bytes
+    /// with `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and
+    /// `Content-Security-Policy: default-src 'none'; sandbox`; rejects malformed IDs with `404`;
+    /// and returns `404` after `POST /api/v1/privacy/forget-recent`, after `DELETE /connectors/google/:slug`,
+    /// and after scope narrowing drops `PhotosPicker`.
+    #[tokio::test]
+    async fn vault_photo_endpoint_security_headers_and_erasure_invariants() {
+        use core_types::{TrustTaint, VaultPhotoRecord};
+
+        let (state, fake, store) = setup().await;
+        let app = crate::app(state.clone());
+
+        let png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 64, 0, 0, 0, 48, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let now = Utc::now();
+        let make_photo = |slug: &str, ext: &str, ingested_at: chrono::DateTime<Utc>| VaultPhotoRecord {
+            id: uuid::Uuid::new_v4(),
+            source: google_photos_source(slug),
+            external_id: ext.to_owned(),
+            filename: format!("{ext}.png"),
+            taken_at: now - chrono::Duration::days(5),
+            ingested_at,
+            mime_type: "image/png".to_owned(),
+            byte_len: u32::try_from(png.len()).expect("len"),
+            width: 64,
+            height: 48,
+            camera: Some("Pixel 9".to_owned()),
+            original_width: Some(4032),
+            original_height: Some(3024),
+            trust: TrustTaint::UntrustedExternal,
+        };
+
+        // Connect `"google"` with Gmail + PhotosPicker.
+        *fake.scope.lock().expect("scope") = Some(
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/photospicker.mediaitems.readonly"
+                .to_owned(),
+        );
+        let (st, txt) = send(
+            &app,
+            Method::POST,
+            "/api/v1/connectors/google/oauth/start",
+            Some(
+                json!({
+                    "slug": "google",
+                    "client_secret_json": client_json(),
+                    "scopes": ["gmail_readonly", "photos_picker"],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{txt}");
+        let url = url::Url::parse(
+            serde_json::from_str::<serde_json::Value>(&txt).expect("json")["authorize_url"]
+                .as_str()
+                .expect("url"),
+        )
+        .expect("url");
+        let oauth_state = url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        let (cb_st, _) = callback(&app, &format!("code=c1&state={oauth_state}")).await;
+        assert_eq!(cb_st, StatusCode::OK);
+
+        // Store two photos: one recent (for forget_since) and one older (for scope narrowing).
+        let recent = make_photo("google", "recent-item", now);
+        let older = make_photo("google", "older-item", now - chrono::Duration::hours(5));
+        let other_acct = make_photo("work", "work-item", now - chrono::Duration::hours(5));
+        for rec in [&recent, &older, &other_acct] {
+            store.upsert_vault_photo(rec, &png).await.expect("upsert");
+        }
+
+        // Helper to fetch `/api/v1/media/vault-photo/:id` with auth + Host + CSRF.
+        let fetch_photo = |path: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .header("x-cp-csrf", "1")
+                    .body(Body::empty())
+                    .expect("req");
+                app.oneshot(req).await.expect("resp")
+            }
+        };
+
+        // 1. Valid UUID -> 200 with exact bytes & required security headers.
+        let resp = fetch_photo(format!("/api/v1/media/vault-photo/{}", recent.id)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        let body = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.expect("body");
+        assert_eq!(body.as_ref(), png.as_slice());
+
+        // Malformed / unknown IDs -> 404.
+        for bad in ["not-a-uuid", "..%2Fetc%2Fpasswd", &uuid::Uuid::new_v4().to_string()] {
+            let r = fetch_photo(format!("/api/v1/media/vault-photo/{bad}")).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
+        }
+
+        // 2. `forget_since` (15m) erases `recent` -> 404, keeps `older` -> 200.
+        let (f_st, f_txt) = send(
+            &app,
+            Method::POST,
+            "/api/v1/privacy/forget-recent",
+            Some(r#"{"window":"15m"}"#.to_owned()),
+        )
+        .await;
+        assert_eq!(f_st, StatusCode::OK, "{f_txt}");
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", recent.id)).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", older.id)).await.status(),
+            StatusCode::OK
+        );
+
+        // 3. Scope narrowing drops `PhotosPicker` (keeps GmailReadonly) -> `older` erased (404), `other_acct` untouched (200).
+        *fake.scope.lock().expect("scope") =
+            Some("https://www.googleapis.com/auth/gmail.readonly".to_owned());
+        let (ns, nt) = send(
+            &app,
+            Method::POST,
+            "/api/v1/connectors/google/oauth/start",
+            Some(json!({ "slug": "google", "scopes": ["gmail_readonly"] }).to_string()),
+        )
+        .await;
+        assert_eq!(ns, StatusCode::OK, "{nt}");
+        let n_url = url::Url::parse(
+            serde_json::from_str::<serde_json::Value>(&nt).expect("json")["authorize_url"]
+                .as_str()
+                .expect("url"),
+        )
+        .expect("url");
+        let n_state = n_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        let (ncb, _) = callback(&app, &format!("code=c2&state={n_state}")).await;
+        assert_eq!(ncb, StatusCode::OK);
+
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", older.id)).await.status(),
+            StatusCode::NOT_FOUND,
+            "dropping PhotosPicker scope must erase vault_photos for that account"
+        );
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", other_acct.id)).await.status(),
+            StatusCode::OK,
+            "other account's vault_photos must remain intact"
+        );
+
+        // 4. Re-insert a photo for `"google"`, then disconnect `"google"` -> 404.
+        let before_disconnect = make_photo("google", "disc-item", now - chrono::Duration::hours(5));
+        store
+            .upsert_vault_photo(&before_disconnect, &png)
+            .await
+            .expect("upsert");
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", before_disconnect.id))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (d_st, d_txt) = send(&app, Method::DELETE, "/api/v1/connectors/google/google", None).await;
+        assert_eq!(d_st, StatusCode::OK, "{d_txt}");
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", before_disconnect.id))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND,
+            "disconnecting Google account must erase its vault_photos"
+        );
+        assert_eq!(
+            fetch_photo(format!("/api/v1/media/vault-photo/{}", other_acct.id)).await.status(),
+            StatusCode::OK
+        );
     }
 }

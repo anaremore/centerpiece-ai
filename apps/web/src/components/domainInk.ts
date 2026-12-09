@@ -36,6 +36,7 @@ const KIND_INK: Record<string, Ink> = {
   web_images: "indigo",
   web_search: "indigo",
   images: "indigo",
+  vault_photos: "indigo",
   weather: "ochre",
 };
 

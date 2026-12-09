@@ -13,6 +13,7 @@ import {
   localDay,
   nowPlaying,
   shortDate,
+  vaultPhotoItems,
   weatherDays,
   webImageItems,
   webLinks,
@@ -169,6 +170,19 @@ function cardBody(card: ResponseCard): { title: string; lines: string[] } {
         ],
       };
     }
+    case "vault_photos":
+      return {
+        title: "Photos",
+        lines: vaultPhotoItems(card).map((item) =>
+          join(
+            " · ",
+            item.filename,
+            localDay(item.takenAt) ?? shortDate(item.takenAt.slice(0, 10)),
+            item.camera,
+            item.width && item.height ? `${item.width}×${item.height}` : "",
+          ),
+        ),
+      };
     default:
       return { title: "", lines: [] };
   }
