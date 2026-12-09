@@ -162,6 +162,29 @@ fn vault_payload_round_trips_and_is_revalidated() {
     }
     let err = SatelliteConfig::from_vault_bytes(b"not json").expect_err("garbage");
     assert_no_psk(&format!("{err:?}"));
+
+    // Backwards-compatible Spotify routing fields round-trip and old payloads default cleanly.
+    let with_spotify = config()
+        .with_spotify(Some("Kitchen Sonos"), true)
+        .expect("spotify");
+    assert_eq!(with_spotify.spotify_device_id(), Some("Kitchen Sonos"));
+    assert!(with_spotify.spotify_bridge_enabled());
+    assert_eq!(with_spotify.bridge_speaker_name(), "Kitchen Speaker");
+    let sealed_spotify = with_spotify.to_vault_bytes().expect("seal");
+    let opened_spotify = SatelliteConfig::from_vault_bytes(&sealed_spotify).expect("open");
+    assert_eq!(opened_spotify.spotify_device_id(), Some("Kitchen Sonos"));
+    assert!(opened_spotify.spotify_bridge_enabled());
+    // Relabeling preserves Spotify settings.
+    let relabeled = opened_spotify
+        .with_labels("Living Room Sat", Some("Living Room"))
+        .expect("relabel");
+    assert_eq!(relabeled.spotify_device_id(), Some("Kitchen Sonos"));
+    assert!(relabeled.spotify_bridge_enabled());
+    assert_eq!(relabeled.bridge_speaker_name(), "Living Room Speaker");
+    // Invalid device id is rejected.
+    assert!(with_spotify.with_spotify(Some(""), false).is_err());
+    assert!(with_spotify.with_spotify(Some("<bad>"), false).is_err());
+    assert!(with_spotify.with_spotify(Some("a\nb"), false).is_err());
 }
 
 #[test]

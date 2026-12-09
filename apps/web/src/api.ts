@@ -853,6 +853,24 @@ export interface VoiceSatellite {
   /** Absent on older daemons; falls back to `connected`. */
   state?: SatelliteState;
   last_error?: string | null;
+  /** Issue #116: whether the satellite exposed an ESPHome `media_player` entity. */
+  media_player_ready?: boolean;
+  /** Latest reported ESPHome `MediaPlayerState` (`idle`, `playing`, `paused`, ...). */
+  media_player_state?: string | null;
+  /** Optional per-room Spotify Connect device ID or speaker name. */
+  spotify_device_id?: string | null;
+  /** Opt-in local `librespot` → ESPHome `media_player` Spotify Connect bridge. */
+  spotify_bridge_enabled?: boolean;
+  /** Spotify Connect speaker name advertised by the bridge (e.g. `Kitchen Speaker`). */
+  spotify_bridge_speaker_name?: string;
+  /** Whether a local `librespot` binary was detected on this hub. */
+  librespot_available?: boolean;
+}
+
+/** Response from `GET /satellites` (loopback only). */
+export interface VoiceSatelliteList {
+  satellites: VoiceSatellite[];
+  librespot_available?: boolean;
 }
 
 /** One `_esphomelib._tcp.local.` mDNS hint returned by `POST /satellites/discover`. */
@@ -878,10 +896,12 @@ export interface NewVoiceSatellite {
   psk: string;
 }
 
-/** Payload for `PATCH /satellites/:id`. `room: null` clears the room assignment. */
+/** Payload for `PATCH /satellites/:id`. `room: null` / `spotify_device_id: null` clears them. */
 export interface VoiceSatellitePatch {
   name?: string;
   room?: string | null;
+  spotify_device_id?: string | null;
+  spotify_bridge_enabled?: boolean;
 }
 
 export interface Approval {
@@ -2117,22 +2137,27 @@ export const api = {
   revokeAll: () => json<{ revoked: number }>("POST", "/devices/revoke-all"),
   /** Local ESPHome voice satellites (loopback only; `404` on paired devices). */
   satellites: async () =>
-    (await json<{ satellites: VoiceSatellite[] }>("GET", "/satellites")).satellites,
+    (await json<VoiceSatelliteList>("GET", "/satellites")).satellites,
+  /** Full `GET /satellites` payload including top-level `librespot_available` (loopback only). */
+  satellitesList: () => json<VoiceSatelliteList>("GET", "/satellites"),
   /** 3 s LAN-only mDNS scan for `_esphomelib._tcp.local.` devices (loopback only). */
   discoverSatellites: async () =>
     (await json<{ satellites: DiscoveredVoiceSatellite[] }>("POST", "/satellites/discover"))
       .satellites,
   /** Pairs a satellite into the encrypted vault and starts its LAN supervisor. Never returns the PSK. */
   pairSatellite: (body: NewVoiceSatellite) => json<VoiceSatellite>("POST", "/satellites", body),
-  /** Renames a satellite or updates its room (`room: null` clears). */
+  /** Renames a satellite or updates its room / Spotify speaker routing. */
   updateSatellite: (id: string, patch: VoiceSatellitePatch) =>
     json<VoiceSatellite>("PATCH", `/satellites/${encodeURIComponent(id)}`, patch),
   /** Stops the supervisor gracefully and removes the satellite from the vault. */
   removeSatellite: (id: string) =>
     json<{ deleted: boolean; id: string }>("DELETE", `/satellites/${encodeURIComponent(id)}`),
-  /** Plays a short synthesized test chime over the live session (`202`, or `409` if offline/busy). */
+  /** Plays a short synthesized test chime over the live voice session (`202`, or `409` if offline/busy). */
   testSatelliteChime: (id: string) =>
     json<{ status: string }>("POST", `/satellites/${encodeURIComponent(id)}/test-chime`),
+  /** Plays a RAM-only 400 ms dual-tone sine chime via the satellite's ESPHome `media_player` (loopback only). */
+  testSatelliteMedia: (id: string) =>
+    json<{ status: string }>("POST", `/satellites/${encodeURIComponent(id)}/test-media`),
   /**
    * Uploads a voice memo to be transcribed by the daemon's local speech-to-text: over the relay
    * when this is a paired device, else same-origin `fetch` (also inside the desktop app, whose

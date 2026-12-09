@@ -3,13 +3,18 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import type { DiscoveredVoiceSatellite, VoiceSatellite } from "../api.ts";
 import {
+  bridgeSpeakerName,
+  buildRoomSpeakerPatch,
   canManageSatellites,
+  canTestSatelliteMedia,
   dedupeDiscoveredSatellites,
   formatMac,
   humanizeInstanceName,
   isLanUnicastIp,
   normalizeSatelliteMac,
   REMOTE_SATELLITES_NOTE,
+  resolveRoomSpeakerSelection,
+  SATELLITE_BRIDGE_OPTION,
   SATELLITE_DEFAULT_PORT,
   satelliteStatusInfo,
   validatePairingForm,
@@ -19,6 +24,7 @@ import {
   validateSatellitePort,
   validateSatellitePsk,
   validateSatelliteRoom,
+  validateSatelliteSpotifyDevice,
 } from "./satellitesModel.ts";
 
 // Matches the 32-byte test key in crates/core-api/src/satellites_tests.rs.
@@ -316,5 +322,66 @@ describe("SatellitesPanel source invariants", () => {
     assert.match(panel, /if \(!canManageSatellites\(isRemote\)\)/u);
     assert.match(panel, /return <SatellitesLocal onChange=\{onChange\} \/>;/u);
     assert.match(privacy, /const SatellitesPanel = lazy\(\(\) =>\s*import\("\.\/SatellitesPanel"\)/u);
+  });
+
+  it("wires media player badge, test speaker button, and room Spotify speaker picker in SatellitesPanel", () => {
+    assert.match(panel, /Media player ready/u);
+    assert.match(panel, /Test speaker/u);
+    assert.match(panel, /api\.testSatelliteMedia/u);
+    assert.match(panel, /Room Spotify speaker/u);
+    assert.match(panel, /On-device ESP32 speaker \(via librespot/u);
+  });
+});
+
+describe("media player and room Spotify speaker model", () => {
+  it("enables Test speaker only when connected and media_player_ready", () => {
+    assert.equal(canTestSatelliteMedia({ connected: true, state: "connected", media_player_ready: true }), true);
+    assert.equal(canTestSatelliteMedia({ connected: true, state: "connected", media_player_ready: false }), false);
+    assert.equal(canTestSatelliteMedia({ connected: false, state: "disconnected", media_player_ready: true }), false);
+    assert.equal(canTestSatelliteMedia({ connected: true, state: "connected" }), false);
+  });
+
+  it("derives bridge speaker name from daemon field, room, or satellite name", () => {
+    assert.equal(
+      bridgeSpeakerName({ name: "Kitchen Sat", room: "Kitchen", spotify_bridge_speaker_name: "Kitchen Speaker" }),
+      "Kitchen Speaker",
+    );
+    assert.equal(bridgeSpeakerName({ name: "Kitchen Sat", room: "Kitchen" }), "Kitchen Speaker");
+    assert.equal(bridgeSpeakerName({ name: "Desk Sat", room: null }), "Desk Sat Speaker");
+  });
+
+  it("maps room Spotify speaker selection to and from PATCH payloads", () => {
+    assert.equal(resolveRoomSpeakerSelection({ spotify_device_id: null, spotify_bridge_enabled: false }), "");
+    assert.equal(
+      resolveRoomSpeakerSelection({ spotify_device_id: "Kitchen Sonos", spotify_bridge_enabled: false }),
+      "Kitchen Sonos",
+    );
+    assert.equal(
+      resolveRoomSpeakerSelection({ spotify_device_id: "Kitchen Sonos", spotify_bridge_enabled: true }),
+      SATELLITE_BRIDGE_OPTION,
+    );
+
+    assert.deepEqual(buildRoomSpeakerPatch(""), {
+      spotify_device_id: null,
+      spotify_bridge_enabled: false,
+    });
+    assert.deepEqual(buildRoomSpeakerPatch(SATELLITE_BRIDGE_OPTION), {
+      spotify_device_id: null,
+      spotify_bridge_enabled: true,
+    });
+    assert.deepEqual(buildRoomSpeakerPatch("Kitchen Sonos"), {
+      spotify_device_id: "Kitchen Sonos",
+      spotify_bridge_enabled: false,
+    });
+  });
+
+  it("validates custom Spotify device names safely", () => {
+    assert.deepEqual(validateSatelliteSpotifyDevice("  Kitchen Sonos  "), {
+      ok: true,
+      value: "Kitchen Sonos",
+    });
+    assert.deepEqual(validateSatelliteSpotifyDevice("   "), { ok: true, value: null });
+    assert.equal(validateSatelliteSpotifyDevice("<script>").ok, false);
+    assert.equal(validateSatelliteSpotifyDevice("a".repeat(129)).ok, false);
   });
 });

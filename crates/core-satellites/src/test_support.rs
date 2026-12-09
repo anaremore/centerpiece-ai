@@ -17,7 +17,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::noise::{FrameReader, MAX_FRAME_LEN};
-use crate::proto::{DeviceInfoResponse, HelloResponse, Message};
+use crate::proto::{
+    DeviceInfoResponse, HelloResponse, ListEntitiesMediaPlayerResponse, Message,
+};
 
 /// ESPHome's protocol name, written out (not `crate::noise::NOISE_PATTERN`).
 const ESPHOME_NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
@@ -200,10 +202,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockSession<S> {
 
     /// Plays the device side of the daemon's session setup until the client subscribes to the
     /// voice assistant: answers `HelloRequest`, the legacy `ConnectRequest` (ignored, as ESPHome
-    /// 2026.1+ does), `PingRequest` and `DeviceInfoRequest` (reporting `mac`). Returns the
-    /// `SubscribeVoiceAssistantRequest` flags, or `None` if the client hung up first (for example
-    /// after a MAC mismatch).
+    /// 2026.1+ does), `PingRequest`, `DeviceInfoRequest` (reporting `mac`), and
+    /// `ListEntitiesRequest`. Returns the `SubscribeVoiceAssistantRequest` flags, or `None` if the
+    /// client hung up first (for example after a MAC mismatch).
     pub async fn serve_setup(&mut self, mac: &str) -> Option<u32> {
+        self.serve_setup_with_media_player(mac, None).await
+    }
+
+    /// Like [`Self::serve_setup`], optionally advertising a `media_player` entity in response to
+    /// `ListEntitiesRequest`.
+    pub async fn serve_setup_with_media_player(
+        &mut self,
+        mac: &str,
+        media_player: Option<ListEntitiesMediaPlayerResponse>,
+    ) -> Option<u32> {
         loop {
             match self.try_recv_message().await? {
                 Message::HelloRequest(_) => {
@@ -228,6 +240,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockSession<S> {
                         },
                     )))
                     .await;
+                }
+                Message::ListEntitiesRequest => {
+                    if let Some(ref mp) = media_player {
+                        self.send_message(&Message::ListEntitiesMediaPlayerResponse(mp.clone()))
+                            .await;
+                    }
+                    self.send_message(&Message::ListEntitiesDoneResponse).await;
                 }
                 Message::SubscribeVoiceAssistantRequest(request) => return Some(request.flags),
                 _ => {}

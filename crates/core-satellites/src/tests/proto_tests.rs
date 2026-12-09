@@ -3,10 +3,11 @@
 use crate::proto::wire::varint;
 use crate::proto::{
     msg_type, ConnectRequest, ConnectResponse, DeviceInfoResponse, DisconnectRequest,
-    HelloRequest, HelloResponse, Message, ProtoError, SubscribeVoiceAssistantRequest,
-    VoiceAssistantAudio, VoiceAssistantAudioSettings, VoiceAssistantEvent,
-    VoiceAssistantEventData, VoiceAssistantEventResponse, VoiceAssistantRequest,
-    VoiceAssistantResponse, MAX_AUDIO_CHUNK, MAX_EVENT_DATA, MAX_STRING_LEN,
+    HelloRequest, HelloResponse, ListEntitiesMediaPlayerResponse, MediaPlayerCommand,
+    MediaPlayerCommandRequest, MediaPlayerState, MediaPlayerStateResponse, Message, ProtoError,
+    SubscribeVoiceAssistantRequest, VoiceAssistantAudio, VoiceAssistantAudioSettings,
+    VoiceAssistantEvent, VoiceAssistantEventData, VoiceAssistantEventResponse,
+    VoiceAssistantRequest, VoiceAssistantResponse, MAX_AUDIO_CHUNK, MAX_EVENT_DATA, MAX_STRING_LEN,
 };
 
 fn samples() -> Vec<Message> {
@@ -30,6 +31,33 @@ fn samples() -> Vec<Message> {
         Message::PingRequest,
         Message::PingResponse,
         Message::DeviceInfoRequest,
+        Message::ListEntitiesRequest,
+        Message::ListEntitiesDoneResponse,
+        Message::ListEntitiesMediaPlayerResponse(ListEntitiesMediaPlayerResponse {
+            object_id: "speaker_media_player".into(),
+            key: 0xdead_beef,
+            name: "Kitchen Speaker".into(),
+            unique_id: "esphome-kitchen-speaker".into(),
+            supports_pause: true,
+            feature_flags: 0x10_003f,
+        }),
+        Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
+            key: 0xdead_beef,
+            state: MediaPlayerState::Playing,
+            volume: 0.75,
+            muted: false,
+        }),
+        Message::MediaPlayerCommandRequest(MediaPlayerCommandRequest {
+            key: 0xdead_beef,
+            has_command: true,
+            command: MediaPlayerCommand::Pause,
+            has_volume: true,
+            volume: 0.5,
+            has_media_url: true,
+            media_url: "http://192.168.1.10:48000/lan/satellite-audio/tok".into(),
+            has_announcement: true,
+            announcement: true,
+        }),
         Message::DeviceInfoResponse(Box::new(DeviceInfoResponse {
             uses_password: true,
             name: "n".into(),
@@ -94,11 +122,22 @@ fn every_message_round_trips() {
 fn ids_match_api_proto() {
     assert_eq!(msg_type::HELLO_REQUEST, 1);
     assert_eq!(msg_type::DEVICE_INFO_RESPONSE, 10);
+    assert_eq!(msg_type::LIST_ENTITIES_REQUEST, 11);
+    assert_eq!(msg_type::LIST_ENTITIES_DONE_RESPONSE, 19);
+    assert_eq!(msg_type::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE, 63);
+    assert_eq!(msg_type::MEDIA_PLAYER_STATE_RESPONSE, 64);
+    assert_eq!(msg_type::MEDIA_PLAYER_COMMAND_REQUEST, 65);
     assert_eq!(msg_type::SUBSCRIBE_VOICE_ASSISTANT_REQUEST, 89);
     assert_eq!(msg_type::VOICE_ASSISTANT_REQUEST, 90);
     assert_eq!(msg_type::VOICE_ASSISTANT_RESPONSE, 91);
     assert_eq!(msg_type::VOICE_ASSISTANT_EVENT_RESPONSE, 92);
     assert_eq!(msg_type::VOICE_ASSISTANT_AUDIO, 106);
+    for state in [0u32, 1, 2, 3, 4, 5, 6, 99] {
+        assert_eq!(MediaPlayerState::from_u32(state).as_u32(), state);
+    }
+    for cmd in [0u32, 1, 2, 3, 4, 5, 6, 7, 13, 99] {
+        assert_eq!(MediaPlayerCommand::from_u32(cmd).as_u32(), cmd);
+    }
     for event in [0u32, 1, 12, 13, 98, 99, 100, 55] {
         assert_eq!(VoiceAssistantEvent::from_u32(event).as_u32(), event);
     }
@@ -218,6 +257,34 @@ fn size_caps_are_enforced() {
         data: vec![VoiceAssistantEventData::default(); MAX_EVENT_DATA + 1],
     });
     assert_eq!(too_many.encode(), Err(ProtoError::TooManyItems));
+
+    // MediaPlayer bounds and wire-type checks.
+    let long_url = Message::MediaPlayerCommandRequest(MediaPlayerCommandRequest {
+        key: 42,
+        has_media_url: true,
+        media_url: "a".repeat(MAX_STRING_LEN + 1),
+        ..MediaPlayerCommandRequest::default()
+    });
+    assert_eq!(long_url.encode(), Err(ProtoError::StringTooLong));
+    // Field 2 (`key`) in ListEntitiesMediaPlayerResponse must be fixed32 (wire type 5), not varint (0).
+    assert_eq!(
+        Message::decode(msg_type::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE, &[0x10, 0x2a]),
+        Err(ProtoError::WrongWireType(2))
+    );
+    // Field 1 (`key`) in MediaPlayerStateResponse must be fixed32 (wire type 5), not varint (0).
+    assert_eq!(
+        Message::decode(msg_type::MEDIA_PLAYER_STATE_RESPONSE, &[0x08, 0x2a]),
+        Err(ProtoError::WrongWireType(1))
+    );
+    // Debug redacts media_url (which may hold a bearer token).
+    let cmd = MediaPlayerCommandRequest {
+        key: 7,
+        has_media_url: true,
+        media_url: "http://192.168.1.5:48000/lan/satellite-audio/super-secret-token".into(),
+        ..MediaPlayerCommandRequest::default()
+    };
+    let debug = format!("{cmd:?}");
+    assert!(!debug.contains("super-secret-token") && debug.contains("REDACTED"), "{debug}");
 }
 
 #[test]
@@ -283,7 +350,7 @@ impl Rng {
 
 #[test]
 fn fuzz_decoding_never_panics() {
-    let types: Vec<u16> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 89, 90, 91, 92, 106, 999];
+    let types: Vec<u16> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 63, 64, 65, 89, 90, 91, 92, 106, 999];
     let seeds: Vec<Vec<u8>> = samples()
         .iter()
         .map(|m| m.encode().expect("encode").to_vec())

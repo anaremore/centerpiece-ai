@@ -47,6 +47,7 @@ mod quota_probe;
 mod records;
 mod reflex;
 mod relay;
+mod satellite_audio;
 mod satellites;
 pub mod rpc;
 mod schedule_tools;
@@ -126,6 +127,12 @@ pub use lan::{
     DEFAULT_LAN_PORT, TLS_SECRET as LAN_TLS_SECRET_KEY,
 };
 pub use relay::{start_relay, stop_relay, RelayClient};
+pub use satellite_audio::{
+    is_allowed_audio_peer, satellite_audio_router, AudioStreamFormat, LibrespotBridgeControl,
+    NoopLibrespotBridge, SatelliteAudioBridge, AUDIO_CHANNEL_CAPACITY,
+    MAX_BUFFER_BYTES_PER_SATELLITE, MAX_PCM_CHUNK_BYTES, SATELLITE_AUDIO_PATH_PREFIX,
+    STREAM_TOKEN_BYTES, STREAM_TOKEN_LEN,
+};
 pub use satellites::{
     start_satellites, SatelliteManager, MAX_CAPTURE_BYTES, MAX_SATELLITES,
 };
@@ -1253,6 +1260,7 @@ pub fn app(state: AppState) -> Router {
             patch(satellites::update).delete(satellites::delete),
         )
         .route("/satellites/:id/test-chime", post(satellites::test_chime))
+        .route("/satellites/:id/test-media", post(satellites::test_media))
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -1306,6 +1314,13 @@ pub fn app(state: AppState) -> Router {
         core_connectors::spotify_oauth::SPOTIFY_CALLBACK_PATH,
         get(spotify_oauth::callback),
     );
+    // RAM-only LAN audio stream bridge for ESPHome `media_player` satellites (Issue #116, ADR-073).
+    // Mounted ONLY on the local router (NEVER on `remote_app()`); enforces loopback/LAN unicast
+    // peer IP (`403`) + constant-time 256-bit stream token (`401`).
+    let satellite_audio = Router::new().route(
+        "/lan/satellite-audio/:token",
+        get(satellite_audio::serve_from_app_state),
+    );
     Router::new()
         .nest("/api", api)
         .fallback(assets::serve)
@@ -1313,6 +1328,7 @@ pub fn app(state: AppState) -> Router {
         .merge(webhooks)
         .merge(google_callback)
         .merge(spotify_callback)
+        .merge(satellite_audio)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_known_host,

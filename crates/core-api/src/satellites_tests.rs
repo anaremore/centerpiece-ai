@@ -9,15 +9,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{header, Method, Request, StatusCode},
     Router,
 };
 use core_router::{ModelRouter, RouterConfig};
 use core_satellites::{
-    audio::{pcm16_wav, wav_to_pcm16_mono, MAX_CHUNK_BYTES},
+    audio::{pcm16_wav, wav_to_pcm16_mono, MAX_CHUNK_BYTES, WAV_HEADER_LEN},
     proto::{
-        VoiceAssistantAudio, VoiceAssistantEvent, VoiceAssistantEventResponse,
-        VoiceAssistantRequest, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+        ListEntitiesMediaPlayerResponse, MediaPlayerCommand, MediaPlayerState,
+        MediaPlayerStateResponse, VoiceAssistantAudio, VoiceAssistantEvent,
+        VoiceAssistantEventResponse, VoiceAssistantRequest, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
     },
     registry::{vault_key, DiscoveredSatellite},
     test_support::{MockConn, MockSession},
@@ -30,10 +32,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
+use crate::satellite_audio::{
+    is_allowed_audio_peer, pick_lan_ip_for_target, satellite_audio_router, AudioStreamFormat,
+    SatelliteAudioBridge, AUDIO_CHANNEL_CAPACITY, MAX_PCM_CHUNK_BYTES,
+};
 use crate::satellites::{
-    room_hinted, run_voice_loop, satellite_tool_refusal, LoopEnd, SatelliteBrain,
-    SatelliteContext, SatelliteManager, SatelliteNet, StateBrain, TurnError, VoiceTimings,
-    MAX_CAPTURE_BYTES,
+    resolve_satellite_spotify_device, room_hinted, run_voice_loop, satellite_tool_refusal, LoopEnd,
+    SatelliteBrain, SatelliteContext, SatelliteManager, SatelliteNet, StateBrain, TurnError,
+    VoiceTimings, MAX_CAPTURE_BYTES,
 };
 use crate::{auth, AccessPolicy, AppState, DeviceService, PairingConfig};
 
@@ -535,6 +541,9 @@ async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
         id: "kitchen".to_owned(),
         name: "Kitchen Satellite".to_owned(),
         room: Some("Kitchen".to_owned()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
     });
     let (_control_tx, mut control) = tokio::sync::mpsc::channel(1);
     let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
@@ -817,7 +826,23 @@ async fn satellite_api_validates_and_never_returns_the_psk() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["connected", "host_ip", "id", "last_error", "mac", "name", "port", "room", "state"]
+        [
+            "connected",
+            "host_ip",
+            "id",
+            "last_error",
+            "librespot_available",
+            "mac",
+            "media_player_ready",
+            "media_player_state",
+            "name",
+            "port",
+            "room",
+            "spotify_bridge_enabled",
+            "spotify_bridge_speaker_name",
+            "spotify_device_id",
+            "state",
+        ]
     );
 
     // The same id or the same MAC again is a conflict.
@@ -1058,6 +1083,9 @@ async fn satellite_chat_turn_is_local_only_even_when_the_policy_allows_cloud() {
         id: "kitchen".to_owned(),
         name: "Kitchen Satellite".to_owned(),
         room: Some("Kitchen".to_owned()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
     };
     let answer = brain.chat_local(question, &satellite).await.expect("local answer");
     assert_eq!(answer, "Paris.");
@@ -1088,6 +1116,546 @@ async fn satellite_brain_without_engines_fails_closed() {
     let wav = Zeroizing::new(core_satellites::audio::pcm16_16k_wav(&[0; 320]).to_vec());
     assert_eq!(brain.transcribe(wav).await.err(), Some(TurnError::SttUnavailable));
     assert_eq!(brain.synthesize("Hello.").await.err(), Some(TurnError::TtsUnavailable));
-    let satellite = SatelliteContext { id: "k".into(), name: "K".into(), room: None };
+    let satellite = SatelliteContext {
+        id: "k".into(),
+        name: "K".into(),
+        room: None,
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+    };
     assert_eq!(brain.reflex("turn off the lights", &satellite).await, None, "no Hue, no reflex");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #116 (ADR-073): MediaPlayer, RAM-only LAN audio bridge, room Spotify routing & ducking
+// ---------------------------------------------------------------------------------------------
+
+async fn accept_device_with_media_player(
+    listener: &TcpListener,
+    mac: &str,
+    mp_key: u32,
+) -> MockSession<TcpStream> {
+    let (stream, _) = tokio::time::timeout(LONG, listener.accept())
+        .await
+        .expect("the supervisor dials")
+        .expect("accept");
+    let mut session = MockConn::new(stream)
+        .handshake(&PSK_BYTES)
+        .await
+        .ok()
+        .expect("handshake");
+    let entity = ListEntitiesMediaPlayerResponse {
+        object_id: "speaker_media_player".into(),
+        key: mp_key,
+        name: "Kitchen Speaker".into(),
+        unique_id: "kitchen-mp".into(),
+        supports_pause: true,
+        feature_flags: 0x3f,
+    };
+    let flags = tokio::time::timeout(
+        LONG,
+        session.serve_setup_with_media_player(mac, Some(entity)),
+    )
+    .await
+    .expect("setup in time")
+    .expect("the supervisor subscribes");
+    assert_eq!(flags, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO);
+    session
+}
+
+#[tokio::test]
+async fn satellite_audio_bridge_enforces_lan_peer_and_constant_time_token() {
+    let bridge = Arc::new(SatelliteAudioBridge::default());
+    let token = bridge.register_test_chime();
+    let app = satellite_audio_router(Arc::clone(&bridge));
+
+    // Missing ConnectInfo fails closed with 403.
+    let req = Request::builder()
+        .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+        .body(Body::empty())
+        .expect("req");
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Public, CGNAT, link-local, and IPv4-mapped IPv6 peers are rejected with 403.
+    for bad_ip in [
+        "8.8.8.8",
+        "100.64.0.1",
+        "169.254.1.1",
+        "fe80::1",
+        "::ffff:192.168.1.40",
+    ] {
+        let ip: IpAddr = bad_ip.parse().expect("ip");
+        assert!(!is_allowed_audio_peer(ip), "must reject {bad_ip}");
+        let mut req = Request::builder()
+            .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 55000)));
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "peer {bad_ip}");
+    }
+
+    // Wrong token from LAN peer is rejected with 401.
+    let mut bad_tok = token.as_str().to_owned();
+    bad_tok.pop();
+    bad_tok.push(if token.ends_with('A') { 'B' } else { 'A' });
+    let mut req = Request::builder()
+        .uri(format!("/lan/satellite-audio/{bad_tok}"))
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(lan(40), 55000)));
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid token from LAN peer returns 200 audio/wav with Cache-Control: no-store and valid WAV.
+    let mut req = Request::builder()
+        .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(lan(40), 55000)));
+    let resp = app.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+    assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .expect("wav body");
+    let pcm = wav_to_pcm16_mono(&body).expect("valid 400ms test chime WAV");
+    assert_eq!(pcm.sample_rate, 16_000);
+    assert_eq!(pcm.samples.len(), 6_400, "400 ms at 16 kHz");
+}
+
+#[tokio::test]
+async fn satellite_audio_bridge_streams_live_wav_and_drops_lagged_frames() {
+    let bridge = Arc::new(SatelliteAudioBridge::default());
+    let token = bridge.ensure_slot("kitchen", AudioStreamFormat::LIBRESPOT_PCM);
+    let app = satellite_audio_router(Arc::clone(&bridge));
+
+    let mut req = Request::builder()
+        .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(lan(40), 55001)));
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+    assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+    // Flood more chunks than the bounded broadcast capacity so slow consumers drop oldest frames
+    // without growing memory unboundedly.
+    for i in 0..(AUDIO_CHANNEL_CAPACITY + 10) {
+        let mut chunk = vec![0u8; MAX_PCM_CHUNK_BYTES];
+        chunk[0] = (i % 251) as u8;
+        assert!(bridge.publish_pcm("kitchen", &chunk));
+    }
+    // Removing the slot closes the HTTP stream cleanly.
+    bridge.remove_slot("kitchen");
+
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .expect("streamed body");
+    assert!(bytes.len() >= WAV_HEADER_LEN);
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[4..8], &0xFFFF_FFFFu32.to_le_bytes());
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[36..40], b"data");
+    assert_eq!(&bytes[40..44], &0xFFFF_FFFFu32.to_le_bytes());
+    // At most AUDIO_CHANNEL_CAPACITY chunks survived in the bounded channel.
+    let pcm_len = bytes.len() - WAV_HEADER_LEN;
+    assert!(pcm_len > 0);
+    assert!(
+        pcm_len <= AUDIO_CHANNEL_CAPACITY * MAX_PCM_CHUNK_BYTES,
+        "RAM bound enforced: {pcm_len}"
+    );
+}
+
+#[tokio::test]
+async fn satellite_audio_and_test_media_are_never_on_remote_app() {
+    let state = base_state().await;
+    let token = state.satellites().audio_bridge().register_test_chime();
+    let remote = crate::remote_app(state);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+        .body(Body::empty())
+        .expect("req");
+    let resp = remote.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/satellites/kitchen/test-media")
+        .body(Body::empty())
+        .expect("req");
+    let resp = remote.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn satellite_lan_ip_selection_prefers_same_subnet() {
+    let candidates: Vec<IpAddr> = vec![
+        "10.0.0.5".parse().unwrap(),
+        "192.168.1.10".parse().unwrap(),
+        "fd00::10".parse().unwrap(),
+    ];
+    assert_eq!(
+        pick_lan_ip_for_target(&candidates, "192.168.1.40".parse().unwrap()),
+        Some("192.168.1.10".parse().unwrap())
+    );
+    assert_eq!(
+        pick_lan_ip_for_target(&candidates, "fd00::40".parse().unwrap()),
+        Some("fd00::10".parse().unwrap())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_discovers_media_player_and_serves_test_media_chime() {
+    const MP_KEY: u32 = 0x55aa_1122;
+    let brain = ScriptedBrain::new("unused", "unused", 100);
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), brain).await;
+    // Serve the audio bridge on a local loopback listener for this test.
+    let audio_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind audio");
+    let audio_addr = audio_listener.local_addr().expect("audio addr");
+    state
+        .satellites()
+        .audio_bridge()
+        .set_base_url_override(Some(format!("http://{audio_addr}")));
+    let audio_router = satellite_audio_router(state.satellites().audio_bridge())
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let audio_task = tokio::spawn(async move {
+        let _ = axum::serve(audio_listener, audio_router).await;
+    });
+
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.50", Some("Kitchen"))),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut device = accept_device_with_media_player(&listener, MAC, MP_KEY).await;
+    wait_for(|| state.satellites().is_media_player_ready("kitchen")).await;
+
+    // GET /satellites reports media_player_ready and librespot_available.
+    let (status, listed, _) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["librespot_available"], false);
+    assert_eq!(listed["satellites"][0]["media_player_ready"], true);
+    assert_eq!(
+        listed["satellites"][0]["spotify_bridge_speaker_name"],
+        "Kitchen Speaker"
+    );
+
+    // Paired remote device is refused with 403 on test-media.
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites/kitchen/test-media",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Local browser triggers test-media -> satellite receives MediaPlayerCommandRequest with URL.
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites/kitchen/test-media",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let Message::MediaPlayerCommandRequest(cmd) = next(&mut device).await else {
+        panic!("expected MediaPlayerCommandRequest for test-media");
+    };
+    assert_eq!(cmd.key, MP_KEY);
+    assert!(cmd.has_media_url);
+    assert!(cmd.has_announcement && cmd.announcement);
+    assert!(cmd.media_url.starts_with(&format!("http://{audio_addr}/lan/satellite-audio/")));
+
+    // Fetch the exact URL sent to the satellite and verify it returns the RAM-only WAV chime.
+    let wav_resp = reqwest::get(&cmd.media_url).await.expect("fetch chime");
+    assert_eq!(wav_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        wav_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "audio/wav"
+    );
+    let wav_bytes = wav_resp.bytes().await.expect("wav bytes");
+    let pcm = wav_to_pcm16_mono(&wav_bytes).expect("valid wav");
+    assert_eq!(pcm.sample_rate, 16_000);
+    assert_eq!(pcm.samples.len(), 6_400);
+
+    // PATCH updates spotify_device_id and spotify_bridge_enabled persistently.
+    let (status, patched, _) = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/satellites/kitchen",
+        Some(json!({
+            "spotify_device_id": "Kitchen Sonos",
+            "spotify_bridge_enabled": true,
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["spotify_device_id"], "Kitchen Sonos");
+    assert_eq!(patched["spotify_bridge_enabled"], true);
+
+    audio_task.abort();
+    state.satellites().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_voice_turn_ducks_and_resumes_media_player() {
+    const MP_KEY: u32 = 0x9988_7766;
+    let brain = ScriptedBrain::new("Turn off the lights.", "unused", 100);
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), brain).await;
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.50", Some("Kitchen"))),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut device = accept_device_with_media_player(&listener, MAC, MP_KEY).await;
+    wait_for(|| state.satellites().is_media_player_ready("kitchen")).await;
+
+    // Report that the satellite's media_player is currently playing music.
+    device
+        .send_message(&Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
+            key: MP_KEY,
+            state: MediaPlayerState::Playing,
+            volume: 0.7,
+            muted: false,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Wake word arrives -> hub must immediately duck (Pause) before VoiceAssistantResponse.
+    device.send_message(&wake()).await;
+    let Message::MediaPlayerCommandRequest(duck) = next(&mut device).await else {
+        panic!("expected MediaPlayerCommand::Pause duck before voice turn");
+    };
+    assert_eq!(duck.key, MP_KEY);
+    assert!(duck.has_command && duck.command == MediaPlayerCommand::Pause);
+
+    let Message::VoiceAssistantResponse(_) = next(&mut device).await else {
+        panic!("expected VoiceAssistantResponse");
+    };
+    for expected in [VoiceAssistantEvent::RunStart, VoiceAssistantEvent::SttStart] {
+        assert_eq!(event_of(&next(&mut device).await).map(|e| e.event_type), Some(expected));
+    }
+
+    // Complete the voice turn ("Turn off the lights.").
+    device.send_message(&mic(3200, true)).await;
+    let _turn = until_run_end(&mut device).await;
+
+    // After the non-pause voice turn ends, the hub resumes playback on media_player!
+    let Message::MediaPlayerCommandRequest(resume) = next(&mut device).await else {
+        panic!("expected MediaPlayerCommand::Play resume after voice turn");
+    };
+    assert_eq!(resume.key, MP_KEY);
+    assert!(resume.has_command && resume.command == MediaPlayerCommand::Play);
+
+    state.satellites().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_voice_turn_does_not_resume_when_user_asked_to_pause() {
+    const MP_KEY: u32 = 0x1122_3344;
+    let brain = ScriptedBrain::new("Pause music.", "Paused.", 100);
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), brain).await;
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.50", Some("Kitchen"))),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut device = accept_device_with_media_player(&listener, MAC, MP_KEY).await;
+    wait_for(|| state.satellites().is_media_player_ready("kitchen")).await;
+
+    device
+        .send_message(&Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
+            key: MP_KEY,
+            state: MediaPlayerState::Playing,
+            volume: 0.7,
+            muted: false,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    device.send_message(&wake()).await;
+    let Message::MediaPlayerCommandRequest(duck) = next(&mut device).await else {
+        panic!("expected duck Pause");
+    };
+    assert_eq!(duck.command, MediaPlayerCommand::Pause);
+    let Message::VoiceAssistantResponse(_) = next(&mut device).await else {
+        panic!("expected VoiceAssistantResponse");
+    };
+    for expected in [VoiceAssistantEvent::RunStart, VoiceAssistantEvent::SttStart] {
+        assert_eq!(event_of(&next(&mut device).await).map(|e| e.event_type), Some(expected));
+    }
+    device.send_message(&mic(3200, true)).await;
+    let _turn = until_run_end(&mut device).await;
+
+    // Must NOT send Play after a "Pause music." turn.
+    let maybe_resume = tokio::time::timeout(Duration::from_millis(200), device.recv_message()).await;
+    assert!(
+        maybe_resume.is_err(),
+        "must keep playback paused after pause command, got: {maybe_resume:?}"
+    );
+    state.satellites().shutdown().await;
+}
+
+#[test]
+fn satellite_room_spotify_device_resolution_follows_precedence() {
+    let base = SatelliteContext {
+        id: "kitchen".into(),
+        name: "Kitchen Satellite".into(),
+        room: Some("Kitchen".into()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+    };
+    // Neither configured -> None (falls back to global preferred speaker).
+    assert_eq!(resolve_satellite_spotify_device(&base), None);
+
+    // Explicit per-room Spotify speaker / device ID.
+    let mut named = base.clone();
+    named.spotify_device_id = Some("Kitchen Sonos".into());
+    assert_eq!(
+        resolve_satellite_spotify_device(&named).as_deref(),
+        Some("Kitchen Sonos")
+    );
+
+    // Bridge enabled -> "<Room> Speaker" takes precedence.
+    let mut bridge = named.clone();
+    bridge.spotify_bridge_enabled = true;
+    assert_eq!(
+        resolve_satellite_spotify_device(&bridge).as_deref(),
+        Some("Kitchen Speaker")
+    );
+
+    // Bridge enabled without room -> "<Name> Speaker".
+    bridge.room = None;
+    assert_eq!(
+        resolve_satellite_spotify_device(&bridge).as_deref(),
+        Some("Kitchen Satellite Speaker")
+    );
+
+    // Sentinel "bridge" device ID also resolves to "<Room> Speaker".
+    let mut sentinel = base.clone();
+    sentinel.spotify_device_id = Some("bridge".into());
+    assert_eq!(
+        resolve_satellite_spotify_device(&sentinel).as_deref(),
+        Some("Kitchen Speaker")
+    );
+}
+
+#[tokio::test]
+async fn satellite_turn_spotify_device_overrides_global_preferred_speaker() {
+    use core_connectors::spotify::fake::{connected_provider, FakeSpotifyWeb};
+    use core_connectors::SpotifyWebApi;
+    use core_mcp::{GateContext, McpHost, McpInvokeOutcome, McpToolCall};
+    use core_types::{TaintedContext, TrustTaint};
+
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([8; 32])).expect("store"));
+    let web = FakeSpotifyWeb::new();
+    web.on(
+        "GET",
+        "/v1/me/player",
+        200,
+        r#"{"is_playing":false,"item":{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","name":"Song","duration_ms":200000,"artists":[{"name":"Band"}],"album":{"name":"Album"}}}"#,
+    );
+    web.on(
+        "GET",
+        "/v1/me/player/devices",
+        200,
+        r#"{"devices":[
+          {"id":"devLiving1","name":"Living Room Sonos","type":"Speaker","is_active":true,"volume_percent":50},
+          {"id":"devKitchen2","name":"Kitchen Speaker","type":"Speaker","is_active":false,"volume_percent":60}
+        ]}"#,
+    );
+    web.on("PUT", "/v1/me/player/play", 204, "");
+    let provider = connected_provider(&store, &web).await;
+    let mcp = McpHost::new(Arc::clone(&store));
+    crate::spotify_tools::register_spotify_tools(&mcp, SpotifyWebApi::new(provider), Arc::clone(&store))
+        .await
+        .expect("register");
+
+    // Global preferred speaker is Living Room Sonos.
+    store
+        .put_secret(
+            crate::spotify_player::PREFERRED_DEVICE_KEY,
+            br#""Living Room Sonos""#,
+        )
+        .await
+        .expect("put preferred");
+
+    let kitchen = SatelliteContext {
+        id: "kitchen".into(),
+        name: "Kitchen Satellite".into(),
+        room: Some("Kitchen".into()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: true,
+    };
+    let room_target = resolve_satellite_spotify_device(&kitchen);
+    assert_eq!(room_target.as_deref(), Some("Kitchen Speaker"));
+
+    let args = serde_json::Map::new();
+    let call = McpToolCall::new(crate::spotify_tools::SPOTIFY_SERVER_ID, "play", &args).expect("call");
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    let tainted = TaintedContext::new(call, DomainTag::Media, TrustTaint::TrustedUser);
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+
+    let outcome = crate::spotify_tools::with_turn_spotify_device(room_target, async {
+        mcp.invoke(tainted, gate).await
+    })
+    .await
+    .expect("invoke");
+    let McpInvokeOutcome::Completed { output } = outcome else {
+        panic!("expected completed outcome");
+    };
+    assert!(!output.as_local_ref().is_error, "{:?}", output.as_local_ref());
+    let text = output.as_local_ref().text();
+    assert!(
+        text.contains("Kitchen Speaker"),
+        "expected playback routed to Kitchen Speaker, got: {text}"
+    );
+    let writes = web.writes();
+    assert!(
+        writes
+            .iter()
+            .any(|req| req.path.contains("device_id=devKitchen2")),
+        "Spotify PUT /play must target devKitchen2, got: {writes:?}"
+    );
 }

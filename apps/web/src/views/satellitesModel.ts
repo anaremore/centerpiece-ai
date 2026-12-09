@@ -3,6 +3,7 @@ import type {
   NewVoiceSatellite,
   SatelliteState,
   VoiceSatellite,
+  VoiceSatellitePatch,
 } from "../api.ts";
 
 export const SATELLITE_DEFAULT_PORT = 6053;
@@ -11,9 +12,15 @@ export const SATELLITE_MAX_PORT = 65535;
 export const SATELLITE_PSK_LEN = 44;
 export const SATELLITE_MAX_NAME_LEN = 128;
 export const SATELLITE_MAX_ROOM_LEN = 64;
+export const SATELLITE_MAX_SPOTIFY_DEVICE_LEN = 128;
 export const SATELLITE_MAX_COUNT = 16;
 
+/** Sentinel `<select>` value for the opt-in on-device ESP32 `librespot` speaker bridge. */
+export const SATELLITE_BRIDGE_OPTION = "__bridge__";
+
 export const REMOTE_SATELLITES_NOTE = "Manage voice satellites from your hub computer.";
+export const LIBRESPOT_MISSING_NOTE =
+  "Install librespot on this hub (or set [daemon.satellites] librespot_path in config.toml) to stream Spotify directly to this ESP32 speaker. Nothing is downloaded automatically.";
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -347,4 +354,57 @@ export function satelliteStatusInfo(
     default:
       return { state: "disconnected", label: "Offline", detail, canChime: false, accent: "neutral" };
   }
+}
+
+/** Whether the `[Test speaker]` button (`POST /satellites/:id/test-media`) can run right now. */
+export function canTestSatelliteMedia(
+  sat: Pick<VoiceSatellite, "connected" | "state" | "media_player_ready">,
+): boolean {
+  return satelliteStatusInfo(sat).state === "connected" && sat.media_player_ready === true;
+}
+
+/** Spotify Connect name advertised by the on-device bridge (`"<Room> Speaker"` or `"<Name> Speaker"`). */
+export function bridgeSpeakerName(
+  sat: Pick<VoiceSatellite, "name" | "room" | "spotify_bridge_speaker_name">,
+): string {
+  if (sat.spotify_bridge_speaker_name?.trim()) return sat.spotify_bridge_speaker_name.trim();
+  const base = sat.room?.trim() || sat.name.trim() || "Satellite";
+  return `${base} Speaker`;
+}
+
+/** Current `<select>` value for a satellite's room Spotify speaker picker. */
+export function resolveRoomSpeakerSelection(
+  sat: Pick<VoiceSatellite, "spotify_device_id" | "spotify_bridge_enabled">,
+): string {
+  if (sat.spotify_bridge_enabled) return SATELLITE_BRIDGE_OPTION;
+  return sat.spotify_device_id?.trim() || "";
+}
+
+/** Builds the `PATCH /satellites/:id` body for a room Spotify speaker picker change. */
+export function buildRoomSpeakerPatch(selection: string): VoiceSatellitePatch {
+  const trimmed = selection.trim();
+  if (!trimmed) {
+    return { spotify_device_id: null, spotify_bridge_enabled: false };
+  }
+  if (trimmed === SATELLITE_BRIDGE_OPTION) {
+    return { spotify_device_id: null, spotify_bridge_enabled: true };
+  }
+  return { spotify_device_id: trimmed, spotify_bridge_enabled: false };
+}
+
+/** Matches `core_satellites::registry::valid_spotify_device`. Blank clears (`null`). */
+export function validateSatelliteSpotifyDevice(raw: string): ValidationResult<string | null> {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (
+    [...trimmed].length > SATELLITE_MAX_SPOTIFY_DEVICE_LEN ||
+    CONTROL_CHAR.test(trimmed) ||
+    /[<>]/u.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      error: `Speaker name must be at most ${SATELLITE_MAX_SPOTIFY_DEVICE_LEN} printable characters.`,
+    };
+  }
+  return { ok: true, value: trimmed };
 }
