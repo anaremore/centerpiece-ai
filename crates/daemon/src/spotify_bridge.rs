@@ -5,8 +5,9 @@
 //!   enabled satellite over LAN Zeroconf (`libmdns`) as a Spotify Connect speaker (`DeviceType::Speaker`),
 //!   decodes Spotify audio in pure Rust (`librespot-core`, `librespot-connect`, `librespot-playback`,
 //!   `librespot-discovery`), and pipes 4-byte-aligned 44.1 kHz stereo S16LE PCM directly into
-//!   [`SatelliteAudioBridge::publish_pcm`] via a custom RAM-only [`SatelliteAudioSink`] (zero disk
-//!   audio cache, zero persisted Spotify credentials, zero native audio drivers).
+//!   [`SatelliteAudioBridge::publish_pcm`] via a custom RAM-only [`SatelliteAudioSink`] (no
+//!   persistent audio cache or credential files; `librespot-audio` may use transient encrypted
+//!   temp files during streaming, zero native audio drivers).
 //! - **Optional external binary override (`[daemon.satellites] librespot_path`):** If an explicit
 //!   `librespot_path` is configured in `config.toml` (or when built without `embedded-spotify-bridge`
 //!   and `librespot` is on `PATH`), falls back to the hardened child supervisor (`process-wrap` with
@@ -977,10 +978,29 @@ pub(crate) mod embedded {
         sink_stop: StopSignal,
     }
 
-    async fn shutdown_active_session(active: ActiveSpircSession) {
+    /// Awaits or aborts `spirc_handle` unless it was already polled to completion (e.g., by the
+    /// `LoopEvent::SessionEnded` select arm — polling a completed `JoinHandle` a second time
+    /// panics in Tokio).
+    pub(crate) async fn finish_spirc_handle(
+        mut spirc_handle: JoinHandle<()>,
+        already_completed: bool,
+    ) {
+        if already_completed {
+            return;
+        }
+        if tokio::time::timeout(SPIRC_SHUTDOWN_WAIT, &mut spirc_handle)
+            .await
+            .is_err()
+        {
+            spirc_handle.abort();
+            let _ = spirc_handle.await;
+        }
+    }
+
+    async fn shutdown_active_session(active: ActiveSpircSession, spirc_already_ended: bool) {
         let ActiveSpircSession {
             spirc,
-            mut spirc_handle,
+            spirc_handle,
             player,
             session,
             sink_stop,
@@ -990,13 +1010,7 @@ pub(crate) mod embedded {
         let _ = spirc.shutdown();
         player.stop();
         session.shutdown();
-        if tokio::time::timeout(SPIRC_SHUTDOWN_WAIT, &mut spirc_handle)
-            .await
-            .is_err()
-        {
-            spirc_handle.abort();
-            let _ = spirc_handle.await;
-        }
+        finish_spirc_handle(spirc_handle, spirc_already_ended).await;
         // `Player::drop` joins its dedicated OS thread synchronously; keep that off Tokio workers.
         let drop_player = tokio::task::spawn_blocking(move || drop(player));
         let _ = tokio::time::timeout(PLAYER_DROP_WAIT, drop_player).await;
@@ -1012,8 +1026,9 @@ pub(crate) mod embedded {
         on_activity: Arc<dyn Fn() + Send + Sync>,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<Option<ActiveSpircSession>, String> {
-        // Explicitly pass `cache: None` so Spotify credentials and audio cache are never written
-        // to disk; credentials live strictly in RAM for the duration of this session.
+        // Explicitly pass `cache: None` so Spotify credentials and persistent audio cache are
+        // never written to disk; credentials live strictly in RAM for the duration of this session
+        // (`librespot-audio` may still use transient encrypted temp files during streaming).
         let session = Session::new(session_config.clone(), None);
         let mixer: Arc<dyn Mixer> = Arc::new(
             SoftMixer::open(MixerConfig::default())
@@ -1134,7 +1149,7 @@ pub(crate) mod embedded {
                 LoopEvent::SessionEnded => {
                     debug!(%satellite_id, "embedded Spotify Connect session ended; awaiting next connection");
                     if let Some(ended) = active.take() {
-                        shutdown_active_session(ended).await;
+                        shutdown_active_session(ended, true).await;
                     }
                 }
                 LoopEvent::DiscoveryClosed => {
@@ -1143,7 +1158,7 @@ pub(crate) mod embedded {
                 }
                 LoopEvent::Credentials(credentials) => {
                     if let Some(prev) = active.take() {
-                        shutdown_active_session(prev).await;
+                        shutdown_active_session(prev, false).await;
                     }
                     match start_spirc_session(
                         satellite_id,
@@ -1170,7 +1185,7 @@ pub(crate) mod embedded {
         }
 
         if let Some(running) = active.take() {
-            shutdown_active_session(running).await;
+            shutdown_active_session(running, false).await;
         }
         let _ = tokio::time::timeout(DISCOVERY_SHUTDOWN_WAIT, discovery.shutdown()).await;
         exit_result
@@ -1808,6 +1823,23 @@ mod tests {
                 shutdown_started.elapsed()
             );
             assert!(supervisor.last_error("office").is_none());
+        }
+
+        #[tokio::test]
+        async fn finish_spirc_handle_does_not_repoll_completed_join_handle() {
+            // Regression test for Issue #116b B1: when `LoopEvent::SessionEnded` polls
+            // `spirc_handle` to completion, tearing down the session must NOT poll that
+            // `JoinHandle` a second time (which panics in Tokio with
+            // "JoinHandle polled after completion").
+            let mut handle = tokio::spawn(async {});
+            (&mut handle).await.expect("initial completion");
+            embedded::finish_spirc_handle(handle, true).await;
+
+            // Active handles are still awaited/aborted cleanly when `already_completed` is false.
+            let active = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+            embedded::finish_spirc_handle(active, false).await;
         }
     }
 }

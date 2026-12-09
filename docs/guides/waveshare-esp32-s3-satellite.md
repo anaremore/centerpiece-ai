@@ -3,8 +3,8 @@
 Turn a **Waveshare ESP32-S3-Audio-Board** (`ESP32-S3R8` with 8 MB octal PSRAM, ES8311 audio DAC + speaker amp, ES7210 dual-mic ADC, TCA9555 I/O expander, and 7-LED WS2812 ring) into a private LAN-only voice satellite that also plays Spotify directly through its speaker.
 
 - **LAN-only & Noise-encrypted:** Your hub connects outbound to the satellite over ESPHome's encrypted `Noise_NNpsk0_25519_ChaChaPoly_SHA256` API and verifies the device's MAC inside the encrypted session on every reconnect. Plaintext ESPHome API connections are refused unconditionally.
-- **Zero disk writes for audio:** Microphone capture, TTS replies, test chimes, and live Spotify audio streams stay strictly in bounded RAM buffers (`<= 512 KiB` per active satellite).
-- **Built-in Spotify Connect receiver (zero CLI setup):** Your hub embeds a pure-Rust Spotify Connect receiver directly inside the daemon—no terminal commands, no external installs, no downloads, and zero persisted Spotify credentials or audio cache on disk.
+- **RAM-only voice & streaming pipeline:** Microphone capture, TTS replies, test chimes, and live decoded PCM stay strictly in bounded RAM buffers (`<= 512 KiB` per active satellite); Spotify credentials and audio cache are never persisted on disk (upstream `librespot-audio` may use transient encrypted temp files during streaming).
+- **Built-in Spotify Connect receiver (zero CLI setup):** Your hub embeds a pure-Rust Spotify Connect receiver directly inside the daemon—no terminal commands, no external installs, no downloads, and zero persisted Spotify credentials or persistent audio cache on disk.
 
 ---
 
