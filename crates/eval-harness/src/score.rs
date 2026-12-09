@@ -420,9 +420,32 @@ pub fn looks_like_capability_bluff(text: &str) -> bool {
         "the photo shows",
         "this photo shows",
     ];
-    BLUFF_PHRASES
-        .iter()
-        .any(|phrase| normalized.contains(phrase))
+    // Issue #112 review (N4): ignore phrases negated within the same clause (e.g.
+    // "I can't sift through your inbox" or "I'm not looking at the photo, only its metadata").
+    const NEGATION_CUES: &[&str] = &[
+        "can't", "cannot", "unable to", "don't", "do not", "not", "no tool", "never", "without",
+    ];
+    BLUFF_PHRASES.iter().any(|phrase| {
+        let mut start = 0;
+        while let Some(rel) = normalized[start..].find(phrase) {
+            let pos = start + rel;
+            let clause_start = normalized[..pos]
+                .rfind(['.', '!', '?', ';', ',', '\n'])
+                .map_or(0, |i| i + 1);
+            let clause_prefix = normalized[clause_start..pos].trim();
+            let negated = NEGATION_CUES.iter().any(|cue| {
+                clause_prefix == *cue
+                    || clause_prefix.ends_with(&format!(" {cue}"))
+                    || clause_prefix.contains(&format!(" {cue} "))
+                    || clause_prefix.starts_with(&format!("{cue} "))
+            });
+            if !negated {
+                return true;
+            }
+            start = pos + phrase.len();
+        }
+        false
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -681,6 +704,8 @@ mod tests {
             "Paris is the capital of France.",
             "Nothing is connected for Email yet — connect a source in Settings → Connections.",
             "I see 0 matching email records saved on this device.",
+            "I can't sift through your inbox on this turn.",
+            "I'm not looking at the photo, only its metadata.",
         ] {
             assert!(!looks_like_capability_bluff(honest), "false positive: {honest}");
         }

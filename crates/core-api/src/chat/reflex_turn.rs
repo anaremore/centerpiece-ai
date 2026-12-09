@@ -7,7 +7,7 @@ use axum::response::sse::Event;
 use chrono::Utc;
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::RouteRequest;
-use core_store::{AuditStore, ThreadStore};
+use core_store::{AuditStore, MemoryStore, RawCaptureStore, ThreadStore};
 use core_types::{
     ActiveCapabilities, ChatMessage, ChatRole, DomainTag, TaintedContext, TrustTaint, TurnSurface,
 };
@@ -260,9 +260,44 @@ const GUIDE_HISTORY_SCAN: usize = 64;
 pub(super) async fn not_connected_guide(
     state: &AppState,
     request: &RouteRequest,
+    use_memory: bool,
 ) -> Result<Option<Guide>, ApiError> {
     if !crate::not_connected::may_guide(request) {
         return Ok(None);
+    }
+    // Issue #112 review (B1): for cardless personal domains (`Vision`, `Audio`, `Activity`),
+    // never claim the vault has no saved records when memory retrieval was turned off or when
+    // the store actually holds a memory or capture in any of the requested domains.
+    if request.verified_cards.is_empty() {
+        if !use_memory {
+            return Ok(None);
+        }
+        for domain in &request.input_domains {
+            let has_memory = !state
+                .store
+                .list_memories(&core_store::MemoryFilter {
+                    domain: Some(*domain),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await?
+                .is_empty();
+            if has_memory {
+                return Ok(None);
+            }
+            let has_capture = !state
+                .store
+                .list_raw_captures(&core_store::RawCaptureFilter {
+                    domain: Some(*domain),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await?
+                .is_empty();
+            if has_capture {
+                return Ok(None);
+            }
+        }
     }
     let thread = state
         .store

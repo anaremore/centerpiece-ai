@@ -188,7 +188,7 @@ pub async fn chat(
     // Issue #66: a read-only question whose every card is not connected (or needs signing in
     // again), with nothing else to answer from, gets one plain sentence: no model, no consent.
     if body.consent_token.is_none() {
-        if let Some(guide) = not_connected_guide(&state, &request).await? {
+        if let Some(guide) = not_connected_guide(&state, &request, body.use_memory).await? {
             state.touch();
             let (events, receiver) = mpsc::channel(32);
             let guard = ActiveTurns::start(&state.turns, request.thread_id);

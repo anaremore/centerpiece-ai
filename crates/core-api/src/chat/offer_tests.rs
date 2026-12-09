@@ -1004,6 +1004,36 @@ async fn web_search_images_is_not_offered_on_vision_or_local_only_turns() {
         names(&public_req)
     );
 
+    // SF3: a thread carrying non-Public taint (`Finance`) must NOT offer `web__search_images`
+    // even when the new message itself is classified `Public`.
+    let tainted_thread = fresh_thread(&hub.state).await;
+    hub.state
+        .store
+        .update_thread_taint(
+            tainted_thread,
+            &BTreeSet::from([DomainTag::Finance]),
+            core_types::TrustTaint::TrustedUser,
+            false,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("taint thread");
+    let tainted_body: ChatRequest = serde_json::from_value(json!({
+        "thread_id": tainted_thread,
+        "message": "Show me photos of red pandas",
+        "domains": ["public"],
+        "target": "force_local",
+    }))
+    .expect("tainted body");
+    let (tainted_req, _) = build_request(&hub.state, &tainted_body)
+        .await
+        .expect("tainted request");
+    assert!(
+        !names(&tainted_req).contains(&"web__search_images"),
+        "Finance-tainted thread must not offer web__search_images: {:?}",
+        names(&tainted_req)
+    );
+
     hub.state.hue.shutdown().await;
 }
 
@@ -1043,6 +1073,52 @@ async fn cardless_vision_question_gets_reflex_guide_and_negative_control_passes_
     .await;
     assert!(draft_sse.contains("local answer"), "{draft_sse}");
     assert_eq!(hub.local.load(Ordering::SeqCst), 1);
+
+    // B1 (Trigger 1): `use_memory: false` must NOT trigger the "no saved records" cardless guide.
+    let no_mem_thread = fresh_thread(&hub.state).await;
+    let no_mem_sse = chat_sse(
+        &hub.state,
+        json!({
+            "thread_id": no_mem_thread,
+            "message": "Show my Google Photos from last summer",
+            "use_memory": false,
+            "target": "force_local",
+        }),
+    )
+    .await;
+    assert!(no_mem_sse.contains("local answer"), "{no_mem_sse}");
+    assert_eq!(hub.local.load(Ordering::SeqCst), 2);
+
+    // B1 (Trigger 2): when the store actually holds a `Vision` capture, the cardless guide must
+    // NOT claim nothing is saved even if retrieval returns 0 matches for the query.
+    let now = chrono::Utc::now();
+    hub.state
+        .store
+        .insert_raw_capture(&core_types::RawCapture {
+            id: uuid::Uuid::new_v4(),
+            source: "google:me:photos".to_owned(),
+            content: "PXL_20261208_144018126.jpg (Pixel 8)".to_owned(),
+            domain: DomainTag::Vision,
+            trust: core_types::TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now,
+            expires_at: now + chrono::Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("insert vision capture");
+    let non_empty_thread = fresh_thread(&hub.state).await;
+    let non_empty_sse = chat_sse(
+        &hub.state,
+        json!({
+            "thread_id": non_empty_thread,
+            "message": "Show my Google Photos from last summer",
+            "target": "force_local",
+        }),
+    )
+    .await;
+    assert!(non_empty_sse.contains("local answer"), "{non_empty_sse}");
+    assert_eq!(hub.local.load(Ordering::SeqCst), 3);
 
     hub.state.hue.shutdown().await;
 }

@@ -1223,6 +1223,10 @@ pub struct BuildPromptParams<'a> {
     pub active_goals: &'a [ActiveGoal],
     /// The turn's merged domains, decided before the prompt is built. Goals never widen it.
     pub effective_domains: &'a BTreeSet<DomainTag>,
+    /// Issue #112 review (SF1 / SF2): this turn's own input domains (excluding domains carried
+    /// solely from earlier turns in thread history), used for Zone 3 empty-recall and metadata-only
+    /// `Vision` notes so follow-ups never contradict earlier turns.
+    pub turn_input_domains: &'a BTreeSet<DomainTag>,
     /// Deterministic domain cards of this turn (Issue #17a), rendered as a `<verified_cards>`
     /// digest in Zone 3. Their domains and trust must already be in `effective_domains`.
     pub verified_cards: &'a [HydratedCard],
@@ -1327,30 +1331,35 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         zone3.push_str(cards);
     }
 
-    // Issue #112: deterministic empty-recall & Vision metadata-only notes so local models do not
-    // mistake ambient context for searchable vault records or claim to view photo pixels.
+    // Issue #112 (+ review SF1 / SF2 / N1): deterministic empty-recall & Vision metadata-only
+    // notes keyed on THIS turn's own domains (never history domains), omitted on tool-calling
+    // turns and attached-image turns, and gated on `is_local`.
     if params.is_local
+        && tools.is_empty()
+        && !params.has_image_attachments
         && params.retrieved_memories.is_empty()
         && params.verified_cards.is_empty()
     {
         let personal: Vec<&str> = params
-            .effective_domains
+            .turn_input_domains
             .iter()
             .copied()
-            .filter(|d| {
-                *d != DomainTag::Public
-                    && !(*d == DomainTag::Vision && params.has_image_attachments)
-            })
+            .filter(|d| *d != DomainTag::Public)
             .map(DomainTag::as_str)
             .collect();
         if !personal.is_empty() {
             zone3.push_str(&format!(
-                "[Vault check: 0 matching {} records saved on this device.]\n",
+                "[Vault check: no saved {} records matched this question.]\n",
                 personal.join(", ")
             ));
         }
     }
-    if params.effective_domains.contains(&DomainTag::Vision) && !params.has_image_attachments {
+    let turn_has_vision = params.turn_input_domains.contains(&DomainTag::Vision)
+        || params
+            .retrieved_memories
+            .iter()
+            .any(|m| m.domain == DomainTag::Vision);
+    if params.is_local && turn_has_vision && !params.has_image_attachments {
         zone3.push_str(VISION_METADATA_ONLY_NOTE);
         zone3.push('\n');
     }
@@ -2168,6 +2177,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &goals,
             effective_domains: &BTreeSet::from([DomainTag::Email]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Email]),
             verified_cards: &[],
             surface: TurnSurface::FullChat,
             local_ambient: Some((&ambient, TrustTaint::UntrustedExternal)),
@@ -2332,6 +2342,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Email]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Email]),
             verified_cards: &[],
             surface: TurnSurface::FullChat,
             local_ambient: None,
@@ -2388,6 +2399,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: goals,
             effective_domains: domains,
+            turn_input_domains: domains,
             verified_cards: &[],
             surface: TurnSurface::FullChat,
             local_ambient: None,
@@ -2605,6 +2617,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Finance, DomainTag::Email]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Finance, DomainTag::Email]),
             verified_cards: cards,
             surface,
             local_ambient: None,
@@ -2630,6 +2643,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Public]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Public]),
             verified_cards: &[],
             surface: TurnSurface::FullChat,
             local_ambient: Some((ambient, TrustTaint::UntrustedExternal)),
@@ -3462,6 +3476,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Calendar]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Calendar]),
             verified_cards: &[],
             surface: TurnSurface::FullChat,
             local_ambient: None,
@@ -3484,6 +3499,7 @@ mod tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Calendar]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Calendar]),
             verified_cards: &[calendar, finance],
             surface: TurnSurface::FullChat,
             local_ambient: None,
@@ -3553,6 +3569,7 @@ mod window_tests {
             utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Public]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Public]),
             verified_cards: &[],
             surface,
             local_ambient: None,
@@ -3869,6 +3886,7 @@ mod window_tests {
                 utc_offset: offset,
                 active_goals: &[],
                 effective_domains: &eff,
+                turn_input_domains: &eff,
                 verified_cards: cards,
                 surface: TurnSurface::FullChat,
                 local_ambient: None,
@@ -3888,6 +3906,7 @@ mod window_tests {
 
         let with_tools = build(true, &[DomainTag::Tasks], &[], &[], std::slice::from_ref(&tool), false, false);
         assert!(!with_tools.contains(NO_TOOLS_GUARDRAIL), "{with_tools}");
+        assert!(!with_tools.contains("[Vault check:"), "{with_tools}");
         assert!(with_tools.contains(TOOL_USE_GUARDRAIL), "{with_tools}");
         assert!(with_tools.ends_with(TRAILING_GUARDRAIL_INSTRUCTION), "{with_tools}");
 
@@ -3899,18 +3918,48 @@ mod window_tests {
         // 2. Empty-recall `[Vault check: ...]` on local personal turns with empty memories & cards.
         let empty_email = build(true, &[DomainTag::Email], &[], &[], &[], false, false);
         assert!(
-            empty_email.contains("[Vault check: 0 matching email records saved on this device.]"),
+            empty_email.contains("[Vault check: no saved email records matched this question.]"),
             "{empty_email}"
         );
         // Not on cloud turns.
         let cloud_email = build(false, &[DomainTag::Email], &[], &[], &[], false, false);
         assert!(!cloud_email.contains("[Vault check:"), "{cloud_email}");
+        assert!(!cloud_email.contains(VISION_METADATA_ONLY_NOTE), "{cloud_email}");
 
-        // 3. `Vision` without attached images gets BOTH `[Vault check: 0 matching vision ...]`
+        // History-carried Vision/Finance domains without current-turn Vision/Finance input must
+        // NOT emit `[Vault check:]` or `VISION_METADATA_ONLY_NOTE` (SF1 / SF2).
+        let history_only = build_three_zone_prompt(BuildPromptParams {
+            model: "qwen3:8b".to_owned(),
+            system_prompt: None,
+            history: &[],
+            retrieved_memories: &[],
+            user_message: "what breed is the dog?",
+            tools: &[],
+            is_local: true,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now,
+            utc_offset: offset,
+            active_goals: &[],
+            effective_domains: &BTreeSet::from([DomainTag::Vision, DomainTag::Finance]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Public]),
+            verified_cards: &[],
+            surface: TurnSurface::FullChat,
+            local_ambient: None,
+            answer_only: false,
+            has_image_attachments: false,
+        });
+        let history_zone3 = &history_only.messages.last().expect("zone3").content;
+        assert!(!history_zone3.contains("[Vault check:"), "{history_zone3}");
+        assert!(!history_zone3.contains(VISION_METADATA_ONLY_NOTE), "{history_zone3}");
+
+        // 3. `Vision` without attached images gets BOTH `[Vault check: ...]`
         // and `VISION_METADATA_ONLY_NOTE` when empty...
         let empty_vision = build(true, &[DomainTag::Vision], &[], &[], &[], false, false);
         assert!(
-            empty_vision.contains("[Vault check: 0 matching vision records saved on this device.]"),
+            empty_vision.contains("[Vault check: no saved vision records matched this question.]"),
             "{empty_vision}"
         );
         assert!(empty_vision.contains(VISION_METADATA_ONLY_NOTE), "{empty_vision}");

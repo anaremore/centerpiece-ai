@@ -2108,6 +2108,7 @@ impl ModelRouter {
                     utc_offset: self.clock.utc_offset(now),
                     active_goals: &profile.goals,
                     effective_domains: &clean.domains,
+                    turn_input_domains: &req.input_domains,
                     verified_cards: &req.verified_cards,
                     surface: req.surface,
                     // Issue #55 (`ADR-033`): never on a cloud prompt.
@@ -2619,6 +2620,7 @@ impl ModelRouter {
             utc_offset: self.clock.utc_offset(prompt_time),
             active_goals: &profile.goals,
             effective_domains: &context.domains,
+            turn_input_domains: &req.input_domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
             local_ambient: ambient.map(|a| (a.as_local_ref(), a.trust())),
@@ -2972,6 +2974,7 @@ impl LocalFallback {
             retrieved_memories: &req.retrieved_memories,
             active_goals: &profile.goals,
             effective_domains: &effective_domains,
+            turn_input_domains: &req.input_domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
             // Issue #55: the cloud payload was cleared without ambient context; so is this.

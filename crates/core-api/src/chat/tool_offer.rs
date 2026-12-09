@@ -141,10 +141,15 @@ pub(super) async fn offered_tools(
     // Issue #99 review (SF1): a turn that dropped the private topic of the turn before it is
     // offered no outbound search tool at all.
     let searches = !request.public_search_blocked;
-    // Issue #112: never offer cloud-only `web__search_images` on `LocalOnly`, pinned-local,
-    // `Vision`, or any non-`Public` turn — otherwise local models get baited into calling it on
-    // private photo requests and hit a confusing privacy refusal wall.
-    let web_images_allowed = web_images_offered(&policy, request, thread_locked, stays_local);
+    // Issue #112 (+ review SF3): never offer cloud-only `web__search_images` on `LocalOnly`,
+    // pinned-local, `Vision`, non-`Public` turns, or threads carrying non-`Public` taint.
+    let web_images_allowed = web_images_offered(
+        &policy,
+        request,
+        thread_locked,
+        &thread.taint_domains,
+        stays_local,
+    );
     // Descriptions come from the server and can tell something about the data behind it.
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
         let is_web_images = tool.server_id == crate::web_images::WEB_SERVER_ID
@@ -200,6 +205,7 @@ fn web_images_offered(
     policy: &PrivacyPolicy,
     request: &RouteRequest,
     thread_locked: bool,
+    thread_taint: &BTreeSet<DomainTag>,
     stays_local: bool,
 ) -> bool {
     if request.public_search_blocked
@@ -211,7 +217,8 @@ fn web_images_offered(
     {
         return false;
     }
-    request.input_domains.iter().all(|d| *d == DomainTag::Public)
+    thread_taint.iter().all(|d| *d == DomainTag::Public)
+        && request.input_domains.iter().all(|d| *d == DomainTag::Public)
         && request
             .retrieved_memories
             .iter()
