@@ -430,9 +430,13 @@ async fn calendar_syncs_selected_calendars_and_resyncs_after_410_gone() {
     let tokens = h.cursor(GoogleService::Calendar).await.expect("cursor");
     assert_eq!(tokens["me@example.com"], "s2");
     assert_eq!(tokens["team#x"], "t2");
-    // `timeMin` is never sent beside a `syncToken`.
+    // `timeMin` and `timeMax` are sent on full syncs and never beside a `syncToken`.
     for q in h.api.calls_to(&me).into_iter().chain(h.api.calls_to(&team)) {
-        assert!(!(q.contains_key("syncToken") && q.contains_key("timeMin")), "{q:?}");
+        if q.contains_key("syncToken") {
+            assert!(!q.contains_key("timeMin") && !q.contains_key("timeMax"), "{q:?}");
+        } else {
+            assert!(q.contains_key("timeMin") && q.contains_key("timeMax"), "{q:?}");
+        }
     }
 
     let captures = h.captures(GoogleService::Calendar).await;

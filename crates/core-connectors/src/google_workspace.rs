@@ -59,6 +59,10 @@ pub const MAX_GOOGLE_CALENDARS: usize = 10;
 const MAX_EVENT_PAGES: usize = 20;
 /// How far back the first calendar sync (and a `410 Gone` resync) looks.
 pub const CALENDAR_INITIAL_LOOKBACK_DAYS: i64 = 30;
+/// How far ahead a full calendar sync expands `singleEvents=true` recurrences so infinite
+/// recurring series (e.g. weekly/monthly reminders) cannot flood `MAX_EVENT_PAGES` or push
+/// near-term events out of the calendar card scan window.
+pub const CALENDAR_INITIAL_LOOKAHEAD_DAYS: i64 = 180;
 pub const MAX_GOOGLE_TASK_LISTS: usize = 20;
 const MAX_TASK_PAGES: usize = 10;
 const MAX_CONTACT_PAGES: usize = 20;
@@ -1099,15 +1103,20 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
         calendar: &str,
         sync_token: Option<&str>,
     ) -> Result<Option<(Vec<CalendarApiEvent>, Option<String>)>, ConnectorError> {
-        let time_min = (Utc::now() - ChronoDuration::days(CALENDAR_INITIAL_LOOKBACK_DAYS)).to_rfc3339();
+        let now = Utc::now();
+        let time_min = (now - ChronoDuration::days(CALENDAR_INITIAL_LOOKBACK_DAYS)).to_rfc3339();
+        let time_max = (now + ChronoDuration::days(CALENDAR_INITIAL_LOOKAHEAD_DAYS)).to_rfc3339();
         let mut events = Vec::new();
         let mut page_token: Option<String> = None;
         for _ in 0..MAX_EVENT_PAGES {
             let mut query = vec![("singleEvents", "true"), ("maxResults", "250")];
             match sync_token {
                 Some(token) => query.push(("syncToken", token)),
-                // `timeMin` only on a full sync: Google refuses it beside a `syncToken`.
-                None => query.push(("timeMin", time_min.as_str())),
+                // `timeMin`/`timeMax` only on a full sync: Google refuses them beside `syncToken`.
+                None => {
+                    query.push(("timeMin", time_min.as_str()));
+                    query.push(("timeMax", time_max.as_str()));
+                }
             }
             if let Some(token) = page_token.as_deref() {
                 query.push(("pageToken", token));

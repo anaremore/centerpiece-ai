@@ -70,7 +70,7 @@ const INTENT_WORDS: &[&str] = &[
 /// Captures read for one email card (filtered queries scan more and keep the matches).
 const EMAIL_SCAN_LIMIT: usize = 200;
 /// Calendar captures read for one calendar card. Event versions are de-duplicated.
-const CALENDAR_SCAN_LIMIT: usize = 500;
+const CALENDAR_SCAN_LIMIT: usize = 2_000;
 /// Health captures read to find the latest workout.
 const WORKOUT_SCAN_LIMIT: usize = 100;
 /// Tasks and balance memories read for one card.
@@ -799,8 +799,8 @@ fn calendar_words(message: &str) -> Vec<String> {
 /// Honest coverage note when `message` asks about a timeframe outside the card's forward window
 /// (e.g. `"last month"`, `"last week"`, `"yesterday"`, or `"year"` / `"years"`).
 ///
-/// Google Calendar syncs with `timeMin = now - 30d` and no `timeMax`, so past lookback is capped
-/// at 30 days while upcoming events are bounded only by the card's chosen display window.
+/// Google Calendar syncs with `timeMin = now - 30d` and `timeMax = now + 180d` on full syncs,
+/// so past lookback is capped at 30 days and upcoming events are synced up to 180 days ahead.
 fn calendar_coverage_note(message: &str) -> Option<&'static str> {
     let words = calendar_words(message);
     let has = |w: &str| words.iter().any(|t| t == w);
@@ -810,7 +810,7 @@ fn calendar_coverage_note(message: &str) -> Option<&'static str> {
     if asks_past {
         Some("card shows only the window above (not past dates); synced calendar lookback covers past 30 days")
     } else if asks_year {
-        Some("card shows only the window above; synced calendar lookback covers past 30 days (upcoming events have no 30-day cap)")
+        Some("card shows only the window above; synced calendar covers past 30 days and up to 180 days ahead")
     } else {
         None
     }
@@ -2539,7 +2539,7 @@ mod tests {
         for (query, expected_substr) in [
             (
                 "what's on my calendar this year?",
-                "upcoming events have no 30-day cap",
+                "up to 180 days ahead",
             ),
             (
                 "what was on my calendar last month?",
