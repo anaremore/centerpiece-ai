@@ -8,8 +8,8 @@ use chrono_tz::Tz;
 use core_router::{Clock, SystemClock};
 use core_store::{ApprovalStore, ScheduledJobStore, StoreError};
 use core_types::{
-    ApprovalStatus, JobRun, JobRunOutcome, MisfirePolicy, PendingApproval, ScheduledJob,
-    TriggerSpec, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
+    ApprovalStatus, DeliveryOutcome, JobRun, JobRunOutcome, MisfirePolicy, PendingApproval,
+    ScheduledJob, TriggerSpec, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
@@ -25,6 +25,48 @@ pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
 
 /// Default TTL (1 hour) for `PendingApproval`s created by unattended scheduled jobs.
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 3600;
+
+/// Initial retry backoff after the first consecutive scheduled job failure (30 seconds, Issue #101b).
+pub const INITIAL_ERROR_BACKOFF_SECS: u64 = 30;
+
+/// Maximum retry backoff cap for consecutive scheduled job failures (60 minutes, Issue #101b).
+pub const MAX_ERROR_BACKOFF_SECS: u64 = 3600;
+
+/// Maximum deterministic per-job jitter (seconds) added to recurring `WallClock` schedules so
+/// multiple briefings scheduled at the same minute (e.g. `08:00`) do not stampede Ollama
+/// simultaneously (Issue #101b).
+pub const WALL_CLOCK_MAX_JITTER_SECS: u64 = 45;
+
+/// Bounded exponential error backoff in seconds for `consecutive_failures` failed runs:
+/// `0` when `0`, otherwise `30 * 2^(consecutive_failures - 1)` capped at `3600` (`60m`).
+#[must_use]
+pub fn error_backoff_secs(consecutive_failures: u32) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(16);
+    INITIAL_ERROR_BACKOFF_SECS
+        .saturating_mul(1_u64 << shift)
+        .min(MAX_ERROR_BACKOFF_SECS)
+}
+
+/// Deterministic per-job jitter in `0..=WALL_CLOCK_MAX_JITTER_SECS` derived from `job_id`'s
+/// bytes. Stable across restarts so recurring `WallClock` schedules stay staggered without drift.
+#[must_use]
+pub fn wall_clock_jitter_secs(job_id: Uuid) -> u64 {
+    let bytes = job_id.as_bytes();
+    let mixed = u64::from_le_bytes([
+        bytes[0] ^ bytes[8],
+        bytes[1] ^ bytes[9],
+        bytes[2] ^ bytes[10],
+        bytes[3] ^ bytes[11],
+        bytes[4] ^ bytes[12],
+        bytes[5] ^ bytes[13],
+        bytes[6] ^ bytes[14],
+        bytes[7] ^ bytes[15],
+    ]);
+    mixed % (WALL_CLOCK_MAX_JITTER_SECS + 1)
+}
 
 /// A mutating external action proposed by a scheduled job execution.
 ///
@@ -69,6 +111,8 @@ pub struct JobExecutionOutput {
     /// gate (`McpHost::invoke_scheduled`), which binds them to the call's provenance and server.
     /// Recorded on the run like the approvals of `proposed_mutations`.
     pub queued_approval_ids: Vec<Uuid>,
+    /// Issue #101b: concise zero-PII delivery outcome reported by the executor.
+    pub delivery_outcome: Option<DeliveryOutcome>,
 }
 
 impl fmt::Debug for JobExecutionOutput {
@@ -77,6 +121,7 @@ impl fmt::Debug for JobExecutionOutput {
             .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
             .field("proposed_mutations", &self.proposed_mutations)
             .field("queued_approval_ids", &self.queued_approval_ids)
+            .field("delivery_outcome", &self.delivery_outcome)
             .finish()
     }
 }
@@ -228,10 +273,32 @@ pub fn validate_trigger(trigger: &TriggerSpec) -> HeartbeatResult<()> {
     }
 }
 
-/// Computes the initial `next_run_at` when a job is first scheduled at `now`.
+/// Computes the initial `next_run_at` when a job is first scheduled at `now` (unjittered).
 pub fn compute_initial_next_run(
     trigger: &TriggerSpec,
     now: DateTime<Utc>,
+) -> HeartbeatResult<Option<DateTime<Utc>>> {
+    compute_initial_next_run_with_jitter(trigger, now, 0)
+}
+
+/// Computes the initial `next_run_at` for `job_id`, applying deterministic per-job jitter
+/// (`0..=45s`) to recurring `WallClock` schedules (Issue #101b).
+pub fn compute_initial_next_run_for_job(
+    job_id: Uuid,
+    trigger: &TriggerSpec,
+    now: DateTime<Utc>,
+) -> HeartbeatResult<Option<DateTime<Utc>>> {
+    let jitter = match trigger {
+        TriggerSpec::WallClock { .. } => wall_clock_jitter_secs(job_id),
+        _ => 0,
+    };
+    compute_initial_next_run_with_jitter(trigger, now, jitter)
+}
+
+fn compute_initial_next_run_with_jitter(
+    trigger: &TriggerSpec,
+    now: DateTime<Utc>,
+    wall_clock_jitter: u64,
 ) -> HeartbeatResult<Option<DateTime<Utc>>> {
     validate_trigger(trigger)?;
     validate_timestamp(now, "clock.now")?;
@@ -240,20 +307,47 @@ pub fn compute_initial_next_run(
         TriggerSpec::IdleMaintenance { min_interval_secs } => {
             now + safe_duration_from_u64(*min_interval_secs)
         }
-        TriggerSpec::WallClock { .. } => next_wall_clock_after(trigger, now)?,
+        TriggerSpec::WallClock { .. } => {
+            next_wall_clock_after_with_jitter(trigger, now, wall_clock_jitter)?
+        }
         TriggerSpec::Once { run_at } => *run_at,
     };
     validate_timestamp(next, "next_run_at")?;
     Ok(Some(next))
 }
 
-/// Computes the next `next_run_at` strictly after `now` once `scheduled_for` has been handled.
+/// Computes the next `next_run_at` strictly after `now` once `scheduled_for` has been handled
+/// (unjittered).
 ///
 /// Returns `Ok(None)` for `TriggerSpec::Once` (which auto-disables after firing or skipping).
 pub fn advance_next_run_after(
     trigger: &TriggerSpec,
     scheduled_for: DateTime<Utc>,
     now: DateTime<Utc>,
+) -> HeartbeatResult<Option<DateTime<Utc>>> {
+    advance_next_run_after_with_jitter(trigger, scheduled_for, now, 0)
+}
+
+/// Computes the next `next_run_at` for `job_id`, applying deterministic per-job jitter (`0..=45s`)
+/// to recurring `WallClock` schedules (Issue #101b).
+pub fn advance_next_run_after_for_job(
+    job_id: Uuid,
+    trigger: &TriggerSpec,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> HeartbeatResult<Option<DateTime<Utc>>> {
+    let jitter = match trigger {
+        TriggerSpec::WallClock { .. } => wall_clock_jitter_secs(job_id),
+        _ => 0,
+    };
+    advance_next_run_after_with_jitter(trigger, scheduled_for, now, jitter)
+}
+
+fn advance_next_run_after_with_jitter(
+    trigger: &TriggerSpec,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+    wall_clock_jitter: u64,
 ) -> HeartbeatResult<Option<DateTime<Utc>>> {
     validate_trigger(trigger)?;
     validate_timestamp(now, "clock.now")?;
@@ -279,7 +373,9 @@ pub fn advance_next_run_after(
                 candidate
             }
         }
-        TriggerSpec::WallClock { .. } => next_wall_clock_after(trigger, now)?,
+        TriggerSpec::WallClock { .. } => {
+            next_wall_clock_after_with_jitter(trigger, now, wall_clock_jitter)?
+        }
         TriggerSpec::IdleMaintenance { min_interval_secs } => {
             now + safe_duration_from_u64(*min_interval_secs)
         }
@@ -293,6 +389,16 @@ pub fn advance_next_run_after(
 pub fn next_wall_clock_after(
     trigger: &TriggerSpec,
     after: DateTime<Utc>,
+) -> HeartbeatResult<DateTime<Utc>> {
+    next_wall_clock_after_with_jitter(trigger, after, 0)
+}
+
+/// Like [`next_wall_clock_after`], adding a bounded deterministic `jitter_secs` offset
+/// (clamped to `0..=WALL_CLOCK_MAX_JITTER_SECS`) to each wall-clock occurrence.
+pub fn next_wall_clock_after_with_jitter(
+    trigger: &TriggerSpec,
+    after: DateTime<Utc>,
+    jitter_secs: u64,
 ) -> HeartbeatResult<DateTime<Utc>> {
     let TriggerSpec::WallClock {
         hour,
@@ -311,6 +417,7 @@ pub fn next_wall_clock_after(
     let tz: Tz = timezone.parse().map_err(|err| {
         HeartbeatError::InvalidSchedule(format!("invalid IANA timezone '{timezone}': {err}"))
     })?;
+    let jitter = Duration::seconds(jitter_secs.min(WALL_CLOCK_MAX_JITTER_SECS) as i64);
 
     let local_after = after.with_timezone(&tz);
     let base_date = local_after.date_naive();
@@ -325,7 +432,7 @@ pub fn next_wall_clock_after(
         if !weekdays.is_empty() && !weekdays.contains(&dow) {
             continue;
         }
-        let candidate_utc = resolve_local_wall_clock(tz, date, *hour, *minute)?;
+        let candidate_utc = resolve_local_wall_clock(tz, date, *hour, *minute)? + jitter;
         if candidate_utc > after {
             validate_timestamp(candidate_utc, "next_run_at")?;
             return Ok(candidate_utc);
@@ -378,6 +485,7 @@ fn resolve_local_wall_clock(
 /// Collects up to `max_runs` due slot timestamps (`<= now`) in chronological order starting at
 /// `scheduled_for`, without ever allocating an unbounded list.
 fn collect_catchup_slots(
+    job_id: Uuid,
     trigger: &TriggerSpec,
     scheduled_for: DateTime<Utc>,
     now: DateTime<Utc>,
@@ -407,11 +515,12 @@ fn collect_catchup_slots(
             Ok(slots)
         }
         TriggerSpec::WallClock { .. } => {
+            let jitter = wall_clock_jitter_secs(job_id);
             let mut slots = Vec::with_capacity(cap.min(16));
             let mut cursor = scheduled_for;
             while slots.len() < cap && cursor <= now {
                 slots.push(cursor);
-                cursor = next_wall_clock_after(trigger, cursor)?;
+                cursor = next_wall_clock_after_with_jitter(trigger, cursor, jitter)?;
             }
             Ok(slots)
         }
@@ -530,14 +639,17 @@ impl SchedulerEngine {
             // Preserve scheduler-owned runtime history so stale client snapshots never clobber it.
             job.status.last_run_at = prev.status.last_run_at;
             job.status.last_outcome = prev.status.last_outcome.clone();
-            if !trigger_changed && !re_enabled {
+            if trigger_changed || re_enabled {
+                job.status.consecutive_failures = 0;
+            } else {
                 job.status.next_run_at = prev.status.next_run_at;
+                job.status.consecutive_failures = prev.status.consecutive_failures;
             }
         }
 
         if job.status.enabled && (job.status.next_run_at.is_none() || trigger_changed || re_enabled)
         {
-            job.status.next_run_at = compute_initial_next_run(&job.trigger, now)?;
+            job.status.next_run_at = compute_initial_next_run_for_job(job.id, &job.trigger, now)?;
         }
         job.updated_at = now;
         self.jobs.upsert_scheduled_job(&job).await?;
@@ -626,21 +738,28 @@ impl SchedulerEngine {
                         summary: None,
                         error: Some(err.to_string()),
                         approval_ids: Vec::new(),
+                        delivery_outcome: Some(DeliveryOutcome::Failed),
                     };
-                    self.persist_outcome_and_run(&run, &mut runs_recorded, &mut errors)
-                        .await;
+                    self.persist_outcome_and_run(
+                        &run,
+                        Some(job.status.consecutive_failures.saturating_add(1)),
+                        &mut runs_recorded,
+                        &mut errors,
+                    )
+                    .await;
                 }
                 errors.push((job.id, err.to_string()));
                 continue;
             }
 
-            let claimed_next_run = match advance_next_run_after(&job.trigger, scheduled_for, now) {
-                Ok(next) => next,
-                Err(err) => {
-                    errors.push((job.id, err.to_string()));
-                    continue;
-                }
-            };
+            let claimed_next_run =
+                match advance_next_run_after_for_job(job.id, &job.trigger, scheduled_for, now) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        errors.push((job.id, err.to_string()));
+                        continue;
+                    }
+                };
             let disable_after_claim = claimed_next_run.is_none();
 
             // Claim BEFORE execute so panics, timeouts, crashes, or concurrent engines never
@@ -684,13 +803,14 @@ impl SchedulerEngine {
                             )),
                             error: None,
                             approval_ids: Vec::new(),
+                            delivery_outcome: Some(DeliveryOutcome::SkippedStale),
                         };
-                        self.persist_outcome_and_run(&run, &mut runs_recorded, &mut errors)
+                        self.persist_outcome_and_run(&run, None, &mut runs_recorded, &mut errors)
                             .await;
                         continue;
                     }
 
-                    let _still_exists = self
+                    let slot_res = self
                         .execute_single_slot(
                             &job,
                             scheduled_for,
@@ -699,11 +819,27 @@ impl SchedulerEngine {
                             &mut errors,
                         )
                         .await;
-                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
+                    if let Some((failures, finished_at)) = slot_res.failed_backoff {
+                        self.apply_failure_backoff(
+                            &job,
+                            claimed_next_run,
+                            failures,
+                            finished_at,
+                            &mut errors,
+                        )
                         .await;
+                    } else {
+                        self.advance_past_post_run_clock(
+                            &job,
+                            scheduled_for,
+                            claimed_next_run,
+                            &mut errors,
+                        )
+                        .await;
+                    }
                 }
                 MisfirePolicy::CoalesceOnce => {
-                    let _still_exists = self
+                    let slot_res = self
                         .execute_single_slot(
                             &job,
                             scheduled_for,
@@ -712,11 +848,28 @@ impl SchedulerEngine {
                             &mut errors,
                         )
                         .await;
-                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
+                    if let Some((failures, finished_at)) = slot_res.failed_backoff {
+                        self.apply_failure_backoff(
+                            &job,
+                            claimed_next_run,
+                            failures,
+                            finished_at,
+                            &mut errors,
+                        )
                         .await;
+                    } else {
+                        self.advance_past_post_run_clock(
+                            &job,
+                            scheduled_for,
+                            claimed_next_run,
+                            &mut errors,
+                        )
+                        .await;
+                    }
                 }
                 MisfirePolicy::CatchUp { max_catchup_runs } => {
                     let slots = match collect_catchup_slots(
+                        job.id,
                         &job.trigger,
                         scheduled_for,
                         now,
@@ -729,6 +882,7 @@ impl SchedulerEngine {
                         }
                     };
 
+                    let mut last_failure_backoff = None;
                     for slot in slots {
                         // Re-read the live job before each CatchUp slot so mid-catchup disables,
                         // deletions, trigger edits, or allow_cloud revocations take effect immediately.
@@ -747,7 +901,7 @@ impl SchedulerEngine {
                         }
 
                         let slot_now = self.clock.now();
-                        let still_exists = self
+                        let slot_res = self
                             .execute_single_slot(
                                 &live,
                                 slot,
@@ -756,12 +910,32 @@ impl SchedulerEngine {
                                 &mut errors,
                             )
                             .await;
-                        if !still_exists {
+                        if !slot_res.still_exists {
+                            break;
+                        }
+                        if slot_res.failed_backoff.is_some() {
+                            last_failure_backoff = slot_res.failed_backoff;
                             break;
                         }
                     }
-                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
+                    if let Some((failures, finished_at)) = last_failure_backoff {
+                        self.apply_failure_backoff(
+                            &job,
+                            claimed_next_run,
+                            failures,
+                            finished_at,
+                            &mut errors,
+                        )
                         .await;
+                    } else {
+                        self.advance_past_post_run_clock(
+                            &job,
+                            scheduled_for,
+                            claimed_next_run,
+                            &mut errors,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -773,6 +947,41 @@ impl SchedulerEngine {
             skipped_idle_jobs,
             errors,
         })
+    }
+
+    /// Issue #101b: on a failed recurring run, schedules the next retry using bounded
+    /// exponential backoff (`30s * 2^(failures - 1)`, capped at `3600s` / `60m`) via a narrow CAS
+    /// against `claimed_next_run` so concurrent user disables/edits/deletes are never clobbered.
+    async fn apply_failure_backoff(
+        &self,
+        job: &ScheduledJob,
+        claimed_next_run: Option<DateTime<Utc>>,
+        consecutive_failures: u32,
+        finished_at: DateTime<Utc>,
+        errors: &mut Vec<(Uuid, String)>,
+    ) {
+        let Some(expected_next) = claimed_next_run else {
+            return;
+        };
+        let backoff_secs = error_backoff_secs(consecutive_failures);
+        let backoff_next = finished_at + safe_duration_from_u64(backoff_secs);
+        if let Err(err) = validate_timestamp(backoff_next, "backoff_next_run_at") {
+            errors.push((job.id, err.to_string()));
+            return;
+        }
+        if let Err(err) = self
+            .jobs
+            .claim_scheduled_job_slot(
+                job.id,
+                expected_next,
+                Some(backoff_next),
+                false,
+                finished_at,
+            )
+            .await
+        {
+            errors.push((job.id, err.to_string()));
+        }
     }
 
     /// If a long-running execution pushed `clock.now()` past `claimed_next_run`, performs a
@@ -791,7 +1000,7 @@ impl SchedulerEngine {
         if expected_next > post_run_now {
             return;
         }
-        match advance_next_run_after(&job.trigger, scheduled_for, post_run_now) {
+        match advance_next_run_after_for_job(job.id, &job.trigger, scheduled_for, post_run_now) {
             Ok(refreshed_next) => {
                 if let Err(err) = self
                     .jobs
@@ -813,7 +1022,7 @@ impl SchedulerEngine {
 
     /// Executes a single slot inside a spawned task with timeout & panic containment, enforces
     /// the mandatory approval gate for any proposed mutations, and writes back narrow outcome +
-    /// `JobRun` history. Returns `false` if the job was deleted mid-run.
+    /// `JobRun` history.
     async fn execute_single_slot(
         &self,
         job: &ScheduledJob,
@@ -821,7 +1030,7 @@ impl SchedulerEngine {
         started_at: DateTime<Utc>,
         runs_recorded: &mut Vec<JobRun>,
         errors: &mut Vec<(Uuid, String)>,
-    ) -> bool {
+    ) -> SlotExecResult {
         let ctx = JobExecutionContext {
             job_id: job.id,
             scheduled_for,
@@ -913,6 +1122,7 @@ impl SchedulerEngine {
                                         "failed to enqueue pending approval: {err_msg}"
                                     )),
                                     approval_ids,
+                                    delivery_outcome: Some(DeliveryOutcome::Failed),
                                 }
                             } else {
                                 JobRun {
@@ -925,6 +1135,11 @@ impl SchedulerEngine {
                                     summary: output.summary,
                                     error: None,
                                     approval_ids,
+                                    delivery_outcome: Some(
+                                        output
+                                            .delivery_outcome
+                                            .unwrap_or(DeliveryOutcome::QueuedApproval),
+                                    ),
                                 }
                             }
                         }
@@ -941,16 +1156,17 @@ impl SchedulerEngine {
                                 summary: output.summary,
                                 error: Some(msg),
                                 approval_ids: already_queued,
+                                delivery_outcome: Some(DeliveryOutcome::Failed),
                             }
                         }
                     }
                 } else {
                     // Issue #101: a call the gate itself queued for approval (`InvokeTool` of a
                     // tool that may not run unattended) is a queued run, not a silent success.
-                    let outcome = if already_queued.is_empty() {
-                        JobRunOutcome::Succeeded
+                    let (outcome, default_delivery) = if already_queued.is_empty() {
+                        (JobRunOutcome::Succeeded, DeliveryOutcome::Delivered)
                     } else {
-                        JobRunOutcome::ApprovalQueued
+                        (JobRunOutcome::ApprovalQueued, DeliveryOutcome::QueuedApproval)
                     };
                     JobRun {
                         id: Uuid::new_v4(),
@@ -962,6 +1178,7 @@ impl SchedulerEngine {
                         summary: output.summary,
                         error: None,
                         approval_ids: already_queued,
+                        delivery_outcome: Some(output.delivery_outcome.unwrap_or(default_delivery)),
                     }
                 }
             }
@@ -978,6 +1195,7 @@ impl SchedulerEngine {
                     summary: None,
                     error: Some(msg),
                     approval_ids: Vec::new(),
+                    delivery_outcome: Some(DeliveryOutcome::Failed),
                 }
             }
             Err(crash_or_timeout_msg) => {
@@ -992,19 +1210,36 @@ impl SchedulerEngine {
                     summary: None,
                     error: Some(crash_or_timeout_msg),
                     approval_ids: Vec::new(),
+                    delivery_outcome: Some(DeliveryOutcome::Failed),
                 }
             }
         };
 
-        self.persist_outcome_and_run(&run, runs_recorded, errors)
-            .await
+        let (consecutive_failures, failed_backoff) = match run.outcome {
+            JobRunOutcome::Failed => {
+                let next_failures = job.status.consecutive_failures.saturating_add(1);
+                (Some(next_failures), Some((next_failures, finished_at)))
+            }
+            JobRunOutcome::Succeeded | JobRunOutcome::ApprovalQueued => (Some(0), None),
+            JobRunOutcome::SkippedStale => (None, None),
+        };
+
+        let still_exists = self
+            .persist_outcome_and_run(&run, consecutive_failures, runs_recorded, errors)
+            .await;
+        SlotExecResult {
+            still_exists,
+            failed_backoff: still_exists.then_some(failed_backoff).flatten(),
+        }
     }
 
-    /// Updates narrow `last_run_at`/`last_outcome` on `scheduled_jobs` and inserts the `JobRun`
-    /// only if the job still exists. Returns `false` if the job was deleted mid-run.
+    /// Updates narrow `last_run_at`/`last_outcome`/`consecutive_failures` on `scheduled_jobs` and
+    /// inserts the `JobRun` only if the job still exists. Returns `false` if the job was deleted
+    /// mid-run.
     async fn persist_outcome_and_run(
         &self,
         run: &JobRun,
+        consecutive_failures: Option<u32>,
         runs_recorded: &mut Vec<JobRun>,
         errors: &mut Vec<(Uuid, String)>,
     ) -> bool {
@@ -1014,6 +1249,7 @@ impl SchedulerEngine {
                 run.job_id,
                 run.finished_at,
                 run.outcome.as_str(),
+                consecutive_failures,
                 run.finished_at,
             )
             .await
@@ -1045,6 +1281,12 @@ impl SchedulerEngine {
             }
         }
     }
+}
+
+/// Internal outcome of executing a single scheduled job slot.
+struct SlotExecResult {
+    still_exists: bool,
+    failed_backoff: Option<(u32, DateTime<Utc>)>,
 }
 
 #[cfg(test)]
@@ -1183,6 +1425,7 @@ mod tests {
             summary: Some(format!("Summary {sentinel}")),
             proposed_mutations: vec![mutation],
             queued_approval_ids: Vec::new(),
+            delivery_outcome: Some(DeliveryOutcome::QueuedApproval),
         };
         let out_dbg = format!("{output:?}");
         assert!(!out_dbg.contains(sentinel));
@@ -1200,6 +1443,7 @@ mod tests {
                 summary: Some(sentinel.to_owned()),
                 error: Some(sentinel.to_owned()),
                 approval_ids: vec![],
+                delivery_outcome: Some(DeliveryOutcome::Failed),
             }],
             skipped_idle_jobs: vec![],
             errors: vec![(Uuid::new_v4(), format!("Error containing {sentinel}"))],
@@ -1388,5 +1632,353 @@ mod tests {
         tokio::time::timeout(StdDuration::from_secs(1), woken)
             .await
             .expect("woken");
+    }
+
+    /// Issue #101b (fail-without-fix): exponential error backoff follows
+    /// `30s, 60s, 120s, 240s, 480s, 960s, 1920s, 3600s` (capped at 60m), never tight-loops before
+    /// the backoff deadline, and resets `consecutive_failures` to 0 on a successful run.
+    #[tokio::test]
+    async fn exponential_error_backoff_sequence_caps_at_60m_and_resets_on_success() {
+        assert_eq!(error_backoff_secs(0), 0);
+        assert_eq!(error_backoff_secs(1), 30);
+        assert_eq!(error_backoff_secs(2), 60);
+        assert_eq!(error_backoff_secs(3), 120);
+        assert_eq!(error_backoff_secs(4), 240);
+        assert_eq!(error_backoff_secs(5), 480);
+        assert_eq!(error_backoff_secs(6), 960);
+        assert_eq!(error_backoff_secs(7), 1920);
+        assert_eq!(error_backoff_secs(8), 3600);
+        assert_eq!(error_backoff_secs(9), 3600);
+        assert_eq!(error_backoff_secs(u32::MAX), 3600);
+
+        struct ToggleExecutor {
+            fail: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl JobExecutor for ToggleExecutor {
+            async fn execute(
+                &self,
+                _job: &ScheduledJob,
+                _ctx: &JobExecutionContext,
+            ) -> HeartbeatResult<JobExecutionOutput> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(HeartbeatError::InvalidSchedule("ollama unreachable".to_owned()))
+                } else {
+                    Ok(JobExecutionOutput {
+                        summary: Some("ok".to_owned()),
+                        proposed_mutations: Vec::new(),
+                        queued_approval_ids: Vec::new(),
+                        delivery_outcome: Some(DeliveryOutcome::Delivered),
+                    })
+                }
+            }
+        }
+
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([11; 32]))
+                .expect("store"),
+        );
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 9, 8, 0, 0).unwrap();
+        let clock = Arc::new(StepClock(std::sync::Mutex::new(t0)));
+        let executor = Arc::new(ToggleExecutor {
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let engine = SchedulerEngine::with_store_and_clock(
+            Arc::clone(&store),
+            Arc::clone(&executor) as _,
+            Arc::clone(&clock) as _,
+        );
+
+        let job = engine
+            .schedule_job(ScheduledJob::new(
+                "Hourly check",
+                TriggerSpec::Interval { every_secs: 3600 },
+                notify("ping"),
+                t0,
+            ))
+            .await
+            .expect("schedule");
+
+        let mut next_due = job.status.next_run_at.expect("initial next_run_at");
+        let expected_backoffs = [30_i64, 60, 120, 240, 480, 960, 1920, 3600, 3600];
+
+        for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
+            let attempt = (idx + 1) as u32;
+            // One second before the scheduled retry must NOT fire (no tight-looping).
+            clock.set(next_due - Duration::seconds(1));
+            assert!(
+                engine.tick().await.expect("early tick").runs_recorded.is_empty(),
+                "attempt {attempt} must not tight-loop before backoff deadline"
+            );
+
+            clock.set(next_due);
+            let report = engine.tick().await.expect("failing tick");
+            assert_eq!(report.runs_recorded.len(), 1);
+            assert_eq!(report.runs_recorded[0].outcome, JobRunOutcome::Failed);
+            assert_eq!(
+                report.runs_recorded[0].delivery_outcome,
+                Some(DeliveryOutcome::Failed)
+            );
+
+            let stored = store
+                .get_scheduled_job(job.id)
+                .await
+                .expect("get")
+                .expect("row");
+            assert_eq!(stored.status.consecutive_failures, attempt);
+            let scheduled_retry = stored.status.next_run_at.expect("backoff next_run_at");
+            assert_eq!(
+                scheduled_retry.signed_duration_since(next_due).num_seconds(),
+                *expected_secs,
+                "attempt {attempt} backoff mismatch"
+            );
+            next_due = scheduled_retry;
+        }
+
+        // Next attempt succeeds -> consecutive_failures resets to 0 and normal cadence resumes.
+        executor
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        clock.set(next_due);
+        let ok_report = engine.tick().await.expect("recover tick");
+        assert_eq!(ok_report.runs_recorded.len(), 1);
+        assert_eq!(ok_report.runs_recorded[0].outcome, JobRunOutcome::Succeeded);
+        assert_eq!(
+            ok_report.runs_recorded[0].delivery_outcome,
+            Some(DeliveryOutcome::Delivered)
+        );
+
+        let recovered = store
+            .get_scheduled_job(job.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(recovered.status.consecutive_failures, 0);
+        let normal_next = recovered.status.next_run_at.expect("normal next_run_at");
+        assert!(normal_next > next_due);
+
+        // Failing once after recovery starts back at 30s (proves reset on success).
+        executor
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        clock.set(normal_next);
+        let post_reset = engine.tick().await.expect("fail after reset");
+        assert_eq!(post_reset.runs_recorded[0].outcome, JobRunOutcome::Failed);
+        let after_reset = store
+            .get_scheduled_job(job.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(after_reset.status.consecutive_failures, 1);
+        assert_eq!(
+            after_reset
+                .status
+                .next_run_at
+                .expect("retry")
+                .signed_duration_since(normal_next)
+                .num_seconds(),
+            30
+        );
+    }
+
+    /// Issue #101b (fail-without-fix): deterministic per-job `WallClock` jitter stays within
+    /// `0..=45s`, is identical across calls/restarts, and staggers multiple 08:00 briefings.
+    #[tokio::test]
+    async fn wall_clock_jitter_is_deterministic_bounded_and_staggers_same_minute_briefings() {
+        let mut distinct = std::collections::BTreeSet::new();
+        for i in 1_u128..=200 {
+            let id = Uuid::from_u128(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let j1 = wall_clock_jitter_secs(id);
+            let j2 = wall_clock_jitter_secs(id);
+            assert_eq!(j1, j2, "jitter must be deterministic for a given UUID");
+            assert!(
+                j1 <= WALL_CLOCK_MAX_JITTER_SECS,
+                "jitter {j1} exceeds {WALL_CLOCK_MAX_JITTER_SECS}s cap"
+            );
+            distinct.insert(j1);
+        }
+        assert!(
+            distinct.len() > 20,
+            "jitter should spread across 0..=45s, got only {} distinct values",
+            distinct.len()
+        );
+
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 9, 7, 0, 0).unwrap();
+        let (engine, clock, _, store) = engine(t0);
+        let trigger = TriggerSpec::WallClock {
+            hour: 8,
+            minute: 0,
+            weekdays: Vec::new(),
+            timezone: "UTC".to_owned(),
+        };
+
+        let mut job_a = ScheduledJob::new("Morning A", trigger.clone(), notify("A"), t0);
+        job_a.id = Uuid::from_u128(1);
+        let mut job_b = ScheduledJob::new("Morning B", trigger, notify("B"), t0);
+        job_b.id = Uuid::from_u128(20);
+        assert_ne!(
+            wall_clock_jitter_secs(job_a.id),
+            wall_clock_jitter_secs(job_b.id)
+        );
+
+        let a = engine.schedule_job(job_a).await.expect("schedule a");
+        let b = engine.schedule_job(job_b).await.expect("schedule b");
+        let base_0800 = Utc.with_ymd_and_hms(2026, 12, 9, 8, 0, 0).unwrap();
+        let next_a = a.status.next_run_at.expect("next a");
+        let next_b = b.status.next_run_at.expect("next b");
+
+        assert_eq!(
+            next_a,
+            base_0800 + Duration::seconds(wall_clock_jitter_secs(a.id) as i64)
+        );
+        assert_eq!(
+            next_b,
+            base_0800 + Duration::seconds(wall_clock_jitter_secs(b.id) as i64)
+        );
+        assert_ne!(
+            next_a, next_b,
+            "two 08:00 briefings must not stampede Ollama at the exact same second"
+        );
+
+        // After firing, the next day's slot preserves the same deterministic jitter.
+        clock.set(base_0800 + Duration::seconds(WALL_CLOCK_MAX_JITTER_SECS as i64));
+        let report = engine.tick().await.expect("tick");
+        assert_eq!(report.runs_recorded.len(), 2);
+        let tomorrow = Utc.with_ymd_and_hms(2026, 12, 10, 8, 0, 0).unwrap();
+        let stored_a = store.get_scheduled_job(a.id).await.expect("get a").expect("row a");
+        let stored_b = store.get_scheduled_job(b.id).await.expect("get b").expect("row b");
+        assert_eq!(
+            stored_a.status.next_run_at,
+            Some(tomorrow + Duration::seconds(wall_clock_jitter_secs(a.id) as i64))
+        );
+        assert_eq!(
+            stored_b.status.next_run_at,
+            Some(tomorrow + Duration::seconds(wall_clock_jitter_secs(b.id) as i64))
+        );
+    }
+
+    /// Issue #101b (fail-without-fix): `delivery_outcome` is persisted cleanly on `job_runs` for
+    /// delivered, queued_approval, skipped_waiting_approval, suppressed_prefs, skipped_stale, and
+    /// failed runs.
+    #[tokio::test]
+    async fn delivery_outcome_is_persisted_for_each_scheduler_outcome() {
+        struct OutcomeExecutor {
+            outcomes: std::sync::Mutex<std::collections::VecDeque<HeartbeatResult<JobExecutionOutput>>>,
+        }
+
+        #[async_trait]
+        impl JobExecutor for OutcomeExecutor {
+            async fn execute(
+                &self,
+                _job: &ScheduledJob,
+                _ctx: &JobExecutionContext,
+            ) -> HeartbeatResult<JobExecutionOutput> {
+                self.outcomes
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .expect("outcome queued")
+            }
+        }
+
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([12; 32]))
+                .expect("store"),
+        );
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
+        let clock = Arc::new(StepClock(std::sync::Mutex::new(t0)));
+        let waiting_id = Uuid::new_v4();
+        let queued_id = Uuid::new_v4();
+        let executor = Arc::new(OutcomeExecutor {
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Ok(JobExecutionOutput {
+                    summary: Some("sent".to_owned()),
+                    proposed_mutations: Vec::new(),
+                    queued_approval_ids: Vec::new(),
+                    delivery_outcome: Some(DeliveryOutcome::Delivered),
+                }),
+                Ok(JobExecutionOutput {
+                    summary: Some("suppressed".to_owned()),
+                    proposed_mutations: Vec::new(),
+                    queued_approval_ids: Vec::new(),
+                    delivery_outcome: Some(DeliveryOutcome::SuppressedPrefs),
+                }),
+                Ok(JobExecutionOutput {
+                    summary: Some("queued".to_owned()),
+                    proposed_mutations: Vec::new(),
+                    queued_approval_ids: vec![queued_id],
+                    delivery_outcome: Some(DeliveryOutcome::QueuedApproval),
+                }),
+                Ok(JobExecutionOutput {
+                    summary: Some("waiting".to_owned()),
+                    proposed_mutations: Vec::new(),
+                    queued_approval_ids: vec![waiting_id],
+                    delivery_outcome: Some(DeliveryOutcome::SkippedWaitingApproval),
+                }),
+                Err(HeartbeatError::InvalidSchedule("boom".to_owned())),
+            ])),
+        });
+        let engine = SchedulerEngine::with_store_and_clock(
+            Arc::clone(&store),
+            Arc::clone(&executor) as _,
+            Arc::clone(&clock) as _,
+        );
+
+        let mut job = ScheduledJob::new(
+            "Audit job",
+            TriggerSpec::Interval { every_secs: 300 },
+            notify("hi"),
+            t0,
+        );
+        job.misfire_policy = MisfirePolicy::SkipIfStale {
+            max_staleness_secs: 60,
+        };
+        let job = engine.schedule_job(job).await.expect("schedule");
+
+        let expected = [
+            DeliveryOutcome::Delivered,
+            DeliveryOutcome::SuppressedPrefs,
+            DeliveryOutcome::QueuedApproval,
+            DeliveryOutcome::SkippedWaitingApproval,
+            DeliveryOutcome::Failed,
+        ];
+        for expected_delivery in expected {
+            let live = store.get_scheduled_job(job.id).await.expect("get").expect("row");
+            let due = live.status.next_run_at.expect("due");
+            clock.set(due);
+            let report = engine.tick().await.expect("tick");
+            assert_eq!(report.runs_recorded.len(), 1);
+            assert_eq!(report.runs_recorded[0].delivery_outcome, Some(expected_delivery));
+        }
+
+        // One more tick far past staleness -> skipped_stale.
+        let live = store.get_scheduled_job(job.id).await.expect("get").expect("row");
+        clock.set(live.status.next_run_at.expect("due") + Duration::hours(1));
+        let stale = engine.tick().await.expect("stale tick");
+        assert_eq!(stale.runs_recorded.len(), 1);
+        assert_eq!(
+            stale.runs_recorded[0].delivery_outcome,
+            Some(DeliveryOutcome::SkippedStale)
+        );
+
+        // Verify persistence round-trip from SQLite.
+        let persisted = store.list_job_runs(job.id, 10).await.expect("runs");
+        let got: Vec<Option<DeliveryOutcome>> = persisted
+            .into_iter()
+            .rev()
+            .map(|r| r.delivery_outcome)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some(DeliveryOutcome::Delivered),
+                Some(DeliveryOutcome::SuppressedPrefs),
+                Some(DeliveryOutcome::QueuedApproval),
+                Some(DeliveryOutcome::SkippedWaitingApproval),
+                Some(DeliveryOutcome::Failed),
+                Some(DeliveryOutcome::SkippedStale),
+            ]
+        );
     }
 }

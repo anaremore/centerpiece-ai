@@ -642,7 +642,7 @@ struct ActionGuard {
 struct LocalRetry {
     local: LocalProviderConfig,
     local_http: reqwest::Client,
-    gpu: LocalGate,
+    gpu: LocalGpuGate,
     prepared: PreparedRequest,
     support: EffortSupport,
     attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
@@ -1289,6 +1289,7 @@ pub struct ModelRouter {
     cooldown_store: Option<Arc<dyn CooldownStore>>,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
+    active_foreground_turns: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
     thread_locks: Arc<std::sync::Mutex<HashMap<Uuid, Weak<Mutex<()>>>>>,
     /// Coarse facts about the running OS for Zone 1. Set by the daemon.
@@ -1375,6 +1376,7 @@ impl ModelRouter {
             cooldown_store: None,
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
+            active_foreground_turns: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             topology: std::sync::RwLock::new(OsTopology::default()),
@@ -2785,10 +2787,32 @@ impl ModelRouter {
         .with_action_breadcrumbs(&req.action_breadcrumbs))
     }
 
-    fn local_gate(&self) -> LocalGate {
-        LocalGate {
+    /// Reserves the local GPU admission queue for the full lifetime of an interactive foreground
+    /// chat turn across multi-round tool calls (Issue #101b).
+    ///
+    /// While any `ForegroundTurnGuard` is alive, new `LocalPriority::Background` GPU acquisitions
+    /// wait until all foreground turns finish (or are cancelled/dropped). Interactive turns never
+    /// deadlock against `ForegroundTurnGuard` or each other, and an already-running background
+    /// inference finishes cleanly without being aborted.
+    pub fn begin_foreground_turn(&self) -> ForegroundTurnGuard {
+        self.active_foreground_turns.fetch_add(1, Ordering::SeqCst);
+        ForegroundTurnGuard {
+            active_foreground_turns: Arc::clone(&self.active_foreground_turns),
+            notify: Arc::clone(&self.interactive_notify),
+        }
+    }
+
+    /// Number of active foreground turns currently holding a [`ForegroundTurnGuard`].
+    #[must_use]
+    pub fn active_foreground_turns(&self) -> usize {
+        self.active_foreground_turns.load(Ordering::SeqCst)
+    }
+
+    fn local_gate(&self) -> LocalGpuGate {
+        LocalGpuGate {
             semaphore: Arc::clone(&self.local_semaphore),
             waiters: Arc::clone(&self.interactive_waiters),
+            active_foreground_turns: Arc::clone(&self.active_foreground_turns),
             notify: Arc::clone(&self.interactive_notify),
         }
     }
@@ -2867,15 +2891,52 @@ impl ModelRouter {
     }
 }
 
-/// The local GPU's admission: the semaphore and the interactive-first queue.
-#[derive(Clone)]
-struct LocalGate {
-    semaphore: Arc<Semaphore>,
-    waiters: Arc<AtomicUsize>,
+/// RAII reservation held for the full lifetime of an interactive foreground chat turn
+/// (Issue #101b).
+///
+/// Cancel-safe: dropping the guard immediately decrements `active_foreground_turns` and wakes
+/// waiting `LocalPriority::Background` tasks once the count reaches zero.
+#[must_use = "dropping ForegroundTurnGuard immediately releases the foreground GPU reservation"]
+pub struct ForegroundTurnGuard {
+    active_foreground_turns: Arc<AtomicUsize>,
     notify: Arc<Notify>,
 }
 
-impl LocalGate {
+impl fmt::Debug for ForegroundTurnGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForegroundTurnGuard")
+            .field(
+                "active_foreground_turns",
+                &self.active_foreground_turns.load(Ordering::SeqCst),
+            )
+            .finish()
+    }
+}
+
+impl Drop for ForegroundTurnGuard {
+    fn drop(&mut self) {
+        if self.active_foreground_turns.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// The local GPU's admission: the semaphore, the interactive-first waiter count, and the
+/// turn-scoped foreground reservation count (Issue #101b).
+#[derive(Clone)]
+struct LocalGpuGate {
+    semaphore: Arc<Semaphore>,
+    waiters: Arc<AtomicUsize>,
+    active_foreground_turns: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl LocalGpuGate {
+    fn background_blocked(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) > 0
+            || self.active_foreground_turns.load(Ordering::SeqCst) > 0
+    }
+
     async fn acquire(&self, priority: LocalPriority) -> RouterResult<OwnedSemaphorePermit> {
         match priority {
             LocalPriority::Interactive => {
@@ -2906,7 +2967,9 @@ impl LocalGate {
             LocalPriority::Background => loop {
                 loop {
                     let notified = self.notify.notified();
-                    if self.waiters.load(Ordering::SeqCst) == 0 {
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !self.background_blocked() {
                         break;
                     }
                     notified.await;
@@ -2917,10 +2980,10 @@ impl LocalGate {
                     .map_err(|_| {
                         RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
                     })?;
-                if self.waiters.load(Ordering::SeqCst) == 0 {
+                if !self.background_blocked() {
                     return Ok(permit);
                 }
-                // Yield the permit to waiting interactive chat turns.
+                // Yield the permit to waiting interactive chat turns or active foreground turns.
                 drop(permit);
                 tokio::task::yield_now().await;
             },
@@ -2934,7 +2997,7 @@ struct LocalFallback {
     local: LocalProviderConfig,
     local_http: reqwest::Client,
     models_http: reqwest::Client,
-    gpu: LocalGate,
+    gpu: LocalGpuGate,
     model_caps: Arc<ModelCapabilities>,
     req: RouteRequest,
     history: Vec<ChatMessage>,
@@ -3102,5 +3165,203 @@ mod web_search_gate_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod foreground_gpu_reservation_tests {
+    use super::*;
+
+    fn test_gate(concurrency: usize) -> (LocalGpuGate, Arc<AtomicUsize>, Arc<Notify>) {
+        let active = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let gate = LocalGpuGate {
+            semaphore: Arc::new(Semaphore::new(concurrency)),
+            waiters: Arc::new(AtomicUsize::new(0)),
+            active_foreground_turns: Arc::clone(&active),
+            notify: Arc::clone(&notify),
+        };
+        (gate, active, notify)
+    }
+
+    fn begin_guard(active: &Arc<AtomicUsize>, notify: &Arc<Notify>) -> ForegroundTurnGuard {
+        active.fetch_add(1, Ordering::SeqCst);
+        ForegroundTurnGuard {
+            active_foreground_turns: Arc::clone(active),
+            notify: Arc::clone(notify),
+        }
+    }
+
+    /// Issue #101b (fail-without-fix): while `ForegroundTurnGuard` is held across two
+    /// `Interactive` rounds (e.g. tool call between round 1 and round 2), a `Background` acquire
+    /// MUST block even when the GPU semaphore permit is free, and MUST unblock immediately when
+    /// `ForegroundTurnGuard` drops. Neither interactive round may deadlock against the guard.
+    #[tokio::test]
+    async fn background_blocks_across_foreground_rounds_and_unblocks_on_drop() {
+        let (gate, active, notify) = test_gate(1);
+        let fg_guard = begin_guard(&active, &notify);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        // Round 1: interactive acquires and releases the GPU permit (now running MCP tools).
+        let round1 = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.acquire(LocalPriority::Interactive),
+        )
+        .await
+        .expect("round 1 interactive must not deadlock against ForegroundTurnGuard")
+        .expect("round 1 permit");
+        drop(round1);
+
+        // Semaphore is now free, but ForegroundTurnGuard is still held: Background MUST wait.
+        let bg_gate = gate.clone();
+        let bg_acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bg_flag = Arc::clone(&bg_acquired);
+        let bg_task = tokio::spawn(async move {
+            let permit = bg_gate
+                .acquire(LocalPriority::Background)
+                .await
+                .expect("bg permit");
+            bg_flag.store(true, Ordering::SeqCst);
+            permit
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !bg_acquired.load(Ordering::SeqCst),
+            "Background MUST NOT acquire the GPU while ForegroundTurnGuard is held between tool rounds"
+        );
+
+        // Round 2: interactive acquires immediately despite Background waiting.
+        let round2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.acquire(LocalPriority::Interactive),
+        )
+        .await
+        .expect("round 2 interactive must not deadlock")
+        .expect("round 2 permit");
+        assert!(!bg_acquired.load(Ordering::SeqCst));
+        drop(round2);
+
+        // Still held: Background still waits.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !bg_acquired.load(Ordering::SeqCst),
+            "Background MUST wait until ForegroundTurnGuard is dropped"
+        );
+
+        // Drop ForegroundTurnGuard -> Background unblocks immediately.
+        drop(fg_guard);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        let bg_permit = tokio::time::timeout(Duration::from_secs(1), bg_task)
+            .await
+            .expect("Background must unblock immediately on ForegroundTurnGuard drop")
+            .expect("bg join");
+        assert!(bg_acquired.load(Ordering::SeqCst));
+        drop(bg_permit);
+    }
+
+    /// Issue #101b: nested/concurrent foreground guards never deadlock interactive turns, and
+    /// aborting (cancelling) a task holding a `ForegroundTurnGuard` releases the reservation so
+    /// waiting background work unblocks cleanly.
+    #[tokio::test]
+    async fn cancelled_foreground_task_and_nested_guards_release_background_cleanly() {
+        let (gate, active, notify) = test_gate(1);
+        let guard_a = begin_guard(&active, &notify);
+
+        let started = Arc::new(Notify::new());
+        let started_child = Arc::clone(&started);
+        let active_child = Arc::clone(&active);
+        let notify_child = Arc::clone(&notify);
+        let cancellable_turn = tokio::spawn(async move {
+            let _guard_b = begin_guard(&active_child, &notify_child);
+            started_child.notify_one();
+            std::future::pending::<()>().await;
+        });
+        started.notified().await;
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+
+        let bg_gate = gate.clone();
+        let bg_task = tokio::spawn(async move {
+            bg_gate
+                .acquire(LocalPriority::Background)
+                .await
+                .expect("bg permit")
+        });
+
+        // Drop first guard: second guard is still active (count == 1), so background stays blocked.
+        drop(guard_a);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !bg_task.is_finished(),
+            "Background must wait while another foreground guard is still alive"
+        );
+
+        // Abort the second foreground task (simulating chat cancel / thread delete).
+        cancellable_turn.abort();
+        let _ = cancellable_turn.await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        let bg_permit = tokio::time::timeout(Duration::from_secs(1), bg_task)
+            .await
+            .expect("Background must unblock after foreground task cancellation")
+            .expect("bg join");
+        drop(bg_permit);
+    }
+
+    /// Issue #101b: an already-running background job holding a GPU permit is never killed when a
+    /// foreground turn begins; it finishes cleanly, interactive runs next, and any NEW background
+    /// job waits until the foreground turn completes.
+    #[tokio::test]
+    async fn running_background_finishes_cleanly_while_new_background_waits() {
+        let (gate, active, notify) = test_gate(1);
+        // Existing background inference already holds the single GPU permit.
+        let running_bg = gate
+            .acquire(LocalPriority::Background)
+            .await
+            .expect("initial bg permit");
+
+        // Foreground turn begins and asks for interactive GPU access.
+        let fg_guard = begin_guard(&active, &notify);
+        let fg_gate = gate.clone();
+        let fg_task = tokio::spawn(async move {
+            fg_gate
+                .acquire(LocalPriority::Interactive)
+                .await
+                .expect("interactive permit")
+        });
+
+        // A second background job arrives while foreground is active.
+        let bg2_gate = gate.clone();
+        let bg2_task = tokio::spawn(async move {
+            bg2_gate
+                .acquire(LocalPriority::Background)
+                .await
+                .expect("bg2 permit")
+        });
+
+        // Running background finishes cleanly and drops its permit.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(running_bg);
+
+        // Interactive gets the GPU permit next; second background stays blocked.
+        let fg_permit = tokio::time::timeout(Duration::from_secs(1), fg_task)
+            .await
+            .expect("interactive gets permit once running bg finishes")
+            .expect("fg join");
+        drop(fg_permit);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !bg2_task.is_finished(),
+            "new background job must still wait while ForegroundTurnGuard is held"
+        );
+
+        drop(fg_guard);
+        let bg2_permit = tokio::time::timeout(Duration::from_secs(1), bg2_task)
+            .await
+            .expect("bg2 unblocks once foreground turn finishes")
+            .expect("bg2 join");
+        drop(bg2_permit);
     }
 }

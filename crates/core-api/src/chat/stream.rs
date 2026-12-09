@@ -4,8 +4,9 @@
 use axum::response::sse::Event;
 use chrono::{DateTime, Utc};
 use core_router::{
-    BackendSwitch, CliFailureKind, CloudProfileHealth, ProfileState, RouteRequest, RoutedStream,
-    RouterError, RoutingDecision, StreamChunk, ToolCallDelta, TurnStatus, TurnStatusSink,
+    BackendSwitch, CliFailureKind, CloudProfileHealth, ForegroundTurnGuard, ProfileState,
+    RouteRequest, RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta,
+    TurnStatus, TurnStatusSink,
 };
 use core_types::{HydratedCard, CARD_SCHEMA};
 use serde::Serialize;
@@ -44,10 +45,18 @@ pub(super) fn error_event(code: &str, message: impl Into<String>) -> Event {
     event("error", json!({ "code": code, "message": message.into() }))
 }
 
+/// Guards held for the full lifetime of an interactive cancellable chat turn:
+/// `active` tracks cancellation/deletion per thread; `foreground` reserves the local GPU queue
+/// across multi-round tool calls (Issue #101b).
+pub(super) struct TurnGuards {
+    pub(super) active: TurnGuard,
+    pub(super) foreground: ForegroundTurnGuard,
+}
+
 /// Runs [`run_turn`] until it ends or its thread is deleted. A deleted thread drops the turn at
 /// its next await (the model request with it) and ends the stream with `thread_deleted`.
 pub(super) async fn run_cancellable_turn(
-    guard: TurnGuard,
+    guards: TurnGuards,
     state: AppState,
     request: RouteRequest,
     asked: Asked,
@@ -56,11 +65,13 @@ pub(super) async fn run_cancellable_turn(
     events: mpsc::Sender<Event>,
 ) {
     let thread_id = request.thread_id;
+    let TurnGuards { active, foreground } = guards;
     // Issue #39a: every web image cached during the turn belongs to its thread from the start,
     // so a delete that races a search cannot leave one behind.
     let turn = crate::web_images::in_turn_of(
         thread_id,
         run_turn(
+            foreground,
             state,
             request,
             asked,
@@ -69,10 +80,11 @@ pub(super) async fn run_cancellable_turn(
             events.clone(),
         ),
     );
-    run_cancellable(guard, events, turn).await;
+    run_cancellable(active, events, turn).await;
 }
 
 async fn run_turn(
+    foreground_guard: ForegroundTurnGuard,
     state: AppState,
     request: RouteRequest,
     asked: Asked,
@@ -80,6 +92,8 @@ async fn run_turn(
     profile_update: Option<RevisionView>,
     events: mpsc::Sender<Event>,
 ) {
+    // Issue #101b: kept alive across all rounds and tool calls; dropped on completion or cancel.
+    let _foreground_guard = foreground_guard;
     // A quiet inline confirmation with `[Undo]`, before the answer starts.
     if let Some(update) = profile_update {
         let _ = events.send(event("profile_updated", update)).await;

@@ -849,6 +849,10 @@ pub struct JobStatus {
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_outcome: Option<String>,
+    /// Number of consecutive failed runs since the last success (Issue #101b).
+    /// Used to compute bounded exponential backoff (`30s * 2^(failures - 1)`, cap `3600s`).
+    #[serde(default)]
+    pub consecutive_failures: u32,
 }
 
 impl Default for JobStatus {
@@ -858,6 +862,7 @@ impl Default for JobStatus {
             next_run_at: None,
             last_run_at: None,
             last_outcome: None,
+            consecutive_failures: 0,
         }
     }
 }
@@ -872,6 +877,7 @@ impl fmt::Debug for JobStatus {
                 "last_outcome",
                 &self.last_outcome.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("consecutive_failures", &self.consecutive_failures)
             .finish()
     }
 }
@@ -1020,6 +1026,61 @@ impl FromStr for JobRunOutcome {
     }
 }
 
+/// Concise zero-PII delivery outcome of a scheduled `JobRun` (Issue #101b).
+///
+/// Closed enum so audit logs and plaintext SQLite metadata can never carry user text,
+/// prompts, tool arguments, or error details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    Delivered,
+    QueuedApproval,
+    SkippedWaitingApproval,
+    SuppressedPrefs,
+    SkippedStale,
+    Failed,
+}
+
+impl DeliveryOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::QueuedApproval => "queued_approval",
+            Self::SkippedWaitingApproval => "skipped_waiting_approval",
+            Self::SuppressedPrefs => "suppressed_prefs",
+            Self::SkippedStale => "skipped_stale",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for DeliveryOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown delivery outcome: {0}")]
+pub struct ParseDeliveryOutcomeError(pub String);
+
+impl FromStr for DeliveryOutcome {
+    type Err = ParseDeliveryOutcomeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "delivered" => Ok(Self::Delivered),
+            "queued_approval" => Ok(Self::QueuedApproval),
+            "skipped_waiting_approval" => Ok(Self::SkippedWaitingApproval),
+            "suppressed_prefs" => Ok(Self::SuppressedPrefs),
+            "skipped_stale" => Ok(Self::SkippedStale),
+            "failed" => Ok(Self::Failed),
+            other => Err(ParseDeliveryOutcomeError(other.to_owned())),
+        }
+    }
+}
+
 /// Execution history record for a single scheduled job slot.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRun {
@@ -1033,6 +1094,9 @@ pub struct JobRun {
     pub error: Option<String>,
     #[serde(default)]
     pub approval_ids: Vec<Uuid>,
+    /// Concise zero-PII delivery outcome (Issue #101b). Backwards-compatible default (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<DeliveryOutcome>,
 }
 
 impl fmt::Debug for JobRun {
@@ -1047,6 +1111,7 @@ impl fmt::Debug for JobRun {
             .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
             .field("error", &self.error.as_ref().map(|_| "[REDACTED]"))
             .field("approval_ids", &self.approval_ids)
+            .field("delivery_outcome", &self.delivery_outcome)
             .finish()
     }
 }
@@ -1224,6 +1289,7 @@ mod tests {
             summary: Some(sentinel.to_owned()),
             error: Some(sentinel.to_owned()),
             approval_ids: vec![],
+            delivery_outcome: Some(DeliveryOutcome::Failed),
         };
         let run_dbg = format!("{run:?}");
         assert!(!run_dbg.contains(sentinel));
@@ -1251,5 +1317,41 @@ mod tests {
             assert_eq!(tagged["kind"], action.kind());
         }
         assert_eq!(job.created_trust, TrustTaint::UntrustedExternal, "fails closed");
+    }
+
+    /// Issue #101b: `DeliveryOutcome` serializes to exact zero-PII snake_case labels and legacy
+    /// `JobRun`/`JobStatus` JSON without the new fields deserializes with backwards-compatible defaults.
+    #[test]
+    fn delivery_outcome_and_job_status_serde_are_backwards_compatible() {
+        for (variant, wire) in [
+            (DeliveryOutcome::Delivered, "delivered"),
+            (DeliveryOutcome::QueuedApproval, "queued_approval"),
+            (DeliveryOutcome::SkippedWaitingApproval, "skipped_waiting_approval"),
+            (DeliveryOutcome::SuppressedPrefs, "suppressed_prefs"),
+            (DeliveryOutcome::SkippedStale, "skipped_stale"),
+            (DeliveryOutcome::Failed, "failed"),
+        ] {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(wire.parse::<DeliveryOutcome>().expect("parse"), variant);
+            let encoded = serde_json::to_string(&variant).expect("serialize");
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: DeliveryOutcome = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded, variant);
+        }
+
+        let legacy_status: JobStatus =
+            serde_json::from_str(r#"{"enabled":true,"next_run_at":null,"last_run_at":null,"last_outcome":null}"#)
+                .expect("legacy status");
+        assert_eq!(legacy_status.consecutive_failures, 0);
+
+        let now = Utc::now().to_rfc3339();
+        let legacy_run_json = format!(
+            r#"{{"id":"{}","job_id":"{}","scheduled_for":"{now}","started_at":"{now}","finished_at":"{now}","outcome":"succeeded","summary":null,"error":null}}"#,
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        let legacy_run: JobRun = serde_json::from_str(&legacy_run_json).expect("legacy run");
+        assert_eq!(legacy_run.delivery_outcome, None);
+        assert!(legacy_run.approval_ids.is_empty());
     }
 }

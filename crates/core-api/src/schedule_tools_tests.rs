@@ -1133,3 +1133,192 @@ async fn resuming_respects_the_active_schedule_cap() {
     let stored = daemon.store.get_scheduled_job(paused.id).await.expect("get").expect("job");
     assert!(!stored.status.enabled);
 }
+
+/// Issue #101b (fail-without-fix): `JobRunner` records concise zero-PII `delivery_outcome`
+/// (`delivered`, `suppressed_prefs`, `queued_approval`, `skipped_waiting_approval`) on persisted
+/// `job_runs` and `run_now` audit metadata.
+#[tokio::test]
+async fn delivery_outcome_records_suppressed_prefs_delivered_queued_and_waiting_approval() {
+    use core_types::DeliveryOutcome;
+
+    let daemon = TestDaemon::start().await;
+    let _lights = add_lights(&daemon).await;
+
+    // 1. Mutating InvokeTool -> first run queues approval, second run while pending skips waiting.
+    let mut tool_job = ScheduledJob::new(
+        "Hourly dim",
+        TriggerSpec::Interval { every_secs: 3600 },
+        dim_lights(),
+        Utc::now(),
+    );
+    tool_job.created_trust = TrustTaint::UntrustedExternal;
+    tool_job.status.next_run_at = Some(Utc::now() - Duration::seconds(1));
+    daemon.store.upsert_scheduled_job(&tool_job).await.expect("job");
+
+    let first = daemon.state.scheduler().tick().await.expect("tick 1");
+    assert_eq!(first.runs_recorded.len(), 1);
+    assert_eq!(
+        first.runs_recorded[0].delivery_outcome,
+        Some(DeliveryOutcome::QueuedApproval)
+    );
+
+    make_due(&daemon, tool_job.id).await;
+    let second = daemon.state.scheduler().tick().await.expect("tick 2");
+    assert_eq!(second.runs_recorded.len(), 1);
+    assert_eq!(
+        second.runs_recorded[0].delivery_outcome,
+        Some(DeliveryOutcome::SkippedWaitingApproval)
+    );
+
+    // 2. Notify with notifications disabled in prefs -> suppressed_prefs; re-enabled -> delivered.
+    let (status, body) = daemon
+        .call(Method::PUT, "notifications/prefs", Some(json!({ "enabled": false })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let notify_job = due(
+        &daemon,
+        JobAction::Notify {
+            message: "Stand up".to_owned(),
+            task_id: None,
+        },
+        TrustTaint::TrustedUser,
+    )
+    .await;
+    let suppressed = daemon.state.scheduler().tick().await.expect("suppressed tick");
+    assert_eq!(suppressed.runs_recorded.len(), 1);
+    assert_eq!(
+        suppressed.runs_recorded[0].delivery_outcome,
+        Some(DeliveryOutcome::SuppressedPrefs)
+    );
+
+    let (status, body) = daemon
+        .call(Method::PUT, "notifications/prefs", Some(json!({ "enabled": true })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (run, _) = daemon.state.jobs.run_now(&notify_job).await.expect("run_now");
+    assert_eq!(run.delivery_outcome, Some(DeliveryOutcome::Delivered));
+}
+
+/// Issue #101b (fail-without-fix): a `RunPrompt` job automatically reaps untouched scheduled
+/// briefing threads beyond the newest `14` per job, while strictly keeping any thread where the
+/// user sent a follow-up message.
+#[tokio::test]
+async fn run_prompt_auto_reaps_untouched_threads_beyond_14_and_keeps_user_replied_threads() {
+    use std::collections::BTreeSet;
+    use core_types::{ChatMessage, ChatRole, ChatThread};
+
+    let daemon = TestDaemon::with_policy(open_default()).await;
+    let base = Utc::now() - Duration::days(20);
+    let mut job = ScheduledJob::new(
+        "Morning report",
+        TriggerSpec::Interval { every_secs: 86_400 },
+        JobAction::RunPrompt {
+            prompt: "Summarize today's focus".to_owned(),
+            domains: vec![DomainTag::Tasks],
+        },
+        base,
+    );
+    job.created_trust = TrustTaint::TrustedUser;
+    daemon.store.upsert_scheduled_job(&job).await.expect("job");
+
+    // Seed 15 prior scheduled threads for this job (t[0] oldest .. t[14] newest).
+    let mut seeded = Vec::new();
+    for day in 0..15_i64 {
+        let at = base + Duration::days(day);
+        let thread = ChatThread {
+            id: Uuid::new_v4(),
+            title: job.name.clone(),
+            taint_domains: BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: true,
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        daemon
+            .store
+            .create_scheduled_thread(&thread, job.id)
+            .await
+            .expect("create scheduled thread");
+        daemon
+            .store
+            .append_message(&ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id: thread.id,
+                role: ChatRole::User,
+                content: "Summarize today's focus".to_owned(),
+                domains: BTreeSet::from([DomainTag::Tasks]),
+                trust: TrustTaint::TrustedUser,
+                model_used: None,
+                created_at: at,
+                cards: Vec::new(),
+                pinned_local: true,
+            })
+            .await
+            .expect("prompt msg");
+        daemon
+            .store
+            .append_message(&ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id: thread.id,
+                role: ChatRole::Assistant,
+                content: "Daily report".to_owned(),
+                domains: BTreeSet::from([DomainTag::Tasks]),
+                trust: TrustTaint::TrustedUser,
+                model_used: Some("local".to_owned()),
+                created_at: at + Duration::seconds(1),
+                cards: Vec::new(),
+                pinned_local: true,
+            })
+            .await
+            .expect("reply msg");
+        seeded.push(thread.id);
+    }
+
+    // User replied to the oldest seeded briefing thread (seeded[0]) -> MUST NEVER be reaped.
+    daemon
+        .store
+        .append_message(&ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id: seeded[0],
+            role: ChatRole::User,
+            content: "Can you expand on item 2?".to_owned(),
+            domains: BTreeSet::from([DomainTag::Tasks]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: base + Duration::days(16),
+            cards: Vec::new(),
+            pinned_local: true,
+        })
+        .await
+        .expect("follow-up");
+
+    // Firing RunPrompt creates thread #16 (newest) and triggers auto-reap (keep N = 14).
+    // Beyond newest 14 (seeded[2..15] + new thread):
+    // - seeded[1] is untouched -> REAPED
+    // - seeded[0] has user follow-up -> KEPT
+    let (run, new_thread_id) = daemon.state.jobs.run_now(&job).await.expect("run_now");
+    assert_eq!(run.outcome, JobRunOutcome::Succeeded);
+    assert_eq!(
+        run.delivery_outcome,
+        Some(core_types::DeliveryOutcome::Delivered)
+    );
+    let new_tid = new_thread_id.expect("new thread created");
+    assert!(daemon.store.get_thread(new_tid).await.expect("get").is_some());
+    assert!(
+        daemon.store.get_thread(seeded[0]).await.expect("get").is_some(),
+        "user-replied scheduled thread must NEVER be deleted by auto-reaper"
+    );
+    assert!(
+        daemon.store.get_thread(seeded[1]).await.expect("get").is_none(),
+        "untouched scheduled thread beyond newest 14 must be reaped"
+    );
+    for (idx, &tid) in seeded.iter().enumerate().skip(2) {
+        assert!(
+            daemon.store.get_thread(tid).await.expect("get").is_some(),
+            "newest 14 thread seeded[{idx}] must be kept"
+        );
+    }
+}

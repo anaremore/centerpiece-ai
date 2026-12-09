@@ -1421,6 +1421,7 @@ async fn scheduled_jobs_crud_due_queries_and_at_rest_encryption() {
         summary: Some(summary_sentinel.to_owned()),
         error: Some(error_sentinel.to_owned()),
         approval_ids: vec![approval_id],
+        delivery_outcome: Some(core_types::DeliveryOutcome::Failed),
     };
     store.record_job_run(&run).await.expect("record run");
 

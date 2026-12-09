@@ -53,12 +53,12 @@ pub use lifecycle::{
 pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};
 pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};
 pub use models::{
-    DevicePlatform, DeviceRole, UnknownName,
     ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread,
-    HealthMetric, InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction,
-    MemoryEntry, MisfirePolicy, PairedDevice, ParseJobRunOutcomeError, PendingApproval,
-    ProactiveInsight, RawCapture, ScheduledJob, TaskItem, TaskStatus, TriggerSpec,
-    MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
+    DeliveryOutcome, DevicePlatform, DeviceRole, HealthMetric, InsightSeverity, JobAction, JobRun,
+    JobRunOutcome, JobStatus, LedgerTransaction, MemoryEntry, MisfirePolicy, PairedDevice,
+    ParseDeliveryOutcomeError, ParseJobRunOutcomeError, PendingApproval, ProactiveInsight,
+    RawCapture, ScheduledJob, TaskItem, TaskStatus, TriggerSpec, UnknownName, MAX_SCHEDULER_YEAR,
+    MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,

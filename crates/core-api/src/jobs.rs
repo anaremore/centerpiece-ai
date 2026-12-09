@@ -55,9 +55,9 @@ use core_store::{
     ScheduledJobStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
 use core_types::{
-    classify_prompt, ApprovalStatus, ChatThread, DomainTag, InsightSeverity, JobAction, JobRun,
-    JobRunOutcome, PendingApproval, ProactiveInsight, ScheduledJob, TaintedContext, TaskStatus,
-    TrustTaint,
+    classify_prompt, ApprovalStatus, ChatThread, DeliveryOutcome, DomainTag, InsightSeverity,
+    JobAction, JobRun, JobRunOutcome, PendingApproval, ProactiveInsight, ScheduledJob,
+    TaintedContext, TaskStatus, TrustTaint,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -82,6 +82,9 @@ const RUN_NOW_APPROVAL_TTL_SECS: u64 = 3600;
 /// How long a schedule's "briefing ready" announcement holds off another one. Its fingerprint
 /// also carries the day, so this only keeps a second run on the same day quiet.
 const BRIEFING_READY_COOLDOWN_HOURS: i64 = 24;
+/// Issue #101b: number of newest scheduled briefing threads kept per `RunPrompt` job before
+/// untouched older threads are reaped. Threads with a user follow-up are never deleted.
+pub const SCHEDULED_THREAD_RETENTION_LIMIT: usize = 14;
 
 /// Carries out job actions. Nobody is watching, so it never changes anything through a tool. It
 /// proposes such calls, and the scheduler puts them into the approval queue.
@@ -126,11 +129,16 @@ struct Executed {
 
 impl Executed {
     fn summary(summary: impl Into<String>) -> Self {
+        Self::with_delivery(summary, Some(DeliveryOutcome::Delivered))
+    }
+
+    fn with_delivery(summary: impl Into<String>, delivery_outcome: Option<DeliveryOutcome>) -> Self {
         Self {
             output: JobExecutionOutput {
                 summary: Some(summary.into()),
                 proposed_mutations: Vec::new(),
                 queued_approval_ids: Vec::new(),
+                delivery_outcome,
             },
             thread_id: None,
         }
@@ -169,6 +177,19 @@ impl JobRunner {
     ) -> HeartbeatResult<Executed> {
         let executed = self.execute_action(job, ctx).await?;
         if executed.thread_id.is_some() {
+            if matches!(job.action, JobAction::RunPrompt { .. }) {
+                if let Err(err) = self
+                    .store
+                    .reap_scheduled_threads(job.id, SCHEDULED_THREAD_RETENTION_LIMIT)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        job_id = %job.id,
+                        "old untouched scheduled threads could not be reaped"
+                    );
+                }
+            }
             if let Err(err) =
                 announce_briefing(&*self.store, self.push.as_deref(), job, ctx.started_at).await
             {
@@ -314,11 +335,20 @@ impl JobRunner {
             task_id,
         };
         self.store.insert_insight(&insight).await?;
-        if owners {
+        let prefs_disabled = matches!(
+            crate::notifications::load_prefs(&self.store).await,
+            Ok(prefs) if !prefs.enabled
+        );
+        if owners && !prefs_disabled {
             self.push_metadata_only(&insight, REMINDER_PUSH_TITLE, REMINDER_PUSH_BODY)
                 .await;
         }
-        Ok(Executed::summary("Reminder sent"))
+        let delivery = if prefs_disabled {
+            DeliveryOutcome::SuppressedPrefs
+        } else {
+            DeliveryOutcome::Delivered
+        };
+        Ok(Executed::with_delivery("Reminder sent", Some(delivery)))
     }
 
     /// Issue #101: a saved prompt, answered strictly on this device. Nothing of it can reach a
@@ -360,7 +390,7 @@ impl JobRunner {
         );
         request.retrieved_memories = context;
         request.verified_cards = self.briefing_cards(prompt, &domains).await?;
-        self.store.create_thread(&thread).await?;
+        self.store.create_scheduled_thread(&thread, job.id).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;
         request.max_tokens = Some(MAX_TOKENS);
@@ -407,6 +437,7 @@ impl JobRunner {
                     )),
                     proposed_mutations: Vec::new(),
                     queued_approval_ids: vec![waiting],
+                    delivery_outcome: Some(DeliveryOutcome::SkippedWaitingApproval),
                 },
                 thread_id: None,
             });
@@ -433,6 +464,7 @@ impl JobRunner {
                         summary: Some(format!("{server_id}__{tool_name} is waiting for approval")),
                         proposed_mutations: Vec::new(),
                         queued_approval_ids: vec![approval_id],
+                        delivery_outcome: Some(DeliveryOutcome::QueuedApproval),
                     },
                     thread_id: None,
                 })
@@ -539,6 +571,7 @@ impl JobRunner {
             summary: None,
             error: None,
             approval_ids: Vec::new(),
+            delivery_outcome: None,
         };
         let mut thread_id = None;
         match result {
@@ -571,23 +604,49 @@ impl JobRunner {
                 }
                 if !run.approval_ids.is_empty() {
                     run.outcome = JobRunOutcome::ApprovalQueued;
+                    run.delivery_outcome = Some(
+                        executed
+                            .output
+                            .delivery_outcome
+                            .unwrap_or(DeliveryOutcome::QueuedApproval),
+                    );
+                } else {
+                    run.delivery_outcome = Some(
+                        executed
+                            .output
+                            .delivery_outcome
+                            .unwrap_or(DeliveryOutcome::Delivered),
+                    );
                 }
             }
             Ok(Err(err)) => {
                 run.outcome = JobRunOutcome::Failed;
                 run.error = Some(err.to_string());
+                run.delivery_outcome = Some(DeliveryOutcome::Failed);
             }
             Err(_) => {
                 run.outcome = JobRunOutcome::Failed;
                 run.error = Some(format!(
                     "scheduled job executor timed out after {DEFAULT_RUN_TIMEOUT_SECS}s"
                 ));
+                run.delivery_outcome = Some(DeliveryOutcome::Failed);
             }
         }
+        let consecutive_failures = if run.outcome == JobRunOutcome::Failed {
+            None
+        } else {
+            Some(0)
+        };
         // A job deleted while it ran gets no run: its runs went with it.
         if self
             .store
-            .record_scheduled_job_outcome(job.id, finished_at, run.outcome.as_str(), finished_at)
+            .record_scheduled_job_outcome(
+                job.id,
+                finished_at,
+                run.outcome.as_str(),
+                consecutive_failures,
+                finished_at,
+            )
             .await?
         {
             self.store.record_job_run(&run).await?;
@@ -833,12 +892,18 @@ impl JobRunner {
             answer.push('\n');
             answer.push_str(&more);
         }
+        let delivery_outcome = if proposed_mutations.is_empty() {
+            DeliveryOutcome::Delivered
+        } else {
+            DeliveryOutcome::QueuedApproval
+        };
         let summary: String = answer.trim().chars().take(MAX_SUMMARY_CHARS).collect();
         Ok(Executed {
             output: JobExecutionOutput {
                 summary: (!summary.is_empty()).then_some(summary),
                 proposed_mutations,
                 queued_approval_ids: Vec::new(),
+                delivery_outcome: Some(delivery_outcome),
             },
             thread_id: stored.then_some(request.thread_id),
         })
@@ -987,6 +1052,7 @@ pub async fn run_now(
             "schedule_id": id,
             "run_id": run.id,
             "run_outcome": run.outcome.as_str(),
+            "delivery_outcome": run.delivery_outcome,
         });
         let event = audit_event(actor, "schedule", "run_now", detail);
         state.store.append_audit_event(&event).await?;

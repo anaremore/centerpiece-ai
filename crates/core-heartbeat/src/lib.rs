@@ -55,11 +55,13 @@ pub use rules::{
     SPENDING_ANOMALY_RULE_ID,
 };
 pub use scheduler::{
-    advance_next_run_after, compute_initial_next_run, next_wall_clock_after,
-    validate_job_policy, validate_misfire_policy, validate_timestamp, validate_trigger,
-    JobExecutionContext,
+    advance_next_run_after, advance_next_run_after_for_job, compute_initial_next_run,
+    compute_initial_next_run_for_job, error_backoff_secs, next_wall_clock_after,
+    next_wall_clock_after_with_jitter, validate_job_policy, validate_misfire_policy,
+    validate_timestamp, validate_trigger, wall_clock_jitter_secs, JobExecutionContext,
     JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine, SchedulerTickReport,
-    DEFAULT_RUN_TIMEOUT_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
+    DEFAULT_RUN_TIMEOUT_SECS, INITIAL_ERROR_BACKOFF_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
+    MAX_ERROR_BACKOFF_SECS, WALL_CLOCK_MAX_JITTER_SECS,
 };
 pub use thread_distill::{
     deterministic_digest, is_thread_digest, strictest_domain, thread_digest_id,
