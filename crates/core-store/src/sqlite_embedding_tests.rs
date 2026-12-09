@@ -417,6 +417,11 @@ async fn migration_11_wipes_legacy_plaintext_embeddings_on_disk() {
     let plain = le_bytes(&marker_vector());
     {
         let conn = rusqlite::Connection::open(&path).expect("raw open");
+        #[cfg(feature = "sqlcipher")]
+        {
+            let pragma = key.to_sqlcipher_key_pragma();
+            conn.execute_batch(&pragma).expect("sqlcipher key");
+        }
         conn.execute_batch(
             "DROP INDEX idx_memories_embedding_model;
              ALTER TABLE memories DROP COLUMN embedding_enc;
@@ -431,6 +436,7 @@ async fn migration_11_wipes_legacy_plaintext_embeddings_on_disk() {
         .expect("legacy embedding");
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("checkpoint");
     }
+    #[cfg(not(feature = "sqlcipher"))]
     assert!(contains(&std::fs::read(&path).expect("read"), &plain), "fixture holds plaintext");
 
     let store = SqliteStore::open(&path, key).expect("upgrade");
