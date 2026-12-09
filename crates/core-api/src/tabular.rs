@@ -93,10 +93,13 @@ pub const MAX_SQL_BYTES: usize = 4_096;
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Approximate SQLite VDBE instructions between `progress_handler` checks.
 const PROGRESS_HANDLER_OPS: i32 = 2_000;
-/// Maximum `progress_handler` ticks permitted per query (`250 * 2_000 = 500_000` VDBE opcodes),
-/// deterministically aborting cross-join `ORDER BY` / `DISTINCT` / `GROUP BY` sort bombs before
-/// transient in-memory sorters can grow unboundedly.
-const MAX_PROGRESS_TICKS: u32 = 250;
+/// Maximum `progress_handler` ticks permitted per query (`1_500 * 2_000 = 3_000_000` VDBE opcodes),
+/// allowing legitimate 50,000-row `GROUP BY` / `ORDER BY` / `strftime` aggregations while
+/// deterministically aborting infinite CTEs and runaway cross-join bombs.
+const MAX_PROGRESS_TICKS: u32 = 1_500;
+/// Maximum concurrent in-memory SQLite tabular queries across the daemon process so concurrent
+/// turns cannot stack multiple transient SQLite sort heaps simultaneously.
+const MAX_CONCURRENT_TABULAR_QUERIES: usize = 2;
 /// Sample rows captured per table for `data__inspect`.
 pub const SAMPLE_ROW_COUNT: usize = 3;
 /// Maximum characters of a single cell returned in `data__query` / `data__inspect` output.
@@ -108,9 +111,10 @@ pub const MAX_INLINE_TABULAR_CHARS: usize = 4_000;
 const INLINE_TABULAR_PREVIEW_CHARS: usize = 1_500;
 
 // SQLite resource limits applied immediately after table load (before any model SQL runs).
-// `SQLITE_LIMIT_LENGTH = 4_096` bounds string construction (`||`, `group_concat`, `trim`, etc.)
-// to 4 KiB per value during query execution.
-const SQLITE_CAP_LENGTH_BYTES: i32 = 4_096;
+// `SQLITE_LIMIT_LENGTH = 65_536` allows sorting/grouping wide multi-column rows (SQLite applies
+// this limit to the full sorter/index record, not just single cells) while still capping
+// `group_concat` / `||` string construction at 64 KiB (`instr` and `replace` remain denied).
+const SQLITE_CAP_LENGTH_BYTES: i32 = 65_536;
 const SQLITE_CAP_SQL_LENGTH_BYTES: i32 = 8_192;
 const SQLITE_CAP_COLUMNS: i32 = 128;
 const SQLITE_CAP_EXPR_DEPTH: i32 = 32;
@@ -1333,6 +1337,11 @@ impl TabularEngine {
             .await
     }
 
+    fn query_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+        static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TABULAR_QUERIES)))
+    }
+
     /// Like [`Self::query`], with an explicit deadline (used by tests to verify timeout abort
     /// deterministically without waiting 2 full seconds when desired).
     pub async fn query_with_timeout(
@@ -1343,6 +1352,10 @@ impl TabularEngine {
     ) -> Result<QueryResult, TabularError> {
         let validated_sql = validate_readonly_sql(sql)?;
         let limit = max_rows.unwrap_or(MAX_QUERY_ROWS).clamp(1, MAX_QUERY_ROWS);
+        let _permit = Arc::clone(Self::query_semaphore())
+            .acquire_owned()
+            .await
+            .map_err(|_| TabularError::Internal)?;
         let conn = Arc::clone(&self.conn);
         let abort_flag = Arc::new(AtomicBool::new(false));
         let _abort_guard = AbortOnDrop(Arc::clone(&abort_flag));
@@ -1847,6 +1860,12 @@ fn map_sqlite_error(err: rusqlite::Error) -> TabularError {
             if code.code == ErrorCode::OperationInterrupted {
                 return TabularError::QueryTimedOut;
             }
+            if code.code == ErrorCode::TooBig {
+                return TabularError::SqlError(
+                    "Query row or string exceeded the 64 KiB SQLite limit; select fewer columns or use substr()."
+                        .to_owned(),
+                );
+            }
         }
         rusqlite::Error::SqlInputError {
             error, ref msg, ..
@@ -1886,14 +1905,14 @@ fn map_exec_error(
 #[must_use]
 pub fn compact_tabular_attachments_for_prompt(
     attachments: &TurnAttachments,
-    engine: &TabularEngine,
+    engine: Option<&TabularEngine>,
 ) -> TurnAttachments {
     let mut texts = Vec::with_capacity(attachments.texts.len());
     for (text_idx, file) in attachments.texts.iter().enumerate() {
         let is_tabular = detect_tabular_format(&file.name, file.mime).is_some();
         if is_tabular && file.text.chars().count() > MAX_INLINE_TABULAR_CHARS {
             let table_info = engine
-                .table_for_attachment(text_idx)
+                .and_then(|eng| eng.table_for_attachment(text_idx))
                 .map(|t| {
                     let cols: Vec<String> = t
                         .columns
@@ -1910,7 +1929,13 @@ pub fn compact_tabular_attachments_for_prompt(
                     )
                 })
                 .unwrap_or_else(|| {
-                    "Tabular file attached. Use `data__inspect` to check loaded tables.".to_owned()
+                    if engine.is_some() {
+                        "Tabular file attached. Use `data__inspect` to check loaded tables."
+                            .to_owned()
+                    } else {
+                        "Oversized tabular file attached (showing head preview; SQLite tabular tools were not available for this file)."
+                            .to_owned()
+                    }
                 });
             let head = truncate_chars_ellipsis(file.text.as_str(), INLINE_TABULAR_PREVIEW_CHARS);
             texts.push(AttachedText {

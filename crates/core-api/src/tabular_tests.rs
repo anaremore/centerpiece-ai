@@ -426,30 +426,42 @@ async fn pragma_temp_store_is_memory_and_instr_replace_and_string_limit_are_enfo
         );
     }
 
-    // 3. Query-time SQLITE_LIMIT_LENGTH = 4_096 bytes blocks string concatenation & group_concat bombs.
+    // 3. Query-time SQLITE_LIMIT_LENGTH = 65_536 bytes blocks group_concat bombs while still
+    // allowing ORDER BY / DISTINCT over wide multi-column rows (SF-1).
     let mut wide = String::from("id,chunk\n");
-    let chunk = "a".repeat(2_500);
-    for i in 1..=5 {
+    let chunk = "a".repeat(3_500);
+    for i in 1..=25 {
         wide.push_str(&format!("{i},{chunk}\n"));
     }
     let wide_engine = make_csv_engine("wide.csv", &wide);
-    let concat_err = wide_engine
-        .query("SELECT chunk || chunk FROM wide LIMIT 1", None)
-        .await
-        .expect_err("concat exceeding 4096 bytes MUST fail with SQLITE_TOOBIG");
-    assert!(
-        matches!(concat_err, TabularError::SqlError(ref msg) if msg.to_ascii_lowercase().contains("too big") || msg.to_ascii_lowercase().contains("string or blob")),
-        "expected string-too-big error: {concat_err:?}"
-    );
-
     let gc_err = wide_engine
         .query("SELECT group_concat(chunk, ',') FROM wide", None)
         .await
-        .expect_err("group_concat exceeding 4096 bytes MUST fail with SQLITE_TOOBIG");
+        .expect_err("group_concat exceeding 65536 bytes MUST fail with SQLITE_TOOBIG");
     assert!(
-        matches!(gc_err, TabularError::SqlError(ref msg) if msg.to_ascii_lowercase().contains("too big") || msg.to_ascii_lowercase().contains("string or blob")),
-        "expected group_concat string-too-big error: {gc_err:?}"
+        matches!(gc_err, TabularError::SqlError(ref msg) if msg.contains("64 KiB") || msg.to_ascii_lowercase().contains("too big")),
+        "expected actionable 64 KiB string-too-big error: {gc_err:?}"
     );
+
+    // SF-1 regression: wide multi-column rows (4 x 1,500-byte cells = ~6 KiB record) MUST sort
+    // and DISTINCT cleanly without hitting SQLITE_TOOBIG.
+    let mut wide_rows = String::from("id,title,body,notes\n");
+    let cell = "x".repeat(1_500);
+    for i in 1..=200 {
+        wide_rows.push_str(&format!("{i},{cell}{i},{cell}{i},{cell}{i}\n"));
+    }
+    let wide_rows_engine = make_csv_engine("w.csv", &wide_rows);
+    let sorted = wide_rows_engine
+        .query("SELECT * FROM w ORDER BY id DESC LIMIT 3", None)
+        .await
+        .expect("ORDER BY on wide multi-column rows MUST succeed");
+    assert!(!sorted.rows.is_empty());
+    assert_eq!(sorted.rows[0][0], json!(200));
+    let distinct = wide_rows_engine
+        .query("SELECT DISTINCT title, body, notes FROM w LIMIT 3", None)
+        .await
+        .expect("DISTINCT on wide multi-column rows MUST succeed");
+    assert!(!distinct.rows.is_empty());
 }
 
 #[tokio::test]
@@ -536,19 +548,48 @@ async fn order_by_and_distinct_cross_join_bombs_and_multi_wildcard_like_glob_sta
         "GLOB overran deadline"
     );
 
-    // 3. Legitimate aggregation over 50,000 rows still succeeds under the 500,000-opcode cap.
-    let mut fifty_k = String::from("n\n");
+    // 3. Legitimate 50,000-row 8-column finance GROUP BY / ORDER BY / strftime queries MUST
+    // succeed under the 3,000,000-opcode VDBE cap (B-1 fail-without-fix regression).
+    let mut fifty_k = String::from("id,date,account,category,merchant,amount,currency,memo\n");
+    let categories = ["groceries", "utilities", "dining", "travel", "rent"];
+    let accounts = ["checking", "visa", "amex"];
     for i in 1..=MAX_TABULAR_ROWS {
-        fifty_k.push_str(&format!("{i}\n"));
+        let month = (i % 12) + 1;
+        let day = (i % 28) + 1;
+        let cat = categories[i % categories.len()];
+        let acct = accounts[i % accounts.len()];
+        fifty_k.push_str(&format!(
+            "{i},2025-{month:02}-{day:02},{acct},{cat},Shop{i},12.50,USD,note\n"
+        ));
     }
-    let big_engine = make_csv_engine("big50k.csv", &fifty_k);
-    let agg = big_engine
-        .query("SELECT COUNT(*), SUM(n) FROM big50k", None)
+    let big_engine = make_csv_engine("tx.csv", &fifty_k);
+    let by_cat = big_engine
+        .query(
+            "SELECT category, COUNT(*), SUM(amount) FROM tx GROUP BY category ORDER BY 3 DESC",
+            None,
+        )
         .await
-        .expect("50k row aggregation must succeed within VDBE step cap");
-    assert_eq!(agg.rows[0][0], json!(MAX_TABULAR_ROWS as i64));
-    let expected_sum = (MAX_TABULAR_ROWS as i64) * ((MAX_TABULAR_ROWS as i64) + 1) / 2;
-    assert_eq!(agg.rows[0][1], json!(expected_sum));
+        .expect("50k-row GROUP BY + ORDER BY MUST succeed");
+    assert_eq!(by_cat.rows.len(), 5);
+    assert_eq!(by_cat.rows[0][1], json!(10_000));
+
+    let by_acct = big_engine
+        .query(
+            "SELECT account, AVG(amount), MIN(amount), MAX(amount) FROM tx GROUP BY account",
+            None,
+        )
+        .await
+        .expect("50k-row AVG/MIN/MAX GROUP BY MUST succeed");
+    assert_eq!(by_acct.rows.len(), 3);
+
+    let by_month = big_engine
+        .query(
+            "SELECT strftime('%Y-%m', date) m, SUM(amount) FROM tx GROUP BY m ORDER BY m",
+            None,
+        )
+        .await
+        .expect("50k-row strftime GROUP BY + ORDER BY MUST succeed");
+    assert_eq!(by_month.rows.len(), 12);
 }
 
 #[tokio::test]
@@ -1406,7 +1447,14 @@ async fn duplicate_filenames_notice_sanitization_error_wording_and_builtin_flag(
         ],
     };
     let engine = TabularEngine::from_turn_attachments(&atts, BTreeSet::new()).expect("engine");
-    let compacted = compact_tabular_attachments_for_prompt(&atts, &engine);
+    let compacted = compact_tabular_attachments_for_prompt(&atts, Some(&engine));
+    // N-3 regression: without an engine, oversized tabular attachments STILL compact to a head
+    // preview so 8 MiB files are never inlined verbatim into the prompt.
+    let fallback_compacted = compact_tabular_attachments_for_prompt(&atts, None);
+    assert!(
+        fallback_compacted.texts[0].text.chars().count() < 2_200,
+        "fallback compaction must keep oversized tabular attachment bounded"
+    );
     assert!(
         compacted.texts[0].text.contains("SQLite table `data`")
             && compacted.texts[0].text.contains("col_a"),

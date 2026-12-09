@@ -102,35 +102,38 @@ async fn run_turn(
     // `TurnDataContext` (tabular engine + RAM-only `TurnBufferPool`) strictly for the duration
     // of this turn. Dropped on completion, error, cancel, or panic (zeroizing `TurnBufferPool`
     // buffers and freeing the `:memory:` SQLite connection).
-    let tabular_engine = if request.target != core_router::RouteTarget::ForceCloud
-        && state.has_builtin_data_tools()
-    {
+    let tabular_engine = if request.target != core_router::RouteTarget::ForceCloud {
         if let Some(attachments) = request.attachments.clone() {
             if crate::tabular::has_tabular_attachments(attachments.as_local_ref()) {
-                let domains = attachments.domains().clone();
-                let raw = Arc::clone(attachments.as_local_ref());
-                let built = tokio::task::spawn_blocking(move || {
-                    crate::tabular::TabularEngine::from_turn_attachments(&raw, domains)
-                        .map(Arc::new)
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(ref engine) = built {
-                    let compacted = crate::tabular::compact_tabular_attachments_for_prompt(
-                        attachments.as_local_ref(),
-                        engine,
-                    );
-                    let mut rebuilt = TaintedContext::new_multi(
-                        Arc::new(compacted),
-                        attachments.domains().iter().copied(),
-                        attachments.trust(),
-                    );
-                    if attachments.is_force_local_only() {
-                        rebuilt = rebuilt.force_local();
-                    }
-                    request.attachments = Some(rebuilt);
+                let built = if state.has_builtin_data_tools() {
+                    let domains = attachments.domains().clone();
+                    let raw = Arc::clone(attachments.as_local_ref());
+                    tokio::task::spawn_blocking(move || {
+                        crate::tabular::TabularEngine::from_turn_attachments(&raw, domains)
+                            .map(Arc::new)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                // Always compact oversized tabular attachments (> 4,000 chars) on local turns so
+                // an 8 MiB file is never inlined verbatim even if the engine failed to build or
+                // built-in `data` tools are shadowed by config.toml.
+                let compacted = crate::tabular::compact_tabular_attachments_for_prompt(
+                    attachments.as_local_ref(),
+                    built.as_deref(),
+                );
+                let mut rebuilt = TaintedContext::new_multi(
+                    Arc::new(compacted),
+                    attachments.domains().iter().copied(),
+                    attachments.trust(),
+                );
+                if attachments.is_force_local_only() {
+                    rebuilt = rebuilt.force_local();
                 }
+                request.attachments = Some(rebuilt);
                 built
             } else {
                 None
