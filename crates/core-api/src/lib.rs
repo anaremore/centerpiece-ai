@@ -32,6 +32,7 @@ mod hue_tools;
 mod ingest;
 mod jobs;
 mod lan;
+mod mail_calendar_tools;
 mod managed_voice;
 mod memory_embed;
 mod memory_lifecycle;
@@ -151,6 +152,9 @@ pub use voice_install::{
 };
 pub use memory_embed::{
     MemoryEmbeddings, EMBED_BACKFILL_BATCH, MAX_VAULT_EMBED_CHARS, SEMANTIC_MIN_SIMILARITY,
+};
+pub use mail_calendar_tools::{
+    start_mail_calendar_tools, CALENDAR_SERVER_ID, EMAIL_SERVER_ID,
 };
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use schedule_tools::{start_schedule_tools, SCHEDULES_SERVER_ID};

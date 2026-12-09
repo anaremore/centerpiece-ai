@@ -40,6 +40,10 @@ pub struct ForgetCounts {
     /// Issue #101: schedules created since (their reminder text, prompt or tool arguments came
     /// from what was said), with their runs.
     pub scheduled_jobs: u64,
+    /// Issue #115a (`ADR-063`): first-class encrypted emails received, ingested, or updated since.
+    pub emails: u64,
+    /// Issue #115a (`ADR-063`): first-class encrypted calendar events ingested or updated since.
+    pub calendar_events: u64,
 }
 
 impl ForgetCounts {
@@ -61,6 +65,8 @@ impl ForgetCounts {
             + self.custom_views
             + self.custom_view_revisions
             + self.scheduled_jobs
+            + self.emails
+            + self.calendar_events
     }
 }
 
@@ -142,6 +148,14 @@ impl ForgetStore for SqliteStore {
             // call on a timer) goes with its runs (`ON DELETE CASCADE`), so nothing said in the
             // window fires later.
             counts.scheduled_jobs = delete("DELETE FROM scheduled_jobs WHERE created_at >= ?1")?;
+            // Issue #115a (`ADR-063`): erase matching encrypted emails and calendar events synced
+            // or updated inside the window.
+            counts.emails = delete(
+                "DELETE FROM emails WHERE received_at >= ?1 OR ingested_at >= ?1 OR updated_at >= ?1",
+            )?;
+            counts.calendar_events = delete(
+                "DELETE FROM calendar_events WHERE ingested_at >= ?1 OR updated_at >= ?1",
+            )?;
             (counts.custom_views, counts.custom_view_revisions) =
                 crate::custom_views::forget_custom_views_tx(&tx, cipher, &since)?;
             tx.commit()?;

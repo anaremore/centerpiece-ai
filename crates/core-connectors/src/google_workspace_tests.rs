@@ -285,6 +285,15 @@ async fn gmail_first_sync_skips_spam_and_trash_caps_the_body_and_taints_every_re
     let captures = h.captures(GoogleService::Gmail).await;
     assert_eq!(captures.len(), 1);
     assert_untrusted(&captures, DomainTag::Email);
+    // Issue #115a: first-class encrypted `emails` table is populated directly on sync.
+    {
+        use core_store::{EmailFilter, EmailStore};
+        let emails = h.store.list_emails(&EmailFilter::default()).await.expect("emails");
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].external_id, "m1");
+        assert_eq!(emails[0].subject, "Hello");
+        assert_eq!(emails[0].trust, TrustTaint::UntrustedExternal);
+    }
     let content = &captures[0].content;
     assert!(content.starts_with("Subject: Hello\nFrom: Mallory <mallory@example.com>"));
     let body = content.split_once("\n\n").expect("body").1;
@@ -442,6 +451,28 @@ async fn calendar_syncs_selected_calendars_and_resyncs_after_410_gone() {
     let captures = h.captures(GoogleService::Calendar).await;
     assert_eq!(captures.len(), 4);
     assert_untrusted(&captures, DomainTag::Calendar);
+    // Issue #115a: first-class encrypted `calendar_events` table reflects updated & cancelled states.
+    {
+        use core_store::{CalendarEventFilter, CalendarEventStore};
+        let active = h
+            .store
+            .list_calendar_events(&CalendarEventFilter::default())
+            .await
+            .expect("active");
+        assert_eq!(active.len(), 2, "cancelled Lunch excluded from default query: {active:?}");
+        assert!(active.iter().any(|e| e.title == "Standup (moved)"));
+        assert!(active.iter().any(|e| e.title == "Offsite" && e.all_day));
+        let all = h
+            .store
+            .list_calendar_events(&CalendarEventFilter {
+                include_cancelled: true,
+                ..CalendarEventFilter::default()
+            })
+            .await
+            .expect("all");
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|e| e.status == core_types::CalendarEventStatus::Cancelled));
+    }
     assert!(captures.iter().any(|c| c.content.starts_with("[CANCELLED] Lunch")));
     assert!(captures.iter().any(|c| c.content.contains("2026-12-10 (all day)")));
     // Issue #17a: structured fields for the calendar card.

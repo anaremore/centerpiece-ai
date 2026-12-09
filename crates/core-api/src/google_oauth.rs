@@ -515,10 +515,24 @@ pub async fn disconnect(
         // Pollers stop and their cursors go even if the vault delete failed or nothing was there.
         let stopped = state.connectors.stop_google(&slug);
         for service in GoogleService::ALL {
-            state
-                .store
-                .delete_sync_cursor(&google_cursor_slug(&slug, service))
-                .await?;
+            let cursor_slug = google_cursor_slug(&slug, service);
+            state.store.delete_sync_cursor(&cursor_slug).await?;
+            // Issue #115a (`ADR-063`): erase first-class encrypted emails and calendar events for
+            // the disconnected Google account.
+            match service {
+                GoogleService::Gmail => {
+                    use core_store::EmailStore;
+                    state.store.delete_emails_by_source(&cursor_slug).await?;
+                }
+                GoogleService::Calendar => {
+                    use core_store::CalendarEventStore;
+                    state
+                        .store
+                        .delete_calendar_events_by_source(&cursor_slug)
+                        .await?;
+                }
+                _ => {}
+            }
         }
         if !stopped.is_empty() {
             info!(%slug, pollers = stopped.len(), "Google Workspace pollers stopped");

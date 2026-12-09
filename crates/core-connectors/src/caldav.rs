@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use core_store::{SyncCursor, SyncCursorStore};
-use core_types::{DomainTag, RawCapture, TrustTaint};
+use core_types::{CalendarEventRecord, CalendarEventStatus, DomainTag, RawCapture, TrustTaint};
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -318,16 +318,23 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
         let parsed = parse_ics_calendar_bounded(&text, item_cap)?;
 
         let source_slug = &self.config.source.slug;
-        let items: Vec<IngestItem> = parsed
-            .events
-            .iter()
-            .map(|ev| event_to_ingest_item(source_slug, ev, now))
-            .collect();
+        let mut items = Vec::with_capacity(parsed.events.len());
+        let mut event_records = Vec::with_capacity(parsed.events.len());
+        for ev in &parsed.events {
+            let (item, record) = event_to_ingest_item(source_slug, ev, now);
+            items.push(item);
+            event_records.push(record);
+        }
 
         let mut stats = self
             .sink
             .persist_batch(IngestBatch::new(source_slug.clone(), items))
             .await;
+        if !event_records.is_empty() {
+            if let Err(err) = store.upsert_calendar_events(&event_records).await {
+                stats.errors.push(err.to_string());
+            }
+        }
 
         let mut suppressed_errors = 0usize;
         if parsed.skipped_events > 0 {
@@ -435,7 +442,7 @@ fn event_to_ingest_item(
     source_slug: &str,
     ev: &CalendarEvent,
     now: DateTime<Utc>,
-) -> IngestItem {
+) -> (IngestItem, CalendarEventRecord) {
     let canonical = format!(
         "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         ev.uid,
@@ -520,9 +527,85 @@ fn event_to_ingest_item(
         .and_then(|dt| validate_timestamp_bounds(dt).ok())
         .unwrap_or(fallback_expiry);
 
+    let source = format!("caldav:{source_slug}");
+    let local_date = ev
+        .dtstart_raw
+        .get(..8)
+        .and_then(|d| NaiveDate::parse_from_str(d, "%Y%m%d").ok())
+        .map(|d| d.format("%Y-%m-%d").to_string());
+    let (starts_at, ends_at) = if let Some(start) = ev.dtstart_utc {
+        let end = ev.dtend_utc.unwrap_or_else(|| {
+            if ev.all_day {
+                start + ChronoDuration::days(1)
+            } else {
+                start
+            }
+        });
+        (start, end)
+    } else if let Some(date_s) = local_date.as_deref() {
+        let start = NaiveDate::parse_from_str(date_s, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc())
+            .unwrap_or(now);
+        let end = ev
+            .dtend_raw
+            .as_deref()
+            .and_then(|r| r.get(..8))
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y%m%d").ok())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc())
+            .unwrap_or_else(|| start + ChronoDuration::days(1));
+        (start, end)
+    } else {
+        (now, now)
+    };
+    let status = if ev.cancelled
+        || ev
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cancelled"))
+    {
+        CalendarEventStatus::Cancelled
+    } else if ev
+        .status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("tentative"))
+    {
+        CalendarEventStatus::Tentative
+    } else {
+        CalendarEventStatus::Confirmed
+    };
+    let external_id = match &ev.recurrence_id {
+        Some(rec) if !rec.trim().is_empty() => format!("{}:{rec}", ev.uid),
+        _ => ev.uid.clone(),
+    };
+    let stable_row_key = compute_dedup_key(source_slug, "caldav_event_row", external_id.as_bytes());
+    let event_record = CalendarEventRecord {
+        id: deterministic_uuid(&stable_row_key),
+        source: source.clone(),
+        external_id,
+        calendar_id: "primary".to_owned(),
+        starts_at,
+        ends_at,
+        all_day: ev.all_day,
+        local_date,
+        tzid: ev.tzid.clone(),
+        status,
+        trust: TrustTaint::UntrustedExternal,
+        title: ev.summary.clone(),
+        location: ev.location.clone(),
+        description_preview: ev.description.clone(),
+        attendees: Vec::new(),
+        organizer: None,
+        html_link: None,
+        recurrence_id: ev.recurrence_id.clone(),
+        updated_at: now,
+    };
+
     let capture = RawCapture {
         id,
-        source: format!("caldav:{source_slug}"),
+        source,
         content,
         domain: DomainTag::Calendar,
         trust: TrustTaint::UntrustedExternal,
@@ -532,7 +615,7 @@ fn event_to_ingest_item(
         consolidated: false,
     };
 
-    IngestItem::new(dedup_key, IngestRecord::RawCapture(capture))
+    (IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), event_record)
 }
 
 /// Unfolds RFC 5545 folded lines (`CRLF`/`LF` followed by a single space or tab).

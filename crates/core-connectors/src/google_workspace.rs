@@ -22,9 +22,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64ct::{Base64UrlUnpadded, Encoding};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use core_store::{SyncCursor, SyncCursorStore, TaskStore};
-use core_types::{DomainTag, MemoryEntry, RawCapture, TaskItem, TaskStatus, TrustTaint};
+use core_types::{
+    CalendarEventRecord, CalendarEventStatus, DomainTag, EmailRecord, MemoryEntry, RawCapture,
+    TaskItem, TaskStatus, TrustTaint, MAX_EMAIL_SNIPPET_CHARS,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -696,6 +699,8 @@ struct GmailMessage {
 struct GmailPart {
     mime_type: Option<String>,
     #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
     headers: Vec<GmailHeader>,
     body: Option<GmailBody>,
     #[serde(default)]
@@ -746,6 +751,52 @@ impl GmailPart {
         }
         None
     }
+
+    /// Whether any MIME part carries a non-empty attachment filename.
+    fn has_attachment(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(part) = stack.pop() {
+            if part
+                .filename
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                return true;
+            }
+            stack.extend(part.parts.iter());
+        }
+        false
+    }
+}
+
+fn split_header_addresses(raw: Option<&str>) -> Vec<String> {
+    raw.map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(20)
+            .map(|s| truncate_utf8(s, MAX_TEXT_FIELD_BYTES).to_owned())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn flat_email_snippet(body: &str) -> String {
+    let flat: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS).is_none() {
+        return flat;
+    }
+    match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
+        None => flat,
+        Some((end, _)) => format!("{}…", &flat[..end]),
+    }
 }
 
 /// Gmail API pull sync: `users/me/history` from the stored `historyId`; on `404` (history too old)
@@ -778,12 +829,15 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
         };
         for id in ids {
             match self.ingest_message(&id).await {
-                Ok(Some(item)) => {
+                Ok(Some((item, email_record))) => {
                     stats.items_seen += 1;
                     match self.ctx.sink.persist_item(item).await {
                         Ok(true) => stats.items_ingested += 1,
                         Ok(false) => stats.items_skipped_duplicate += 1,
                         Err(err) => push_capped_error(&mut stats.errors, &mut suppressed, err.to_string()),
+                    }
+                    if let Err(err) = self.ctx.store().upsert_emails(&[email_record]).await {
+                        push_capped_error(&mut stats.errors, &mut suppressed, err.to_string());
                     }
                 }
                 Ok(None) => {}
@@ -871,7 +925,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
     }
 
     /// `None` when the message is gone or in Spam or Trash.
-    async fn ingest_message(&self, id: &str) -> Result<Option<IngestItem>, ConnectorError> {
+    async fn ingest_message(&self, id: &str) -> Result<Option<(IngestItem, EmailRecord)>, ConnectorError> {
         let url = api_url(
             &self.ctx.config.endpoints.gmail,
             &["users", "me", "messages", id],
@@ -887,12 +941,18 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
         Ok(Some(self.message_item(&message)))
     }
 
-    fn message_item(&self, message: &GmailMessage) -> IngestItem {
+    fn message_item(&self, message: &GmailMessage) -> (IngestItem, EmailRecord) {
         let now = Utc::now();
         let payload = message.payload.as_ref();
         let subject = clean_field(payload.and_then(|p| p.header("Subject")), MAX_TEXT_FIELD_BYTES);
         let subject = if subject.is_empty() { "(No subject)".to_owned() } else { subject };
         let from = clean_field(payload.and_then(|p| p.header("From")), MAX_TEXT_FIELD_BYTES);
+        let to = split_header_addresses(payload.and_then(|p| p.header("To")));
+        let cc = split_header_addresses(payload.and_then(|p| p.header("Cc")));
+        let rfc_message_id = payload
+            .and_then(|p| p.header("Message-ID"))
+            .map(|v| clean_field(Some(v), MAX_TEXT_FIELD_BYTES))
+            .filter(|v| !v.is_empty());
         let date_header = clean_field(payload.and_then(|p| p.header("Date")), MAX_TEXT_FIELD_BYTES);
         let received_at = message
             .internal_date
@@ -905,6 +965,16 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
             .and_then(GmailPart::plain_text)
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| clean_field(message.snippet.as_deref(), MAX_GOOGLE_BODY_BYTES));
+        let snippet = {
+            let api_snip = clean_field(message.snippet.as_deref(), MAX_TEXT_FIELD_BYTES);
+            if api_snip.is_empty() {
+                flat_email_snippet(&body)
+            } else {
+                flat_email_snippet(&api_snip)
+            }
+        };
+        let has_attachment = payload.is_some_and(GmailPart::has_attachment);
+        let is_unread = message.label_ids.iter().any(|l| l == "UNREAD");
 
         let mut content = format!(
             "Subject: {subject}\nFrom: {from}\nDate: {}",
@@ -921,11 +991,39 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
             "from": from,
             "date": date_header,
             "received_at": received_at.to_rfc3339(),
+            "has_attachment": has_attachment,
         }))
         .ok();
         let dedup_key = self.ctx.dedup_key("gmail_message", &message.id);
+        let row_id = deterministic_uuid(&dedup_key);
+        let email_record = EmailRecord {
+            id: row_id,
+            source: self.ctx.cursor_slug.clone(),
+            external_id: message.id.clone(),
+            thread_key: message.thread_id.clone(),
+            message_id: rfc_message_id,
+            from,
+            to,
+            cc,
+            subject,
+            snippet,
+            body_preview: body,
+            labels: message
+                .label_ids
+                .iter()
+                .take(20)
+                .map(|l| truncate_utf8(l, 64).to_owned())
+                .collect(),
+            account_label: Some(self.ctx.config.account.clone()),
+            received_at,
+            is_unread,
+            has_attachment,
+            trust: TrustTaint::UntrustedExternal,
+            updated_at: now,
+            deleted_at: None,
+        };
         let capture = RawCapture {
-            id: deterministic_uuid(&dedup_key),
+            id: row_id,
             source: self.ctx.cursor_slug.clone(),
             content,
             domain: DomainTag::Email,
@@ -935,7 +1033,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GmailApiPoller<S> {
             expires_at: capture_expiry(now, now),
             consolidated: false,
         };
-        IngestItem::new(dedup_key, IngestRecord::RawCapture(capture))
+        (IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), email_record)
     }
 }
 
@@ -969,6 +1067,26 @@ struct EventsPage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CalendarApiPerson {
+    email: Option<String>,
+    display_name: Option<String>,
+}
+
+impl CalendarApiPerson {
+    fn label(&self) -> Option<String> {
+        let name = clean_field(self.display_name.as_deref(), 128);
+        let email = clean_field(self.email.as_deref(), 256);
+        match (name.is_empty(), email.is_empty()) {
+            (false, false) => Some(format!("{name} <{email}>")),
+            (false, true) => Some(name),
+            (true, false) => Some(email),
+            (true, true) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CalendarApiEvent {
     id: String,
     status: Option<String>,
@@ -979,6 +1097,12 @@ struct CalendarApiEvent {
     end: Option<EventTime>,
     updated: Option<String>,
     recurring_event_id: Option<String>,
+    #[serde(default)]
+    attendees: Vec<CalendarApiPerson>,
+    #[serde(default)]
+    organizer: Option<CalendarApiPerson>,
+    #[serde(default)]
+    html_link: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1050,10 +1174,14 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             };
             for event in &events {
                 stats.items_seen += 1;
-                match self.ctx.sink.persist_item(self.event_item(&calendar, event)).await {
+                let (item, event_record) = self.event_item(&calendar, event);
+                match self.ctx.sink.persist_item(item).await {
                     Ok(true) => stats.items_ingested += 1,
                     Ok(false) => stats.items_skipped_duplicate += 1,
                     Err(err) => push_capped_error(&mut stats.errors, &mut suppressed, err.to_string()),
+                }
+                if let Err(err) = self.ctx.store().upsert_calendar_events(&[event_record]).await {
+                    push_capped_error(&mut stats.errors, &mut suppressed, err.to_string());
                 }
             }
             match next.or(sync_token) {
@@ -1142,7 +1270,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
         Ok(Some((events, None)))
     }
 
-    fn event_item(&self, calendar: &str, event: &CalendarApiEvent) -> IngestItem {
+    fn event_item(&self, calendar: &str, event: &CalendarApiEvent) -> (IngestItem, CalendarEventRecord) {
         let now = Utc::now();
         let cancelled = event.status.as_deref() == Some("cancelled");
         let summary = clean_field(event.summary.as_deref(), MAX_TEXT_FIELD_BYTES);
@@ -1192,6 +1320,13 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             .unwrap_or(now);
         // Structured fields for the calendar card (Issue #17a); all bounded like the content.
         let start_time = event.start.as_ref();
+        let all_day = start_time.is_some_and(EventTime::all_day);
+        let local_date = start_time.and_then(EventTime::local_date);
+        let tzid = start_time
+            .and_then(|t| t.time_zone.as_deref())
+            .map(|tz| truncate_utf8(tz, 64).to_owned());
+        let start_utc = start_time.and_then(EventTime::utc);
+        let end_utc = event.end.as_ref().and_then(EventTime::utc);
         let metadata_json = serde_json::to_string(&json!({
             "calendar_id": calendar,
             "event_id": event.id,
@@ -1200,16 +1335,79 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             "updated": updated,
             "cancelled": cancelled,
             "summary": summary,
-            "start_utc": start_time.and_then(EventTime::utc).map(|at| at.to_rfc3339()),
-            "end_utc": event.end.as_ref().and_then(EventTime::utc).map(|at| at.to_rfc3339()),
-            "local_date": start_time.and_then(EventTime::local_date),
-            "time_zone": start_time
-                .and_then(|t| t.time_zone.as_deref())
-                .map(|tz| truncate_utf8(tz, 64).to_owned()),
-            "all_day": start_time.is_some_and(EventTime::all_day),
+            "start_utc": start_utc.map(|at| at.to_rfc3339()),
+            "end_utc": end_utc.map(|at| at.to_rfc3339()),
+            "local_date": local_date,
+            "time_zone": tzid,
+            "all_day": all_day,
             "location": (!location.is_empty()).then_some(location.as_str()),
         }))
         .ok();
+
+        let (record_starts_at, record_ends_at) = if let Some(s) = start_utc {
+            (s, end_utc.unwrap_or(s))
+        } else if let Some(date_s) = local_date.as_deref() {
+            let s = NaiveDate::parse_from_str(date_s, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc())
+                .unwrap_or(now);
+            let e = event
+                .end
+                .as_ref()
+                .and_then(EventTime::local_date)
+                .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc())
+                .unwrap_or_else(|| s + ChronoDuration::days(1));
+            (s, e)
+        } else {
+            (now, now)
+        };
+        let status = if cancelled {
+            CalendarEventStatus::Cancelled
+        } else if event
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("tentative"))
+        {
+            CalendarEventStatus::Tentative
+        } else {
+            CalendarEventStatus::Confirmed
+        };
+        let stable_event_key = self
+            .ctx
+            .dedup_key("gcal_event_row", &format!("{calendar}\0{}", event.id));
+        let event_record = CalendarEventRecord {
+            id: deterministic_uuid(&stable_event_key),
+            source: self.ctx.cursor_slug.clone(),
+            external_id: event.id.clone(),
+            calendar_id: calendar.to_owned(),
+            starts_at: record_starts_at,
+            ends_at: record_ends_at,
+            all_day,
+            local_date,
+            tzid,
+            status,
+            trust: TrustTaint::UntrustedExternal,
+            title: summary,
+            location: (!location.is_empty()).then_some(location),
+            description_preview: (!description.is_empty()).then_some(description),
+            attendees: event
+                .attendees
+                .iter()
+                .take(50)
+                .filter_map(CalendarApiPerson::label)
+                .collect(),
+            organizer: event.organizer.as_ref().and_then(CalendarApiPerson::label),
+            html_link: event
+                .html_link
+                .as_deref()
+                .map(|l| clean_field(Some(l), MAX_TEXT_FIELD_BYTES))
+                .filter(|l| !l.is_empty()),
+            recurrence_id: event.recurring_event_id.clone(),
+            updated_at: parse_rfc3339(event.updated.as_deref()).unwrap_or(now),
+        };
         let capture = RawCapture {
             id: deterministic_uuid(&dedup_key),
             source: self.ctx.cursor_slug.clone(),
@@ -1221,7 +1419,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             expires_at: capture_expiry(anchor, now),
             consolidated: false,
         };
-        IngestItem::new(dedup_key, IngestRecord::RawCapture(capture))
+        (IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), event_record)
     }
 }
 

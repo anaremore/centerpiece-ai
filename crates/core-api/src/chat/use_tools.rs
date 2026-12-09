@@ -83,6 +83,12 @@ pub(super) fn running_tool_label(server: &str, tool: &str) -> String {
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::SEARCH_CONVERSATIONS) => {
             "Searching past conversations…".to_owned()
         }
+        (crate::mail_calendar_tools::CALENDAR_SERVER_ID, crate::mail_calendar_tools::LIST_EVENTS) => {
+            "Checking calendar…".to_owned()
+        }
+        (crate::mail_calendar_tools::EMAIL_SERVER_ID, crate::mail_calendar_tools::SEARCH_MESSAGES) => {
+            "Searching emails…".to_owned()
+        }
         _ => {
             let clean = |name: &str| -> String {
                 name.chars()

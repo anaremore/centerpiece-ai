@@ -175,6 +175,12 @@ impl Daemon {
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
         seed(Arc::clone(&store)).await;
+        // Mirror `daemon/src/main.rs` startup backfill (#115a) so pre-V20 `raw_captures`
+        // seeded by tests populate the first-class encrypted `emails` / `calendar_events` tables.
+        store
+            .backfill_email_and_calendar_from_raw_captures()
+            .await
+            .expect("backfill email and calendar");
 
         let local = MockLlm::spawn(local_reply).await;
         let cloud = MockLlm::spawn("cloud answer").await;

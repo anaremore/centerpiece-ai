@@ -7,10 +7,11 @@ use core_types::lifecycle::{
     ConflictKind, ConflictResolution, ConflictStatus, FactKey, SupersessionError, SupersessionWitness,
 };
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DevicePlatform, DeviceRole, DomainTag, HealthMetric, JobRun,
-    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight,
-    ProfileProposal, ProfileRevision, ProposalDecision, ProposalDraft, RawCapture, ScheduledJob,
-    TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, UserGoal, UserProfile,
+    ApprovalStatus, AuditEvent, CalendarEventRecord, ChatMessage, ChatThread, DevicePlatform,
+    DeviceRole, DomainTag, EmailRecord, HealthMetric, JobRun, LedgerTransaction, MemoryEntry,
+    PairedDevice, PendingApproval, ProactiveInsight, ProfileProposal, ProfileRevision,
+    ProposalDecision, ProposalDraft, RawCapture, ScheduledJob, TaskItem, TaskStatus, TrustTaint,
+    TrustedProposalSource, UserGoal, UserProfile,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1057,4 +1058,95 @@ pub trait ProfileStore: Send + Sync {
         scope: UndoScope,
         now: DateTime<Utc>,
     ) -> StoreResult<UndoOutcome>;
+}
+
+/// Filter parameters for querying encrypted `emails` (Issue #115a, ADR-063).
+///
+/// Non-PII metadata filters (`since`, `until`, `source`, `unread_only`, `include_deleted`) run in
+/// SQL; `query` and `from_filter` run strictly in RAM after `VaultCipher` decryption.
+#[derive(Debug, Clone, Default)]
+pub struct EmailFilter {
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub source: Option<String>,
+    pub query: Option<String>,
+    pub from_filter: Option<String>,
+    pub unread_only: bool,
+    pub limit: Option<usize>,
+    pub include_deleted: bool,
+}
+
+/// Encrypted first-class email message store (`emails`, Issue #115a, ADR-063).
+#[async_trait]
+pub trait EmailStore: Send + Sync {
+    /// Inserts or updates email rows keyed by `(source, external_id)`. Always enforces
+    /// `TrustTaint::UntrustedExternal` and seals all PII under a row-bound AEAD AAD.
+    async fn upsert_emails(&self, emails: &[EmailRecord]) -> StoreResult<usize>;
+    /// Lists matching emails newest first (`received_at DESC`).
+    async fn list_emails(&self, filter: &EmailFilter) -> StoreResult<Vec<EmailRecord>>;
+    /// Deletes every email row belonging to `source` (connector disconnect cleanup).
+    async fn delete_emails_by_source(&self, source: &str) -> StoreResult<u64>;
+    /// Deletes emails received, ingested, or updated at or after `since`.
+    async fn delete_emails_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+    /// Stores a `VaultCipher`-sealed embedding if the row's `updated_at` still matches
+    /// `expected_updated_at`.
+    async fn set_email_embedding_if_unchanged(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+}
+
+/// Filter parameters for querying encrypted `calendar_events` (Issue #115a, ADR-063).
+///
+/// Time-window (`from`, `to`), `source`, and `include_cancelled` filters push into SQL indexes;
+/// `query` runs strictly in RAM after `VaultCipher` decryption.
+#[derive(Debug, Clone, Default)]
+pub struct CalendarEventFilter {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    /// Inclusive local date bounds `(first, last)` for exact all-day event matching across any
+    /// UTC offset. When `None`, all-day events are matched against `from`/`to` in UTC.
+    pub local_date_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    pub source: Option<String>,
+    pub query: Option<String>,
+    pub include_cancelled: bool,
+    pub limit: Option<usize>,
+}
+
+/// Encrypted first-class calendar event store (`calendar_events`, Issue #115a, ADR-063).
+#[async_trait]
+pub trait CalendarEventStore: Send + Sync {
+    /// Inserts or updates calendar event rows keyed by `(source, calendar_id, external_id)`.
+    /// Always enforces `TrustTaint::UntrustedExternal` and seals all PII under a row-bound AEAD
+    /// AAD. Cancelled tombstones mark an existing row `cancelled` without losing its identity.
+    async fn upsert_calendar_events(&self, events: &[CalendarEventRecord]) -> StoreResult<usize>;
+    /// Lists matching calendar events ordered chronologically (`starts_at ASC`).
+    async fn list_calendar_events(
+        &self,
+        filter: &CalendarEventFilter,
+    ) -> StoreResult<Vec<CalendarEventRecord>>;
+    /// Deletes every calendar event row belonging to `source` (connector disconnect cleanup).
+    async fn delete_calendar_events_by_source(&self, source: &str) -> StoreResult<u64>;
+    /// Deletes calendar events ingested or updated at or after `since`.
+    async fn delete_calendar_events_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+    /// Stores a `VaultCipher`-sealed embedding if the row's `updated_at` still matches
+    /// `expected_updated_at`.
+    async fn set_calendar_event_embedding_if_unchanged(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+}
+
+/// Counts reported by [`crate::SqliteStore::backfill_email_and_calendar_from_raw_captures`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct BackfillCounts {
+    pub emails_backfilled: usize,
+    pub calendar_events_backfilled: usize,
+    pub calendar_tombstones_applied: usize,
 }

@@ -667,6 +667,60 @@ CREATE INDEX IF NOT EXISTS idx_chat_threads_scheduled_job
     WHERE scheduled_job_id IS NOT NULL;
 "#;
 
+/// Version 20 (Issue #115a, ADR-063): first-class encrypted `emails` and `calendar_events` tables.
+///
+/// Non-PII metadata columns stay indexed in SQLite for fast date-range, source, unread, and status
+/// queries; every PII field (`from`, `to`, `cc`, `subject`, `snippet`, `body_preview`, `labels`,
+/// `title`, `location`, `description_preview`, `attendees`, `organizer`, `html_link`, etc.) is
+/// sealed in `payload_enc` via `VaultCipher` under a row-bound AEAD AAD (`emails:payload:...` /
+/// `calendar_events:payload:...`), and optional embeddings are sealed in `embedding_enc` under
+/// `emails:embedding:...` / `calendar_events:embedding:...`. No plaintext PII or FTS copy exists
+/// on disk.
+const MIGRATION_V20: &str = r#"
+CREATE TABLE IF NOT EXISTS emails (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    thread_key TEXT,
+    received_at TEXT NOT NULL,
+    is_unread INTEGER NOT NULL DEFAULT 0 CHECK (is_unread IN (0, 1)),
+    trust TEXT NOT NULL DEFAULT 'untrusted_external',
+    payload_enc BLOB NOT NULL,
+    embedding_enc BLOB,
+    embedding_model TEXT,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    ingested_at TEXT,
+    UNIQUE(source, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails(received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_emails_ingested ON emails(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_emails_embedding_model ON emails(embedding_model);
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    calendar_id TEXT NOT NULL DEFAULT 'primary',
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    all_day INTEGER NOT NULL DEFAULT 0 CHECK (all_day IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'tentative', 'cancelled')),
+    trust TEXT NOT NULL DEFAULT 'untrusted_external',
+    payload_enc BLOB NOT NULL,
+    embedding_enc BLOB,
+    embedding_model TEXT,
+    updated_at TEXT NOT NULL,
+    ingested_at TEXT,
+    UNIQUE(source, calendar_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_starts_ends ON calendar_events(starts_at, ends_at);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_source_starts ON calendar_events(source, starts_at);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_ingested ON calendar_events(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_embedding_model ON calendar_events(embedding_model);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -883,6 +937,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![19_i64, &now],
+        )?;
+    }
+    let has_v20: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 20)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v20 {
+        tx.execute_batch(MIGRATION_V20)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![20_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1781,5 +1847,96 @@ mod tests {
             )
             .expect("row");
         assert_eq!((v19, failures, delivery, owner), (1, 0, None, None));
+    }
+
+    /// Issue #115a (`ADR-063`): a version-19 database gains the encrypted `emails` and
+    /// `calendar_events` tables and their indexes once, enforcing closed status/boolean checks
+    /// and unique `(source, external_id)` / `(source, calendar_id, external_id)` constraints.
+    /// Fails without V20 (`no such table: emails`).
+    #[test]
+    fn version_19_database_gains_encrypted_email_and_calendar_tables_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+            MIGRATION_V18,
+            MIGRATION_V19,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''),
+                       (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, ''), (18, ''), (19, '');",
+        )
+        .expect("v19");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let v20: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 20",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v20");
+        assert_eq!(v20, 1);
+
+        for table in ["emails", "calendar_events"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |r| r.get(0),
+                )
+                .expect("table");
+            assert!(exists, "{table}");
+            // Verify zero plaintext PII columns exist on disk.
+            let cols: Vec<String> = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .expect("cols")
+                .query_map([], |r| r.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("names");
+            for forbidden in ["subject", "from", "snippet", "body", "title", "location", "attendees"] {
+                assert!(
+                    !cols.iter().any(|c| c == forbidden),
+                    "{table} must not store plaintext column {forbidden}: {cols:?}"
+                );
+            }
+        }
+
+        // Closed CHECK constraints reject invalid calendar event status and non-boolean flags.
+        assert!(conn
+            .execute(
+                "INSERT INTO calendar_events (id, source, external_id, starts_at, ends_at, status, payload_enc, updated_at)
+                 VALUES ('c1', 's', 'e1', '2026-12-09T00:00:00Z', '2026-12-09T01:00:00Z', 'bogus', x'00', '2026-12-09T00:00:00Z')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO emails (id, source, external_id, received_at, is_unread, payload_enc, updated_at)
+                 VALUES ('e1', 's', 'm1', '2026-12-09T00:00:00Z', 2, x'00', '2026-12-09T00:00:00Z')",
+                [],
+            )
+            .is_err());
     }
 }

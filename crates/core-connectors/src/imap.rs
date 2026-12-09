@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use core_store::{SyncCursor, SyncCursorStore};
-use core_types::{DomainTag, RawCapture, TrustTaint};
+use core_types::{DomainTag, EmailRecord, RawCapture, TrustTaint, MAX_EMAIL_SNIPPET_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
@@ -453,6 +453,7 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
         let target_set: HashSet<u32> = target_uids.iter().copied().collect();
         let mut seen_uids = HashSet::new();
         let mut items = Vec::with_capacity(fetched.len());
+        let mut email_records = Vec::with_capacity(fetched.len());
         let mut parse_errors = Vec::new();
         let mut suppressed = 0usize;
 
@@ -470,7 +471,10 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
                 &msg,
                 now,
             ) {
-                Ok(item) => items.push(item),
+                Ok((item, email_record)) => {
+                    items.push(item);
+                    email_records.push(email_record);
+                }
                 Err(err_msg) => push_capped_error(&mut parse_errors, &mut suppressed, err_msg),
             }
         }
@@ -489,6 +493,11 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
             .sink
             .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
             .await;
+        if !email_records.is_empty() {
+            if let Err(err) = self.sink.store().upsert_emails(&email_records).await {
+                stats.errors.push(err.to_string());
+            }
+        }
         let had_transient_store_errors = !stats.errors.is_empty();
         stats.errors.extend(parse_errors);
 
@@ -2231,13 +2240,30 @@ pub fn clean_stored_mime_body(body: &str) -> Option<String> {
     None
 }
 
+fn imap_snippet(body: &str) -> String {
+    let flat: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS).is_none() {
+        return flat;
+    }
+    match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
+        None => flat,
+        Some((end, _)) => format!("{}…", &flat[..end]),
+    }
+}
+
 fn imap_message_to_ingest_item(
     source_slug: &str,
     mailbox: &str,
     uid_validity: u32,
     msg: &FetchedImapMessage,
     now: DateTime<Utc>,
-) -> Result<IngestItem, String> {
+) -> Result<(IngestItem, EmailRecord), String> {
     // Deterministic dedup_key over (source_slug, mailbox, uid_validity, uid).
     let canonical_key = format!("{mailbox}\0{uid_validity}\0{}", msg.uid);
     let dedup_key = compute_dedup_key(source_slug, "imap_email", canonical_key.as_bytes());
@@ -2298,9 +2324,37 @@ fn imap_message_to_ingest_item(
         .and_then(|dt| validate_timestamp_bounds(dt).ok())
         .unwrap_or(now);
 
+    let source = format!("imap:{source_slug}");
+    let email_record = EmailRecord {
+        id,
+        source: source.clone(),
+        external_id: format!("{mailbox}:{uid_validity}:{}", msg.uid),
+        thread_key: headers.message_id.clone(),
+        message_id: headers.message_id.clone(),
+        from: from.to_owned(),
+        to: to
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        cc: Vec::new(),
+        subject: subject.to_owned(),
+        snippet: imap_snippet(body_trimmed),
+        body_preview: body_trimmed.to_owned(),
+        labels: vec![mailbox.to_owned()],
+        account_label: Some(source_slug.to_owned()),
+        received_at,
+        is_unread: false,
+        has_attachment: false,
+        trust: TrustTaint::UntrustedExternal,
+        updated_at: now,
+        deleted_at: None,
+    };
+
     let capture = RawCapture {
         id,
-        source: format!("imap:{source_slug}"),
+        source,
         content,
         domain: DomainTag::Email,
         trust: TrustTaint::UntrustedExternal,
@@ -2310,7 +2364,7 @@ fn imap_message_to_ingest_item(
         consolidated: false,
     };
 
-    Ok(IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)))
+    Ok((IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), email_record))
 }
 
 #[cfg(test)]
