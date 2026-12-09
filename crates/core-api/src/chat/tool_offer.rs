@@ -187,7 +187,7 @@ pub(super) async fn offered_tools(
         thread_taint: &thread.taint_domains,
         request,
     });
-    if !search_conversations && web_search && searches && tools.len() < tools::MAX_OFFERED {
+    if web_search && searches && tools.len() < tools::MAX_OFFERED {
         tools.push(crate::web_search::tool_definition());
     }
     let mut pin_local = (cloud_takes_tools
@@ -250,6 +250,11 @@ fn search_conversations_offered(
             .verified_cards
             .iter()
             .all(|c| c.taint_domains().into_iter().all(|d| d == DomainTag::Public));
+    // Issue #110 review (SF1): never hijack purely `Public` turns (whether no-cloud or CLI
+    // `force_local`) so public questions never lose `web__search`.
+    if is_purely_public {
+        return false;
+    }
     match body.target {
         RouteTarget::ForceCloud => false,
         RouteTarget::ForceLocal => true,

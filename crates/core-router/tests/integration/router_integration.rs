@@ -2105,3 +2105,85 @@ async fn auto_turns_with_tools_stay_local_when_the_cloud_cannot_use_them() {
     assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
     assert_eq!((local_mock.hit_count(), cloud_mock.hit_count()), (1, 1));
 }
+
+/// Issue #110 review (SF2, fails without `|| req.force_local_only` in `router.rs`): under
+/// `OpenDefault` with an unpinned clean Round 1, a tool follow-up carrying `force_local_only = true`
+/// (e.g. from `personal__search_conversations`) MUST persist its stored reply with `pinned_local = true`
+/// and reason `"local_only_policy_or_thread_lock"`, so later cloud turns never carry quoted past chats.
+#[tokio::test]
+async fn force_local_only_follow_up_pins_stored_reply_under_open_default() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, _local_mock) = spawn_mock_openai_server(&["Quoted from past conversation."]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3:8b".to_owned(),
+            ..Default::default()
+        },
+        cloud: None,
+        request_timeout_secs: 30,
+    };
+    let router = ModelRouter::new(
+        config,
+        PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault),
+        store.clone(),
+        store.clone(),
+    )
+    .expect("router");
+
+    let thread = create_clean_thread(&store).await;
+    // Seed an unpinned clean Round-1 user message (`pinned_local: false`) under OpenDefault.
+    store
+        .append_message(&core_types::ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id: thread,
+            role: ChatRole::User,
+            content: "What did we discuss in our earlier conversation?".to_owned(),
+            domains: BTreeSet::from([DomainTag::Notes]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            pinned_local: false,
+            cards: Vec::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .expect("seed user message");
+
+    let mut follow = RouteRequest::new(
+        thread,
+        "What did we discuss in our earlier conversation?",
+        [DomainTag::Notes],
+        TrustTaint::TrustedUser,
+    );
+    follow.target = RouteTarget::ForceLocal;
+    follow.continues_turn = true;
+    follow.answer_only = true;
+    follow.force_local_only = true;
+
+    let turn = router
+        .route_stream(follow)
+        .await
+        .expect("route follow-up")
+        .collect_and_persist()
+        .await
+        .expect("persist follow-up");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+
+    let events = store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let detail: Value = serde_json::from_str(&events[0].detail_json).expect("detail");
+    assert_eq!(detail["reason"], "local_only_policy_or_thread_lock");
+
+    let messages = store.list_messages(thread, None).await.expect("messages");
+    let reply = messages
+        .iter()
+        .find(|m| m.role == ChatRole::Assistant)
+        .expect("stored assistant reply");
+    assert!(
+        reply.pinned_local,
+        "force_local_only tool follow-up must be stored with pinned_local = true under OpenDefault"
+    );
+}

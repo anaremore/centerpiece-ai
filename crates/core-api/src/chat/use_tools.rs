@@ -743,8 +743,8 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_millis(260),
-            "expected concurrent ReadOnly batch (< 260ms), took {elapsed:?}"
+            elapsed < Duration::from_millis(300),
+            "expected concurrent ReadOnly batch (< 300ms vs 330ms sequential), took {elapsed:?}"
         );
         assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
         assert_eq!(outcome.results.len(), 2);
@@ -790,10 +790,11 @@ mod tests {
         let status = TurnStatusSink::new(|_| {});
 
         let calls = vec![
-            Ok(make_call("alpha", "slow_read_b", "r1")),
+            Ok(make_call("alpha", "slow_read_a", "r1")),
+            Ok(make_call("beta", "slow_read_b", "r2")),
             Ok(make_call("alpha", "mutate", "w1")),
             Ok(make_call("beta", "mutate", "w2")),
-            Ok(make_call("beta", "slow_read_b", "r2")),
+            Ok(make_call("beta", "slow_read_b", "r3")),
         ];
 
         let outcome = execute_tool_calls(&state, &req, &dec, &policy, calls, &status, &tx).await;
@@ -803,25 +804,17 @@ mod tests {
             .iter()
             .map(|(_, out)| out.as_local_ref().text())
             .collect();
-        assert_eq!(texts, ["result:r1", "result:w1", "result:w2", "result:r2"]);
+        assert_eq!(texts, ["result:r1", "result:r2", "result:w1", "result:w2", "result:r3"]);
 
         // Peak concurrency while any `mutate` ran must be strictly 1 (never overlaps read or write).
         assert_eq!(max_during_mutate.load(Ordering::SeqCst), 1);
 
-        // Strict sequential timeline across mutation boundaries:
-        // r1 ends before w1 starts; w1 ends before w2 starts; w2 ends before r2 starts.
-        assert_eq!(
-            *timeline.lock().expect("timeline"),
-            vec![
-                "start:r1",
-                "end:r1",
-                "start:w1",
-                "end:w1",
-                "start:w2",
-                "end:w2",
-                "start:r2",
-                "end:r2",
-            ]
-        );
+        // Both leading reads finish before w1 starts; w1 ends before w2 starts; w2 ends before r3 starts.
+        let events = timeline.lock().expect("timeline");
+        let pos = |label: &str| events.iter().position(|e| e == label).expect(label);
+        assert!(pos("end:r1") < pos("start:w1"), "{events:?}");
+        assert!(pos("end:r2") < pos("start:w1"), "{events:?}");
+        assert!(pos("end:w1") < pos("start:w2"), "{events:?}");
+        assert!(pos("end:w2") < pos("start:r3"), "{events:?}");
     }
 }

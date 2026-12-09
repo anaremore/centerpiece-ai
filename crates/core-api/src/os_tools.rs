@@ -118,15 +118,9 @@ const MAX_LISTED: usize = 8;
 const MAX_LISTED_TITLE_CHARS: usize = 60;
 
 /// Single-word cues that the user is asking about an earlier chat or conversation.
-const PAST_CONVERSATION_WORDS: &[&str] = &[
-    "conversation",
-    "conversations",
-    "chat",
-    "chats",
-    "earlier",
-    "before",
-    "previously",
-];
+/// Issue #110 review (SF1): excludes generic temporal words (`before`, `earlier`, `previously`,
+/// bare `chat`) so ordinary public or task turns never lose `web__search` or get pinned local.
+const PAST_CONVERSATION_WORDS: &[&str] = &["conversation", "conversations", "chats"];
 
 /// Multi-word cues that the user is asking to recall or quote a past discussion.
 const PAST_CONVERSATION_PHRASES: &[&[&str]] = &[
