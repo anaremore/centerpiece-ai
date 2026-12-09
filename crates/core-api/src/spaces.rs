@@ -94,6 +94,8 @@ pub async fn update(
             .await?
             .ok_or_else(|| ApiError::not_found("space"))?;
         state.consents.forget_turns();
+        // Issue #91 (`ADR-074`): Space edits can change domain floor or project brief overlap.
+        state.ask_cloud_drafts.forget_all();
         let event = audit_event(
             actor,
             "space_updated",
@@ -125,6 +127,8 @@ pub async fn delete(
             return Err(ApiError::not_found("space"));
         }
         state.consents.forget_turns();
+        // Issue #91 (`ADR-074`): Space edits can change domain floor or project brief overlap.
+        state.ask_cloud_drafts.forget_all();
         let event = audit_event(actor, "space_deleted", "deleted", json!({ "space_id": id }));
         state.store.append_audit_event(&event).await?;
         Ok(StatusCode::NO_CONTENT)

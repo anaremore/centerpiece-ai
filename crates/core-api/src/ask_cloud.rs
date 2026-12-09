@@ -41,14 +41,14 @@ use chrono::{DateTime, Duration, Utc};
 use core_router::{
     is_strict_local_policy,
     prompt::{render_verified_cards, sanitize_context_data, TRAILING_GUARDRAIL_INSTRUCTION},
-    scrub_hard_pii, LocalPriority, RouterError,
+    scrub_hard_pii, ApprovedDeidentifiedQuestion, LocalPriority, RouterError,
 };
 use core_store::{AuditStore, SecretVaultStore, SpaceStore, ThreadStore};
 use core_types::{ChatMessage, ChatRole, DomainTag, TrustTaint};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -64,6 +64,8 @@ use crate::{
 pub const MAX_DEIDENTIFIED_CHARS: usize = 600;
 /// Maximum number of pending ask-cloud drafts kept in RAM at once (oldest evicted first).
 pub const MAX_PENDING_DRAFTS: usize = 32;
+/// Maximum number of server-scanned payload hashes remembered per pending draft.
+pub const MAX_SCANNED_HASHES_PER_DRAFT: usize = 32;
 /// Lifetime of a pending draft in seconds.
 pub const DRAFT_TTL_SECS: i64 = 120;
 /// Lifetime of a pending draft as a `std::time::Duration`.
@@ -157,42 +159,62 @@ pub fn scan_deidentified_payload_with_set(
 
 // --- Layer 1: Hard PII (Hard Block) ---------------------------------------------------------
 
+/// Folds fullwidth ASCII (`U+FF01..=U+FF5E`, including `＠` and `０..９`), ideographic space
+/// (`U+3000`), small commercial at (`U+FE6B`), and common Unicode hyphen/dash lookalikes into
+/// plain ASCII before Layer 1 hard-PII scanning. Zero panics, linear time.
+fn fold_fullwidth_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mapped = match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            '\u{FE6B}' => '@',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}'
+            | '\u{FE63}' => '-',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 fn scan_layer1_hard_pii(text: &str) -> Vec<String> {
+    let folded = fold_fullwidth_ascii(text);
     let mut categories: BTreeSet<&'static str> = BTreeSet::new();
 
     // 1a. Core deterministic hard-PII scrubber (API keys, PEM private keys, SSNs, payment cards).
-    let scrub = scrub_hard_pii(text);
+    let scrub = scrub_hard_pii(&folded);
     for kind in &scrub.redactions {
         categories.insert(kind.as_str());
     }
-    if scrub.scrubbed != text && categories.is_empty() {
+    if scrub.scrubbed != folded && categories.is_empty() {
         categories.insert("hard_pii");
     }
 
     // 1b. Additional deterministic linear scans for emails, phones, SSNs, tokens, IPs, URLs,
     // street addresses, and account/routing numbers.
-    if contains_email(text) {
+    if contains_email(&folded) {
         categories.insert("email");
     }
-    if contains_phone(text) {
+    if contains_phone(&folded) {
         categories.insert("phone");
     }
-    if contains_ssn_pattern(text) {
+    if contains_ssn_pattern(&folded) {
         categories.insert("ssn");
     }
-    if contains_api_or_bearer_token(text) {
+    if contains_api_or_bearer_token(&folded) {
         categories.insert("api_key");
     }
-    if contains_ipv4(text) || contains_ipv6(text) {
+    if contains_ipv4(&folded) || contains_ipv6(&folded) {
         categories.insert("ip_address");
     }
-    if contains_url_with_path_or_query(text) {
+    if contains_url_with_path_or_query(&folded) {
         categories.insert("url");
     }
-    if contains_street_address(text) {
+    if contains_street_address(&folded) {
         categories.insert("street_address");
     }
-    if contains_account_or_routing_number(text) {
+    if contains_account_or_routing_number(&folded) {
         categories.insert("account_number");
     }
 
@@ -250,9 +272,10 @@ fn contains_email(text: &str) -> bool {
     false
 }
 
-/// Detects US and international phone numbers (e.g. `(555) 123-4567`, `555-123-4567`,
-/// `555.123.4567`, `+1 555 123 4567`, `+44 20 7946 0958`) while ignoring ISO dates (`2026-04-12`)
-/// and currency figures (`$1,234.56`).
+/// Detects US, international, and standalone 10-15 digit phone numbers (e.g. `(555) 123-4567`,
+/// `555-123-4567`, `555.123.4567`, `+1 555 123 4567`, `+44 20 7946 0958`, `5551234567`) while
+/// ignoring ISO dates (`2026-04-12`) and currency figures (`$1,234.56`), and never skipping a
+/// phone number that immediately follows a date or reference number.
 fn contains_phone(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -278,24 +301,51 @@ fn contains_phone(text: &str) -> bool {
         }
 
         let start = i;
-        let has_plus = bytes[i] == b'+';
+        // Skip ISO date `YYYY-MM-DD` cleanly so a phone number right after it (e.g.
+        // `"Seen on 2026-04-12 (555) 234-5678"`) is never swallowed into an oversized run.
+        if bytes.len() >= start + 10
+            && text.is_char_boundary(start + 10)
+            && looks_like_iso_date(&text[start..start + 10])
+            && (bytes.len() == start + 10
+                || (!bytes[start + 10].is_ascii_digit() && bytes[start + 10] != b'-'))
+        {
+            i = start + 10;
+            continue;
+        }
+
         let mut digits = 0usize;
         let mut sep_count = 0usize;
+        let mut has_plus = bytes[start] == b'+';
         let mut has_paren = false;
         let mut has_dot_or_dash = false;
-        let mut end = i;
-        while end < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && end - start < 40 {
             let b = bytes[end];
             if b.is_ascii_digit() {
                 digits += 1;
                 end += 1;
+                if digits > 15 {
+                    break;
+                }
             } else if matches!(b, b'-' | b'.' | b' ' | b'(' | b')' | b'+') {
                 if end == start && b == b'+' {
+                    has_plus = true;
                     end += 1;
                     continue;
                 }
                 if b == b'+' {
                     break;
+                }
+                // Check a completed formatted phone prefix before a space so a trailing number
+                // (e.g. `"555-234-5678 123456"`) cannot push the run over 15 digits.
+                if b == b' '
+                    && (10..=15).contains(&digits)
+                    && (has_plus || has_paren || (has_dot_or_dash && sep_count >= 2))
+                {
+                    let prefix = text[start..end].trim_end_matches([' ', '-', '.']);
+                    if !looks_like_iso_date(prefix) {
+                        return true;
+                    }
                 }
                 if matches!(b, b'(' | b')') {
                     has_paren = true;
@@ -316,22 +366,49 @@ fn contains_phone(text: &str) -> bool {
                 break;
             }
         }
-        // Trim trailing separators.
-        while end > start && !bytes[end - 1].is_ascii_digit() && bytes[end - 1] != b')' {
-            end -= 1;
+        // Trim trailing separators so sentence punctuation (e.g. `"5551234567."`) doesn't skew counts.
+        let mut trimmed_end = end;
+        while trimmed_end > start
+            && !bytes[trimmed_end - 1].is_ascii_digit()
+            && bytes[trimmed_end - 1] != b')'
+        {
+            trimmed_end -= 1;
         }
-        let candidate = &text[start..end];
-        let trailing_alnum = end < bytes.len() && bytes[end].is_ascii_alphanumeric();
-        if !trailing_alnum && (10..=15).contains(&digits) && !looks_like_iso_date(candidate) {
-            if has_plus || has_paren || (has_dot_or_dash && sep_count >= 2) {
+        let candidate = &text[start..trimmed_end];
+        let trailing_alnum =
+            trimmed_end < bytes.len() && bytes[trimmed_end].is_ascii_alphanumeric();
+        let cand_digits = candidate.bytes().filter(u8::is_ascii_digit).count();
+        if !trailing_alnum && (10..=15).contains(&cand_digits) && !looks_like_iso_date(candidate) {
+            let cand_has_plus = candidate.starts_with('+');
+            let cand_has_paren = candidate.bytes().any(|b| matches!(b, b'(' | b')'));
+            let cand_has_dot_or_dash = candidate.bytes().any(|b| matches!(b, b'-' | b'.'));
+            let cand_seps = candidate
+                .bytes()
+                .filter(|b| matches!(b, b'-' | b'.' | b' ' | b'(' | b')'))
+                .count();
+            if cand_has_plus || cand_has_paren || (cand_has_dot_or_dash && cand_seps >= 2) {
                 return true;
             }
             // Space-separated 10-15 digit phone with at least 2 spaces (e.g. `555 123 4567`).
-            if candidate.matches(' ').count() >= 2 && sep_count >= 2 {
+            if candidate.matches(' ').count() >= 2 && cand_seps >= 2 {
+                return true;
+            }
+            // Standalone 10-15 digit run (e.g. `"Call 5551234567 tonight"`).
+            if cand_seps == 0 {
                 return true;
             }
         }
-        i = end.max(start + 1);
+
+        // Advance past ONLY the first digit token (or leading `+`/`(`) so a preceding reference
+        // number (`"Ref 123456 555-234-5678"`) never skips the phone number after it.
+        let mut next_i = start;
+        if matches!(bytes[next_i], b'+' | b'(') {
+            next_i += 1;
+        }
+        while next_i < bytes.len() && bytes[next_i].is_ascii_digit() {
+            next_i += 1;
+        }
+        i = next_i.max(start + 1);
     }
     false
 }
@@ -635,7 +712,49 @@ fn contains_account_or_routing_number(text: &str) -> bool {
         }
 
         let lower = clean.to_ascii_lowercase();
-        if !LABELS.contains(&lower.as_str()) {
+        // Catch unspaced label + delimiter + digits (`account#48291044`, `MRN:48291044`,
+        // `acct_id=48291044`) and directly concatenated label + digits (`MRN48291044`).
+        let sub_parts: Vec<&str> = raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if sub_parts.len() >= 2 && LABELS.contains(&sub_parts[0].to_ascii_lowercase().as_str()) {
+            let mut rest_digits = 0usize;
+            let mut saw_value = false;
+            for part in &sub_parts[1..] {
+                let part_lower = part.to_ascii_lowercase();
+                if !saw_value && FILLERS.contains(&part_lower.as_str()) {
+                    continue;
+                }
+                saw_value = true;
+                rest_digits += part.bytes().filter(u8::is_ascii_digit).count();
+                if rest_digits >= 4 {
+                    return true;
+                }
+            }
+        } else if sub_parts.len() == 1 {
+            let single = sub_parts[0];
+            let alpha_end = single
+                .bytes()
+                .take_while(u8::is_ascii_alphabetic)
+                .count();
+            if alpha_end > 0
+                && alpha_end < single.len()
+                && LABELS.contains(&single[..alpha_end].to_ascii_lowercase().as_str())
+                && single[alpha_end..].bytes().all(|b| b.is_ascii_digit())
+                && single.len() - alpha_end >= 4
+            {
+                return true;
+            }
+        }
+
+        let token_is_label = LABELS.contains(&lower.as_str())
+            || (!sub_parts.is_empty()
+                && LABELS.contains(&sub_parts[0].to_ascii_lowercase().as_str())
+                && sub_parts[1..]
+                    .iter()
+                    .all(|p| FILLERS.contains(&p.to_ascii_lowercase().as_str())));
+        if !token_is_label {
             continue;
         }
         // Inspect the next 1..=3 tokens (skipping optional filler words like "number", "no.", "id").
@@ -742,9 +861,17 @@ fn distinctive_numbers(text: &str) -> Vec<(String, String)> {
                     .strip_suffix(".00")
                     .unwrap_or(&normalized_digits);
                 out.push((format!("{sym}{base}"), format!("{sym}{num_clean}")));
+                // Also index the bare number when `>= 4` digits so `"$14,250"` and `"14,250 USD"`
+                // overlap in both directions.
+                if digit_count >= 4 {
+                    out.push((base.to_owned(), format!("{sym}{num_clean}")));
+                }
             }
         } else if digit_count >= 4 {
-            out.push((normalized_digits, num_clean.to_owned()));
+            let base = normalized_digits
+                .strip_suffix(".00")
+                .unwrap_or(&normalized_digits);
+            out.push((base.to_owned(), num_clean.to_owned()));
         }
     }
     out
@@ -819,11 +946,17 @@ fn scan_layer3_private_overlap(text: &str, private_turn_texts: &[&str]) -> Vec<S
             if warnings.len() >= MAX_WARNINGS_PER_LAYER {
                 break;
             }
-            if private_nums.contains(&norm) && seen_warnings.insert(format!("num:{norm}")) {
-                let is_currency = display
-                    .chars()
-                    .next()
-                    .is_some_and(|c| matches!(c, '$' | '€' | '£' | '¥'));
+            let is_currency = display
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '$' | '€' | '£' | '¥'));
+            let digit_count = norm.bytes().filter(u8::is_ascii_digit).count();
+            let dedup_key = if is_currency && digit_count < 4 {
+                format!("num:{norm}")
+            } else {
+                format!("num:{}", norm.trim_start_matches(['$', '€', '£', '¥']))
+            };
+            if private_nums.contains(&norm) && seen_warnings.insert(dedup_key) {
                 let label = if is_currency {
                     "Exact amount from your private turn"
                 } else {
@@ -845,11 +978,26 @@ pub struct PendingDraft {
     pub thread_id: Uuid,
     pub message_id: Uuid,
     pub original_user_prompt: Zeroizing<String>,
+    pub original_user_trust: TrustTaint,
     pub original_assistant_reply: Zeroizing<String>,
     pub private_context_snapshot: Vec<Zeroizing<String>>,
     pub private_domains: BTreeSet<DomainTag>,
     pub draft_text: Zeroizing<String>,
+    /// Bounded list of server-scanned payload SHA-256 digests (`MAX_SCANNED_HASHES_PER_DRAFT`).
+    pub scanned_hashes: Vec<[u8; 32]>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl PendingDraft {
+    /// Constant-time check that `hash` was previously scanned by the server for this draft.
+    #[must_use]
+    pub fn has_scanned_hash(&self, hash: &[u8; 32]) -> bool {
+        let mut matched = Choice::from(0u8);
+        for candidate in &self.scanned_hashes {
+            matched |= candidate.ct_eq(hash);
+        }
+        bool::from(matched)
+    }
 }
 
 impl fmt::Debug for PendingDraft {
@@ -858,7 +1006,9 @@ impl fmt::Debug for PendingDraft {
             .field("draft_id", &self.draft_id)
             .field("thread_id", &self.thread_id)
             .field("message_id", &self.message_id)
+            .field("original_user_trust", &self.original_user_trust)
             .field("private_domains", &self.private_domains)
+            .field("scanned_hashes_len", &self.scanned_hashes.len())
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
@@ -934,8 +1084,8 @@ impl AskCloudDraftStore {
         (id, expires_at)
     }
 
-    /// Reads the private context snapshot for `/scan` or pre-execute validation without consuming
-    /// the draft. Removes and reports [`DraftLookupError::Expired`] if past TTL.
+    /// Reads the private context snapshot for `/scan` without consuming the draft. Removes and
+    /// reports [`DraftLookupError::Expired`] if past TTL.
     pub fn peek_private_context(
         &self,
         draft_id: Uuid,
@@ -954,6 +1104,61 @@ impl AskCloudDraftStore {
             return Err(DraftLookupError::Expired);
         }
         Ok(entry.private_context_snapshot.clone())
+    }
+
+    /// Records a server-scanned payload SHA-256 digest on `(draft_id, thread_id)`, keeping at
+    /// most [`MAX_SCANNED_HASHES_PER_DRAFT`] entries (oldest evicted first).
+    pub fn record_scanned_hash(
+        &self,
+        draft_id: Uuid,
+        thread_id: Uuid,
+        hash: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<(), DraftLookupError> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = entries.get_mut(&draft_id) else {
+            return Err(DraftLookupError::NotFound);
+        };
+        if entry.thread_id != thread_id {
+            return Err(DraftLookupError::NotFound);
+        }
+        if now >= entry.expires_at {
+            entries.remove(&draft_id);
+            return Err(DraftLookupError::Expired);
+        }
+        if !entry.has_scanned_hash(&hash) {
+            if entry.scanned_hashes.len() >= MAX_SCANNED_HASHES_PER_DRAFT {
+                entry.scanned_hashes.remove(0);
+            }
+            entry.scanned_hashes.push(hash);
+        }
+        Ok(())
+    }
+
+    /// Reads the private context snapshot and verifies (in constant time) whether `hash` was
+    /// previously scanned by the server for `(draft_id, thread_id)` without consuming the draft.
+    pub fn peek_for_execute(
+        &self,
+        draft_id: Uuid,
+        thread_id: Uuid,
+        hash: &[u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<Zeroizing<String>>, bool), DraftLookupError> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = entries.get(&draft_id) else {
+            return Err(DraftLookupError::NotFound);
+        };
+        if entry.thread_id != thread_id {
+            return Err(DraftLookupError::NotFound);
+        }
+        if now >= entry.expires_at {
+            entries.remove(&draft_id);
+            return Err(DraftLookupError::Expired);
+        }
+        Ok((
+            entry.private_context_snapshot.clone(),
+            entry.has_scanned_hash(hash),
+        ))
     }
 
     /// Atomically removes and returns the pending draft for `/execute` (single-use replay
@@ -1007,10 +1212,16 @@ impl AskCloudDraftStore {
 
 // --- SHA-256 & Text Helpers -----------------------------------------------------------------
 
+/// Computes raw `SHA-256(text)` bytes over exact UTF-8 bytes.
+#[must_use]
+pub(crate) fn sha256_bytes(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
 /// Computes lowercase hex `SHA-256(text)` over exact UTF-8 bytes.
 #[must_use]
 pub fn sha256_hex(text: &str) -> String {
-    let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+    let digest = sha256_bytes(text);
     encode_hex(&digest)
 }
 
@@ -1217,21 +1428,30 @@ pub async fn draft(
         .ok_or_else(|| ApiError::not_found("message"))?;
     let target = &messages[target_idx];
 
-    let (user_msg, assistant_msg): (Option<&ChatMessage>, Option<&ChatMessage>) = match target.role
-    {
+    let (user_msg, assistant_msg, sibling_assistants): (
+        Option<&ChatMessage>,
+        Option<&ChatMessage>,
+        Vec<&ChatMessage>,
+    ) = match target.role {
         ChatRole::Assistant => {
-            let prompt = messages[..target_idx]
+            // Walk back past consecutive sibling `Assistant` messages (e.g. when re-asking from
+            // a previously joined reply) to find the originating `User` message.
+            let user_idx = messages[..target_idx]
                 .iter()
-                .rev()
-                .take_while(|m| m.role != ChatRole::Assistant)
-                .find(|m| m.role == ChatRole::User);
-            (prompt, Some(target))
+                .rposition(|m| m.role == ChatRole::User);
+            let prompt = user_idx.map(|idx| &messages[idx]);
+            let sibling_start = user_idx.map_or(0, |idx| idx + 1);
+            let siblings = messages[sibling_start..target_idx]
+                .iter()
+                .filter(|m| m.role == ChatRole::Assistant)
+                .collect();
+            (prompt, Some(target), siblings)
         }
         ChatRole::User => {
             let reply = messages
                 .get(target_idx + 1)
                 .filter(|m| m.role == ChatRole::Assistant);
-            (Some(target), reply)
+            (Some(target), reply, Vec::new())
         }
         ChatRole::System | ChatRole::Tool => {
             return Err(ApiError::invalid(
@@ -1243,6 +1463,7 @@ pub async fn draft(
     let original_user_prompt = user_msg
         .map(|m| m.content.clone())
         .unwrap_or_default();
+    let original_user_trust = user_msg.map_or(TrustTaint::TrustedUser, |m| m.trust);
     let original_assistant_reply = assistant_msg
         .map(|m| m.content.clone())
         .unwrap_or_default();
@@ -1254,13 +1475,8 @@ pub async fn draft(
     if let Some(a) = assistant_msg {
         private_domains.extend(a.domains.iter().copied());
     }
-    if let Some(space_id) = thread.space_id {
-        if let Some(space) = state.store.get_space(space_id).await? {
-            private_domains.insert(space.domain);
-        }
-    }
-    if private_domains.is_empty() {
-        private_domains.insert(DomainTag::Notes);
+    for sib in &sibling_assistants {
+        private_domains.extend(sib.domains.iter().copied());
     }
 
     let mut private_context_snapshot: Vec<Zeroizing<String>> = Vec::new();
@@ -1272,6 +1488,31 @@ pub async fn draft(
     }
     if let Some(cards_digest) = assistant_msg.and_then(|m| render_verified_cards(&m.cards)) {
         private_context_snapshot.push(Zeroizing::new(cards_digest));
+    }
+    for sib in &sibling_assistants {
+        if !sib.content.trim().is_empty() {
+            private_context_snapshot.push(Zeroizing::new(sib.content.clone()));
+        }
+        if let Some(cards_digest) = render_verified_cards(&sib.cards) {
+            private_context_snapshot.push(Zeroizing::new(cards_digest));
+        }
+    }
+    if let Some(space_id) = thread.space_id {
+        if let Some(space) = state.store.get_space(space_id).await? {
+            private_domains.insert(space.domain);
+            if space.domain != DomainTag::Public {
+                private_domains.remove(&DomainTag::Public);
+            }
+            if !space.name.trim().is_empty() {
+                private_context_snapshot.push(Zeroizing::new(space.name.clone()));
+            }
+            if !space.brief.trim().is_empty() {
+                private_context_snapshot.push(Zeroizing::new(space.brief.clone()));
+            }
+        }
+    }
+    if private_domains.is_empty() {
+        private_domains.insert(DomainTag::Notes);
     }
 
     // Build strictly local draft prompt (never leaves this device).
@@ -1320,7 +1561,8 @@ pub async fn draft(
         .map(|s| s.as_str())
         .collect();
     let scan = scan_deidentified_payload_with_set(&draft_text, &entity_set, &private_refs);
-    let payload_sha256 = sha256_hex(&draft_text);
+    let payload_hash = sha256_bytes(&draft_text);
+    let payload_sha256 = encode_hex(&payload_hash);
 
     let now = Utc::now();
     let draft_id = Uuid::new_v4();
@@ -1329,10 +1571,12 @@ pub async fn draft(
         thread_id,
         message_id: body.message_id,
         original_user_prompt: Zeroizing::new(original_user_prompt),
+        original_user_trust,
         original_assistant_reply: Zeroizing::new(original_assistant_reply),
         private_context_snapshot,
         private_domains,
         draft_text: Zeroizing::new(draft_text.clone()),
+        scanned_hashes: vec![payload_hash],
         expires_at: now,
     };
     let (draft_id, expires_at) = state.ask_cloud_drafts.put(pending, now);
@@ -1375,7 +1619,12 @@ pub async fn scan(
     let entity_set = state.entities.snapshot(&state).await?;
     let private_refs: Vec<&str> = private_snapshot.iter().map(|s| s.as_str()).collect();
     let scan = scan_deidentified_payload_with_set(&body.text, &entity_set, &private_refs);
-    let payload_sha256 = sha256_hex(&body.text);
+    let payload_hash = sha256_bytes(&body.text);
+    state
+        .ask_cloud_drafts
+        .record_scanned_hash(body.draft_id, thread_id, payload_hash, Utc::now())
+        .map_err(DraftLookupError::into_api_error)?;
+    let payload_sha256 = encode_hex(&payload_hash);
 
     Ok(Json(ScanResponse {
         payload_sha256,
@@ -1383,13 +1632,50 @@ pub async fn scan(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn append_ask_cloud_audit(
+    state: &AppState,
+    actor: Actor,
+    thread_id: Uuid,
+    message_id: Uuid,
+    joined_message_id: Option<Uuid>,
+    payload_sha256: &str,
+    char_len: usize,
+    warning_count: usize,
+    provider: Option<&str>,
+    outcome: &str,
+    domains: &BTreeSet<DomainTag>,
+    trust: TrustTaint,
+) -> core_store::StoreResult<()> {
+    let mut detail = json!({
+        "action": ASK_CLOUD_AUDIT_EVENT,
+        "thread_id": thread_id,
+        "message_id": message_id,
+        "payload_sha256": payload_sha256,
+        "char_len": char_len,
+        "warning_count": warning_count,
+        "outcome": outcome,
+    });
+    if let Some(joined_id) = joined_message_id {
+        detail["joined_message_id"] = json!(joined_id);
+    }
+    if let Some(provider) = provider {
+        detail["provider"] = json!(provider);
+    }
+    let mut event = audit_event(actor, ASK_CLOUD_AUDIT_EVENT, outcome, detail);
+    event.domains = domains.clone();
+    event.trust = trust;
+    state.store.append_audit_event(&event).await
+}
+
 /// `POST /api/v1/threads/:id/ask-cloud/execute`
 ///
-/// Validates length, constant-time `SHA-256(text) == approved_sha256`, and all 3 scanner layers;
-/// atomically consumes the single-use RAM-only draft; dispatches a 0-history, 0-tools, 0-memories
-/// `CloudCleared` consultant call; sanitizes and joins the `UntrustedExternal` reply locally via
-/// `ForceLocal`; persists the joined reply with `pinned_local = true`; and writes a zero-PII audit
-/// event.
+/// Validates length, constant-time `SHA-256(text) == approved_sha256`, server-issued scan hash
+/// membership, and all 3 scanner layers; atomically consumes the single-use RAM-only draft;
+/// dispatches a 0-history, 0-tools, 0-memories `CloudCleared` consultant call; writes an immediate
+/// zero-PII `cloud_sent` audit event; sanitizes and joins the `UntrustedExternal` reply locally
+/// via `ForceLocal`; re-verifies `StrictLocal` and target message existence before persisting the
+/// joined reply with `pinned_local = true`; and records the final zero-PII audit event.
 pub async fn execute(
     State(state): State<AppState>,
     actor: Actor,
@@ -1422,11 +1708,20 @@ pub async fn execute(
         ));
     }
 
+    let payload_hash = sha256_bytes(&body.text);
     let now = Utc::now();
-    let private_snapshot = state
+    let (private_snapshot, was_scanned) = state
         .ask_cloud_drafts
-        .peek_private_context(body.draft_id, thread_id, now)
+        .peek_for_execute(body.draft_id, thread_id, &payload_hash, now)
         .map_err(DraftLookupError::into_api_error)?;
+
+    if !was_scanned {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "payload_not_scanned",
+            "This text has not been scanned by the server for this draft. Scan before sending.",
+        ));
+    }
 
     let entity_set = state.entities.snapshot(&state).await?;
     let private_refs: Vec<&str> = private_snapshot.iter().map(|s| s.as_str()).collect();
@@ -1450,51 +1745,111 @@ pub async fn execute(
     // Re-check StrictLocal right before atomic consumption.
     ensure_ask_cloud_allowed(&state).await?;
 
+    let approved_question = ApprovedDeidentifiedQuestion::from_approved(body.text).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_payload",
+            "De-identified question is empty or exceeds the length limit.",
+        )
+    })?;
+
     // Atomic single-use consumption (prevents concurrent or repeated replay).
     let draft = state
         .ask_cloud_drafts
         .take_for_execute(body.draft_id, thread_id, Utc::now())
         .map_err(DraftLookupError::into_api_error)?;
 
-    let payload_sha256 = sha256_hex(&body.text);
+    if !draft.has_scanned_hash(&payload_hash) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "payload_not_scanned",
+            "This text has not been scanned by the server for this draft. Scan before sending.",
+        ));
+    }
+
+    let payload_sha256 = encode_hex(&payload_hash);
     let warning_count = scan.warning_count();
-    let question = Zeroizing::new(body.text);
 
     to_completion(async move {
         // 1. Stateless 1-shot Cloud Consultant call (0 history, 0 tools, 0 memories, CloudCleared).
         let cloud_reply = match state
             .router
-            .complete_cloud_deidentified_oneshot(thread_id, &question)
+            .complete_cloud_deidentified_oneshot(thread_id, &approved_question)
             .await
         {
             Ok(reply) => reply,
             Err(err) => {
-                let mut event = audit_event(
+                let _ = append_ask_cloud_audit(
+                    &state,
                     actor,
-                    ASK_CLOUD_AUDIT_EVENT,
+                    thread_id,
+                    draft.message_id,
+                    None,
+                    &payload_sha256,
+                    char_len,
+                    warning_count,
+                    None,
                     "cloud_error",
-                    json!({
-                        "action": ASK_CLOUD_AUDIT_EVENT,
-                        "thread_id": thread_id,
-                        "message_id": draft.message_id,
-                        "payload_sha256": payload_sha256,
-                        "char_len": char_len,
-                        "warning_count": warning_count,
-                        "outcome": "cloud_error",
-                    }),
-                );
-                event.domains = draft.private_domains.clone();
-                let _ = state.store.append_audit_event(&event).await;
+                    &draft.private_domains,
+                    TrustTaint::TrustedUser,
+                )
+                .await;
                 return Err(router_error_to_api(err));
             }
         };
+
+        // Immediately record an immutable zero-PII audit event for the cloud transmission so
+        // deleting the thread, toggling StrictLocal, or hitting any later error can NEVER leave a
+        // cloud send unaudited.
+        if let Err(err) = append_ask_cloud_audit(
+            &state,
+            actor,
+            thread_id,
+            draft.message_id,
+            None,
+            &payload_sha256,
+            char_len,
+            warning_count,
+            Some(&cloud_reply.provider_kind),
+            "cloud_sent",
+            &draft.private_domains,
+            TrustTaint::UntrustedExternal,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "failed to record cloud_sent audit event for ask_cloud");
+        }
+
+        if cloud_reply.content.trim().is_empty() {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                None,
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "empty_cloud_reply",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "model_call_failed",
+                "The cloud model returned an empty reply.",
+            ));
+        }
 
         // 2. Local Boss Join (strictly ForceLocal, cloud reply sanitized & UntrustedExternal).
         let sanitized_cloud_answer = sanitize_context_data(&cloud_reply.content);
         let mut join_prompt = String::new();
         if !draft.original_user_prompt.trim().is_empty() {
             join_prompt.push_str(&format!(
-                "<context_data trust=\"trusted_user\" source=\"original_private_question\">\n{}\n</context_data>\n",
+                "<context_data trust=\"{}\" source=\"original_private_question\">\n{}\n</context_data>\n",
+                draft.original_user_trust.as_str(),
                 sanitize_context_data(&truncate_chars(&draft.original_user_prompt, 4_000)),
             ));
         }
@@ -1526,28 +1881,135 @@ pub async fn execute(
         {
             Ok(pair) => pair,
             Err(err) => {
-                let mut event = audit_event(
+                let _ = append_ask_cloud_audit(
+                    &state,
                     actor,
-                    ASK_CLOUD_AUDIT_EVENT,
+                    thread_id,
+                    draft.message_id,
+                    None,
+                    &payload_sha256,
+                    char_len,
+                    warning_count,
+                    Some(&cloud_reply.provider_kind),
                     "local_join_error",
-                    json!({
-                        "action": ASK_CLOUD_AUDIT_EVENT,
-                        "thread_id": thread_id,
-                        "message_id": draft.message_id,
-                        "payload_sha256": payload_sha256,
-                        "char_len": char_len,
-                        "warning_count": warning_count,
-                        "provider": cloud_reply.provider_kind,
-                        "outcome": "local_join_error",
-                    }),
-                );
-                event.domains = draft.private_domains.clone();
-                let _ = state.store.append_audit_event(&event).await;
+                    &draft.private_domains,
+                    TrustTaint::UntrustedExternal,
+                )
+                .await;
                 return Err(router_error_to_api(err));
             }
         };
 
-        // 3. Persist joined assistant message with `pinned_local = true` FOREVER & original domains.
+        if joined_text.trim().is_empty() {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                None,
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "empty_local_join",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "model_call_failed",
+                "The local model returned an empty joined reply.",
+            ));
+        }
+
+        // 3. Re-check StrictLocal and verify the thread & target message still exist immediately
+        // before writing back to SQLite so an in-flight /execute can NEVER resurrect forgotten
+        // data or bypass a StrictLocal activation (`B-3`).
+        if let Err(err) = ensure_ask_cloud_allowed(&state).await {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                None,
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "persistence_aborted",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(err);
+        }
+        let target_still_exists = match state.store.get_thread(thread_id).await {
+            Ok(Some(_)) => match state.store.list_messages(thread_id, None).await {
+                Ok(msgs) => msgs.iter().any(|m| m.id == draft.message_id),
+                Err(err) => {
+                    let _ = append_ask_cloud_audit(
+                        &state,
+                        actor,
+                        thread_id,
+                        draft.message_id,
+                        None,
+                        &payload_sha256,
+                        char_len,
+                        warning_count,
+                        Some(&cloud_reply.provider_kind),
+                        "persistence_error",
+                        &draft.private_domains,
+                        TrustTaint::UntrustedExternal,
+                    )
+                    .await;
+                    return Err(err.into());
+                }
+            },
+            Ok(None) => false,
+            Err(err) => {
+                let _ = append_ask_cloud_audit(
+                    &state,
+                    actor,
+                    thread_id,
+                    draft.message_id,
+                    None,
+                    &payload_sha256,
+                    char_len,
+                    warning_count,
+                    Some(&cloud_reply.provider_kind),
+                    "persistence_error",
+                    &draft.private_domains,
+                    TrustTaint::UntrustedExternal,
+                )
+                .await;
+                return Err(err.into());
+            }
+        };
+        if !target_still_exists {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                None,
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "persistence_aborted",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "target_message_deleted",
+                "The thread or target message was deleted while the cloud consultation was running.",
+            ));
+        }
+
+        // 4. Persist joined assistant message with `pinned_local = true` FOREVER & original domains.
         let persisted_at = Utc::now();
         let persisted_msg = ChatMessage {
             id: Uuid::new_v4(),
@@ -1561,8 +2023,25 @@ pub async fn execute(
             cards: Vec::new(),
             pinned_local: true,
         };
-        state.store.append_message(&persisted_msg).await?;
-        state
+        if let Err(err) = state.store.append_message(&persisted_msg).await {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                None,
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "persistence_error",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(err.into());
+        }
+        if let Err(err) = state
             .store
             .update_thread_taint(
                 thread_id,
@@ -1571,29 +2050,43 @@ pub async fn execute(
                 false,
                 persisted_at,
             )
-            .await?;
+            .await
+        {
+            let _ = append_ask_cloud_audit(
+                &state,
+                actor,
+                thread_id,
+                draft.message_id,
+                Some(persisted_msg.id),
+                &payload_sha256,
+                char_len,
+                warning_count,
+                Some(&cloud_reply.provider_kind),
+                "persistence_error",
+                &draft.private_domains,
+                TrustTaint::UntrustedExternal,
+            )
+            .await;
+            return Err(err.into());
+        }
         state.touch();
 
-        // 4. Append zero-PII audit event (NEVER logs draft text, edited text, or cloud/local replies).
-        let mut event = audit_event(
+        // 5. Append terminal zero-PII audit event (NEVER logs draft text, edited text, or replies).
+        append_ask_cloud_audit(
+            &state,
             actor,
-            ASK_CLOUD_AUDIT_EVENT,
+            thread_id,
+            draft.message_id,
+            Some(persisted_msg.id),
+            &payload_sha256,
+            char_len,
+            warning_count,
+            Some(&cloud_reply.provider_kind),
             "completed",
-            json!({
-                "action": ASK_CLOUD_AUDIT_EVENT,
-                "thread_id": thread_id,
-                "message_id": draft.message_id,
-                "joined_message_id": persisted_msg.id,
-                "payload_sha256": payload_sha256,
-                "char_len": char_len,
-                "warning_count": warning_count,
-                "provider": cloud_reply.provider_kind,
-                "outcome": "completed",
-            }),
-        );
-        event.domains = draft.private_domains.clone();
-        event.trust = TrustTaint::UntrustedExternal;
-        state.store.append_audit_event(&event).await?;
+            &draft.private_domains,
+            TrustTaint::UntrustedExternal,
+        )
+        .await?;
 
         Ok(Json(ExecuteResponse {
             message: persisted_msg,

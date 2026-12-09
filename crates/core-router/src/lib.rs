@@ -94,11 +94,11 @@ pub use providers::{
 };
 pub use core_types::scrub_hard_pii;
 pub use router::{
-    cloud_web_search_allowed, is_strict_local_policy, Clock, CompletedTurn,
-    DeidentifiedCloudReply, ForegroundTurnGuard, LocalModelsReport, ModelRouter, PromptPreview,
-    RouteRequest, RoutedStream, RoutingDecision, SelectedBackend, SystemClock, TurnStatus,
-    TurnStatusSink, Zone3Preview, DEIDENTIFIED_CLOUD_SYSTEM_PROMPT, MAX_PROMPT_TIME_AGE_SECS,
-    WEB_SEARCH_STATUS_LABEL,
+    cloud_web_search_allowed, is_strict_local_policy, ApprovedDeidentifiedQuestion, Clock,
+    CompletedTurn, DeidentifiedCloudReply, ForegroundTurnGuard, LocalModelsReport, ModelRouter,
+    PromptPreview, RouteRequest, RoutedStream, RoutingDecision, SelectedBackend, SystemClock,
+    TurnStatus, TurnStatusSink, Zone3Preview, DEIDENTIFIED_CLOUD_SYSTEM_PROMPT,
+    MAX_DEIDENTIFIED_QUESTION_CHARS, MAX_PROMPT_TIME_AGE_SECS, WEB_SEARCH_STATUS_LABEL,
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,

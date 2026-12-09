@@ -12,18 +12,21 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use core_router::{
-    CloudBackendInfo, CloudDispatcher, CloudProviderConfig, CloudProviderKind,
+    month_start, CloudBackendInfo, CloudDispatcher, CloudProviderConfig, CloudProviderKind,
     HttpCloudDispatcher, LocalProviderConfig, ModelRouter, PreparedRequest, ProviderStream,
     RouterConfig, RouterResult, DEIDENTIFIED_CLOUD_SYSTEM_PROMPT,
 };
 use core_store::{
-    AuditFilter, AuditStore, MemoryStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore,
+    AuditFilter, AuditStore, MemoryStore, SecretVaultStore, SpaceStore, SqliteStore, StoreKey,
+    ThreadStore, UsageStore,
 };
 use core_types::{
-    ChatMessage, ChatRole, ChatThread, CloudCleared, DomainTag, MemoryEntry, PrivacyPolicy,
-    PrivacyPreset, TrustTaint,
+    AccountBalanceItem, ChatMessage, ChatRole, ChatThread, CloudCleared, CreateSpace,
+    DomainSyncState, DomainTag, HydratedCard, MemoryEntry, PrivacyPolicy, PrivacyPreset,
+    ResponseCard, TrustTaint,
 };
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -158,15 +161,25 @@ async fn harness(
     }
 }
 
-async fn api_post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method(Method::POST)
+async fn api_request(
+    router: &Router,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
         .uri(path)
         .header(header::HOST, "127.0.0.1:8420")
-        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .expect("request");
+        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+    let req = if let Some(json_body) = body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        builder
+            .body(Body::from(json_body.to_string()))
+            .expect("request")
+    } else {
+        builder.body(Body::empty()).expect("request")
+    };
     let resp = router.clone().oneshot(req).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -174,6 +187,10 @@ async fn api_post(router: &Router, path: &str, body: Value) -> (StatusCode, Valu
         .expect("body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn api_post(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    api_request(router, Method::POST, path, Some(body)).await
 }
 
 async fn seed_private_turn(
@@ -440,10 +457,12 @@ fn draft_store_is_bounded_enforces_expiry_and_is_single_use() {
         thread_id,
         message_id: Uuid::new_v4(),
         original_user_prompt: Zeroizing::new("SUPER_SECRET_PROMPT_XYZ".to_owned()),
+        original_user_trust: TrustTaint::TrustedUser,
         original_assistant_reply: Zeroizing::new("SUPER_SECRET_REPLY_XYZ".to_owned()),
         private_context_snapshot: vec![Zeroizing::new("SUPER_SECRET_PROMPT_XYZ".to_owned())],
         private_domains: BTreeSet::from([DomainTag::Health]),
         draft_text: Zeroizing::new("General question?".to_owned()),
+        scanned_hashes: vec![sha256_bytes("General question?")],
         expires_at: now,
     };
 
@@ -945,7 +964,7 @@ async fn end_to_end_zero_history_zero_tools_injection_escaped_pinned_local_and_z
     assert!(persisted.domains.contains(&DomainTag::Health));
     assert_eq!(persisted.content, joined_reply);
 
-    // Assert (6): Audit log contains payload_sha256 and ZERO draft/reply text.
+    // Assert (6): Audit log contains both `cloud_sent` and `completed` with payload_sha256 and ZERO draft/reply text.
     let events = h
         .state
         .store
@@ -956,8 +975,15 @@ async fn end_to_end_zero_history_zero_tools_injection_escaped_pinned_local_and_z
         })
         .await
         .expect("query audit");
-    assert_eq!(events.len(), 1);
-    let detail: Value = serde_json::from_str(&events[0].detail_json).expect("detail json");
+    assert_eq!(events.len(), 2, "expected cloud_sent + completed audit events");
+    let outcomes: Vec<&str> = events.iter().map(|e| e.outcome.as_str()).collect();
+    assert!(outcomes.contains(&"cloud_sent"), "missing cloud_sent in {outcomes:?}");
+    assert!(outcomes.contains(&"completed"), "missing completed in {outcomes:?}");
+    let completed_event = events
+        .iter()
+        .find(|e| e.outcome == "completed")
+        .expect("completed event");
+    let detail: Value = serde_json::from_str(&completed_event.detail_json).expect("detail json");
     assert_eq!(detail["action"], ASK_CLOUD_AUDIT_EVENT);
     assert_eq!(detail["thread_id"], thread_id.to_string());
     assert_eq!(detail["message_id"], msg_id.to_string());
@@ -967,18 +993,956 @@ async fn end_to_end_zero_history_zero_tools_injection_escaped_pinned_local_and_z
     assert_eq!(detail["provider"], "mock_cloud");
     assert_eq!(detail["outcome"], "completed");
 
-    let raw_audit = &events[0].detail_json;
-    for forbidden in [
-        approved_question,
-        local_draft,
-        "consult guidelines",
-        "ignore",
-        joined_reply,
-        "PRIVATE_TURN_SECRET_CANARY_4455",
-    ] {
+    for ev in &events {
+        let raw_audit = &ev.detail_json;
+        for forbidden in [
+            approved_question,
+            local_draft,
+            "consult guidelines",
+            "ignore",
+            joined_reply,
+            "PRIVATE_TURN_SECRET_CANARY_4455",
+        ] {
+            assert!(
+                !raw_audit.contains(forbidden),
+                "audit log leaked sensitive text `{forbidden}`: {raw_audit}"
+            );
+        }
+    }
+}
+
+// --- 6. Round 1 Adversarial Regression Tests (B-1..B-3, SF-1..SF-4, Carbon SF-1..SF-4) ------
+
+#[test]
+fn round1_layer1_adversarial_phones_fullwidth_and_unspaced_account_ids() {
+    let empty = EntitySet::default();
+    let adversarial_cases = [
+        // Phones immediately following ISO dates or reference numbers (must NOT be skipped).
+        ("Seen on 2026-04-12 (555) 234-5678", "phone"),
+        ("Seen on 2026-04-12 555-234-5678", "phone"),
+        ("Ref 123456 555-234-5678", "phone"),
+        // Standalone 10-15 digit phone runs (including with trailing sentence period).
+        ("Call 5551234567 tonight", "phone"),
+        ("Call 5551234567.", "phone"),
+        // Fullwidth ASCII homoglyphs (U+FF01..=U+FF5E).
+        ("Email alice\u{FF20}clinic.example for labs", "email"),
+        ("Call \u{FF15}\u{FF15}\u{FF15}-\u{FF12}\u{FF13}\u{FF14}-\u{FF15}\u{FF16}\u{FF17}\u{FF18}", "phone"),
+        ("Call \u{FF15}\u{FF15}\u{FF15}\u{FF11}\u{FF12}\u{FF13}\u{FF14}\u{FF15}\u{FF16}\u{FF17} tonight", "phone"),
+        ("SSN \u{FF11}\u{FF12}\u{FF13}-\u{FF14}\u{FF15}-\u{FF16}\u{FF17}\u{FF18}\u{FF19}", "ssn"),
+        // Unspaced account / MRN identifiers.
+        ("My account#48291044 was charged twice", "account_number"),
+        ("See MRN:48291044 in the chart", "account_number"),
+        ("Patient MRN48291044 follow-up", "account_number"),
+    ];
+
+    for (input, expected) in adversarial_cases {
+        let res = scan_deidentified_payload_with_set(input, &empty, &[]);
         assert!(
-            !raw_audit.contains(forbidden),
-            "audit log leaked sensitive text `{forbidden}`: {raw_audit}"
+            res.has_hard_pii,
+            "expected Layer 1 hard PII ({expected}) for: {input}"
+        );
+        assert!(
+            res.hard_pii_categories.iter().any(|c| c == expected),
+            "expected category `{expected}` in {:?} for: {input}",
+            res.hard_pii_categories
         );
     }
+
+    // Benign ISO date alone and clean prose still pass Layer 1.
+    let benign = scan_deidentified_payload_with_set(
+        "What tax deadlines changed on 2026-04-12 for quarterly filers?",
+        &empty,
+        &[],
+    );
+    assert!(!benign.has_hard_pii, "{:?}", benign.hard_pii_categories);
+}
+
+#[test]
+fn round1_layer3_bidirectional_currency_overlap_without_duplicate() {
+    let empty = EntitySet::default();
+
+    // Private has "$14,250", candidate writes "14,250 USD" without symbol -> MUST warn.
+    let res1 = scan_deidentified_payload_with_set(
+        "How do people negotiate a 14,250 USD hospital invoice?",
+        &empty,
+        &["My hospital bill was $14,250 this month."],
+    );
+    assert_eq!(res1.overlap_warnings.len(), 1, "{:?}", res1.overlap_warnings);
+
+    // Reverse: private has "14,250 USD", candidate writes "$14,250" -> MUST warn.
+    let res2 = scan_deidentified_payload_with_set(
+        "How do people negotiate a $14,250 hospital invoice?",
+        &empty,
+        &["My hospital bill was 14,250 USD this month."],
+    );
+    assert_eq!(res2.overlap_warnings.len(), 1, "{:?}", res2.overlap_warnings);
+
+    // Same symbol on both sides -> single deduplicated warning (not 2).
+    let res3 = scan_deidentified_payload_with_set(
+        "How do people negotiate a $14,250 hospital invoice?",
+        &empty,
+        &["My hospital bill was $14,250 this month."],
+    );
+    assert_eq!(res3.overlap_warnings.len(), 1, "{:?}", res3.overlap_warnings);
+}
+
+#[tokio::test]
+async fn round1_execute_rejects_unscanned_client_computed_sha256() {
+    let h = harness(PrivacyPolicy::default(), Some("General advice."), None).await;
+    let (thread_id, msg_id) =
+        seed_private_turn(&h.state.store, "Private question", "Local reply", DomainTag::Health)
+            .await;
+
+    h.local.will_say("How do standard blood panels measure electrolytes?");
+    let (status, draft_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": msg_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body}");
+    let draft_id = draft_body["draft_id"].as_str().expect("draft_id");
+
+    // Client skips /scan and computes SHA-256 locally for a different edited payload -> 400 payload_not_scanned!
+    let unscanned_text = "What are common causes of high potassium in healthy adults?";
+    let client_computed_sha = sha256_hex(unscanned_text);
+    let (status, body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/execute"),
+        json!({
+            "draft_id": draft_id,
+            "text": unscanned_text,
+            "approved_sha256": client_computed_sha,
+            "ack_warnings": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "payload_not_scanned");
+    assert!(h.cloud.captured().is_empty(), "cloud must NOT be called");
+
+    // Once the server scans that exact text for this draft, /execute succeeds.
+    let (status, scan_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/scan"),
+        json!({ "draft_id": draft_id, "text": unscanned_text }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{scan_body}");
+    assert_eq!(scan_body["payload_sha256"], client_computed_sha);
+
+    h.local.will_say("Joined tailored local reply.");
+    let (status, exec_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/execute"),
+        json!({
+            "draft_id": draft_id,
+            "text": unscanned_text,
+            "approved_sha256": client_computed_sha,
+            "ack_warnings": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exec_body}");
+    assert_eq!(h.cloud.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn round1_paid_cloud_budget_and_usage_events_recorded_for_ask_cloud() {
+    struct PaidMockCloud {
+        inner: HttpCloudDispatcher,
+    }
+
+    impl PaidMockCloud {
+        async fn start(reply: &str) -> Self {
+            let llm = ScriptedLlm::default();
+            llm.will_say(reply);
+            let url = llm.spawn().await;
+            let cfg = CloudProviderConfig::new(
+                CloudProviderKind::OpenAiCompatible,
+                url,
+                "claude-paid-mock",
+                "test-paid-key",
+            );
+            Self {
+                inner: HttpCloudDispatcher::new(reqwest::Client::new(), cfg),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CloudDispatcher for PaidMockCloud {
+        fn info(&self) -> CloudBackendInfo {
+            CloudBackendInfo {
+                provider_kind: "anthropic",
+                model: "claude-paid-mock".to_owned(),
+                input_cost_per_million_usd: 3_000.0,
+                output_cost_per_million_usd: 15_000.0,
+                supports_tools: false,
+            }
+        }
+
+        fn preflight(&self) -> RouterResult<()> {
+            Ok(())
+        }
+
+        async fn dispatch(
+            &self,
+            cleared: CloudCleared<PreparedRequest>,
+        ) -> RouterResult<ProviderStream> {
+            self.inner.dispatch(cleared).await
+        }
+    }
+
+    let policy = PrivacyPolicy {
+        monthly_cloud_budget_usd: 1.00,
+        ..PrivacyPolicy::default()
+    };
+    let h = harness(policy, Some("unused"), None).await;
+    let paid = Arc::new(PaidMockCloud::start("General financial reference.").await);
+    h.state.router.set_cloud_dispatcher(Some(paid));
+    let (thread_id, msg_id) =
+        seed_private_turn(&h.state.store, "My 401k question", "Local reply", DomainTag::Finance)
+            .await;
+
+    h.local.will_say("How do employer 401k contribution limits work?");
+    let (status, draft_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": msg_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body}");
+    let draft_id = draft_body["draft_id"].as_str().expect("draft_id");
+    let draft_text = draft_body["draft_text"].as_str().expect("draft_text");
+    let draft_sha = draft_body["payload_sha256"].as_str().expect("sha");
+
+    h.local.will_say("Joined tailored 401k explanation.");
+    let (status, exec_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/execute"),
+        json!({
+            "draft_id": draft_id,
+            "text": draft_text,
+            "approved_sha256": draft_sha,
+            "ack_warnings": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{exec_body}");
+
+    // UsageEvent settled into SQLite with non-zero paid cost and pending reservation released.
+    assert_eq!(h.state.router.usage_ledger().pending_micro_usd(), 0);
+    let settled = h
+        .state
+        .store
+        .sum_cost_micro_usd_since(month_start(Utc::now()))
+        .await
+        .expect("sum usage");
+    assert!(settled > 0, "expected non-zero paid spend in usage_events, got {settled}");
+
+    let spent = h.state.router.spent_this_month().await.expect("spent");
+    assert!(
+        (spent - settled as f64 / 1_000_000.0).abs() < 1e-6,
+        "spent_this_month = {spent}, settled = {settled}"
+    );
+
+    // /api/v1/usage reflects the spend in both totals and monthly budget.
+    let (status, usage_body) =
+        api_request(&h.router_app, Method::GET, "/api/v1/usage", None).await;
+    assert_eq!(status, StatusCode::OK, "{usage_body}");
+    assert_eq!(
+        usage_body["totals"]["cost_micro_usd"].as_u64(),
+        Some(settled),
+        "unexpected /api/v1/usage payload: {usage_body}"
+    );
+    let reported_usd = usage_body["monthly_budget"]["spent_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (reported_usd - spent).abs() < 1e-6,
+        "expected /api/v1/usage monthly_budget.spent_usd == {spent}, got {usage_body}"
+    );
+}
+
+#[tokio::test]
+async fn round1_inflight_delete_and_strict_local_prevent_resurrection_and_still_audit_cloud_send() {
+    struct BarrierCloud {
+        entered: Arc<Notify>,
+        proceed: Arc<Notify>,
+        inner: HttpCloudDispatcher,
+    }
+
+    impl BarrierCloud {
+        async fn start(reply: &str, entered: Arc<Notify>, proceed: Arc<Notify>) -> Self {
+            let llm = ScriptedLlm::default();
+            llm.will_say(reply);
+            let url = llm.spawn().await;
+            let cfg = CloudProviderConfig::new(
+                CloudProviderKind::OpenAiCompatible,
+                url,
+                "barrier-model",
+                "test-key",
+            );
+            Self {
+                entered,
+                proceed,
+                inner: HttpCloudDispatcher::new(reqwest::Client::new(), cfg),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CloudDispatcher for BarrierCloud {
+        fn info(&self) -> CloudBackendInfo {
+            CloudBackendInfo {
+                provider_kind: "barrier_cloud",
+                model: "barrier-model".to_owned(),
+                input_cost_per_million_usd: 0.0,
+                output_cost_per_million_usd: 0.0,
+                supports_tools: false,
+            }
+        }
+
+        fn preflight(&self) -> RouterResult<()> {
+            Ok(())
+        }
+
+        async fn dispatch(
+            &self,
+            cleared: CloudCleared<PreparedRequest>,
+        ) -> RouterResult<ProviderStream> {
+            self.entered.notify_one();
+            self.proceed.notified().await;
+            self.inner.dispatch(cleared).await
+        }
+    }
+
+    // Part A: Thread deleted while /execute is in-flight -> NO message resurrected, cloud_sent IS audited!
+    let h = harness(PrivacyPolicy::default(), Some("unused"), None).await;
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    let barrier = Arc::new(
+        BarrierCloud::start(
+            "Cloud guidance while deleting.",
+            Arc::clone(&entered),
+            Arc::clone(&proceed),
+        )
+        .await,
+    );
+    h.state.router.set_cloud_dispatcher(Some(barrier));
+    let (thread_id, msg_id) =
+        seed_private_turn(&h.state.store, "Private health note", "Local answer", DomainTag::Health)
+            .await;
+
+    h.local.will_say("What are general hydration guidelines?");
+    let (status, draft_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": msg_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body}");
+    let draft_id = draft_body["draft_id"].as_str().expect("draft_id").to_owned();
+    let draft_text = draft_body["draft_text"].as_str().expect("draft_text").to_owned();
+    let draft_sha = draft_body["payload_sha256"].as_str().expect("sha").to_owned();
+
+    h.local.will_say("Joined reply that must NOT be resurrected.");
+    let app_clone = h.router_app.clone();
+    let exec_task = tokio::spawn(async move {
+        api_post(
+            &app_clone,
+            &format!("/api/v1/threads/{thread_id}/ask-cloud/execute"),
+            json!({
+                "draft_id": draft_id,
+                "text": draft_text,
+                "approved_sha256": draft_sha,
+                "ack_warnings": true
+            }),
+        )
+        .await
+    });
+
+    entered.notified().await;
+    let (del_status, _) = api_request(
+        &h.router_app,
+        Method::DELETE,
+        &format!("/api/v1/threads/{thread_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+    proceed.notify_one();
+
+    let (exec_status, exec_body) = exec_task.await.expect("join");
+    assert_eq!(exec_status, StatusCode::NOT_FOUND, "{exec_body}");
+    assert_eq!(exec_body["error"]["code"], "target_message_deleted");
+
+    // Deleted thread & messages remain completely gone (zero resurrection).
+    assert!(h.state.store.get_thread(thread_id).await.expect("get").is_none());
+    assert!(h
+        .state
+        .store
+        .list_messages(thread_id, None)
+        .await
+        .expect("list")
+        .is_empty());
+
+    // Cloud transmission MUST still be audited (`cloud_sent` + `persistence_aborted`).
+    let events = h
+        .state
+        .store
+        .query_audit_events(&AuditFilter {
+            event_type: Some(ASK_CLOUD_AUDIT_EVENT.to_owned()),
+            limit: Some(10),
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("audit");
+    let outcomes: Vec<&str> = events.iter().map(|e| e.outcome.as_str()).collect();
+    assert!(outcomes.contains(&"cloud_sent"), "missing cloud_sent in {outcomes:?}");
+    assert!(
+        outcomes.contains(&"persistence_aborted"),
+        "missing persistence_aborted in {outcomes:?}"
+    );
+
+    // Part B: StrictLocal toggled mid-flight -> 403 strict_local_blocked, no message persisted, cloud_sent audited.
+    let h2 = harness(PrivacyPolicy::default(), Some("unused"), None).await;
+    let entered2 = Arc::new(Notify::new());
+    let proceed2 = Arc::new(Notify::new());
+    let barrier2 = Arc::new(
+        BarrierCloud::start(
+            "Cloud guidance while tightening.",
+            Arc::clone(&entered2),
+            Arc::clone(&proceed2),
+        )
+        .await,
+    );
+    h2.state.router.set_cloud_dispatcher(Some(barrier2));
+    let (thread_id2, msg_id2) =
+        seed_private_turn(&h2.state.store, "Private note 2", "Local answer 2", DomainTag::Health)
+            .await;
+
+    h2.local.will_say("General sleep hygiene question?");
+    let (status, draft_body2) = api_post(
+        &h2.router_app,
+        &format!("/api/v1/threads/{thread_id2}/ask-cloud/draft"),
+        json!({ "message_id": msg_id2 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body2}");
+    let draft_id2 = draft_body2["draft_id"].as_str().expect("draft_id").to_owned();
+    let draft_text2 = draft_body2["draft_text"].as_str().expect("draft_text").to_owned();
+    let draft_sha2 = draft_body2["payload_sha256"].as_str().expect("sha").to_owned();
+
+    let count_before = h2
+        .state
+        .store
+        .list_messages(thread_id2, None)
+        .await
+        .expect("list")
+        .len();
+    h2.local.will_say("Joined reply blocked by StrictLocal.");
+    let app_clone2 = h2.router_app.clone();
+    let exec_task2 = tokio::spawn(async move {
+        api_post(
+            &app_clone2,
+            &format!("/api/v1/threads/{thread_id2}/ask-cloud/execute"),
+            json!({
+                "draft_id": draft_id2,
+                "text": draft_text2,
+                "approved_sha256": draft_sha2,
+                "ack_warnings": true
+            }),
+        )
+        .await
+    });
+
+    entered2.notified().await;
+    let (tighten_status, _) = api_post(&h2.router_app, "/api/v1/privacy/strict-local", json!({})).await;
+    assert_eq!(tighten_status, StatusCode::OK);
+    proceed2.notify_one();
+
+    let (exec_status2, exec_body2) = exec_task2.await.expect("join");
+    assert_eq!(exec_status2, StatusCode::FORBIDDEN, "{exec_body2}");
+    assert_eq!(exec_body2["error"]["code"], "strict_local_blocked");
+    let count_after = h2
+        .state
+        .store
+        .list_messages(thread_id2, None)
+        .await
+        .expect("list")
+        .len();
+    assert_eq!(count_before, count_after, "StrictLocal must block writing joined reply");
+}
+
+#[tokio::test]
+async fn round1_draft_store_wiped_by_thread_delete_forget_strict_local_policy_setup_and_spaces() {
+    let make_draft = |h: &TestHarness, thread_id: Uuid, msg_id: Uuid| {
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        h.state.ask_cloud_drafts.put(
+            PendingDraft {
+                draft_id: id,
+                thread_id,
+                message_id: msg_id,
+                original_user_prompt: Zeroizing::new("secret".to_owned()),
+                original_user_trust: TrustTaint::TrustedUser,
+                original_assistant_reply: Zeroizing::new("reply".to_owned()),
+                private_context_snapshot: vec![],
+                private_domains: BTreeSet::from([DomainTag::Health]),
+                draft_text: Zeroizing::new("general".to_owned()),
+                scanned_hashes: vec![sha256_bytes("general")],
+                expires_at: now,
+            },
+            now,
+        );
+        id
+    };
+
+    // 1. DELETE /threads/:id wipes only that thread's drafts.
+    let h = harness(PrivacyPolicy::default(), Some("reply"), None).await;
+    let (t1, m1) = seed_private_turn(&h.state.store, "u1", "a1", DomainTag::Health).await;
+    let (t2, m2) = seed_private_turn(&h.state.store, "u2", "a2", DomainTag::Health).await;
+    make_draft(&h, t1, m1);
+    make_draft(&h, t2, m2);
+    assert_eq!(h.state.ask_cloud_drafts.len(), 2);
+    let (st, _) = api_request(&h.router_app, Method::DELETE, &format!("/api/v1/threads/{t1}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.state.ask_cloud_drafts.len(), 1);
+
+    // 2. POST /privacy/forget-recent wipes all drafts.
+    let (st, forget_body) =
+        api_post(&h.router_app, "/api/v1/privacy/forget-recent", json!({ "window": "1h" })).await;
+    assert_eq!(st, StatusCode::OK, "{forget_body}");
+    assert_eq!(h.state.ask_cloud_drafts.len(), 0);
+
+    // 3. POST /privacy/strict-local wipes all drafts.
+    let (t3, m3) = seed_private_turn(&h.state.store, "u3", "a3", DomainTag::Health).await;
+    make_draft(&h, t3, m3);
+    assert_eq!(h.state.ask_cloud_drafts.len(), 1);
+    let (st, _) = api_post(&h.router_app, "/api/v1/privacy/strict-local", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.state.ask_cloud_drafts.len(), 0);
+
+    // 4. PUT /privacy/policy (StrictLocal) wipes all drafts.
+    let h_pol = harness(PrivacyPolicy::default(), Some("reply"), None).await;
+    let (t4, m4) = seed_private_turn(&h_pol.state.store, "u4", "a4", DomainTag::Health).await;
+    make_draft(&h_pol, t4, m4);
+    assert_eq!(h_pol.state.ask_cloud_drafts.len(), 1);
+    let strict_policy = PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal);
+    let (st, body) = api_request(
+        &h_pol.router_app,
+        Method::PUT,
+        "/api/v1/privacy/policy",
+        Some(serde_json::to_value(&strict_policy).expect("policy json")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(h_pol.state.ask_cloud_drafts.len(), 0);
+
+    // 5. PUT /setup/settings (privacy_preset = strict_local) wipes all drafts.
+    let h_setup = harness(PrivacyPolicy::default(), Some("reply"), None).await;
+    let (t5, m5) = seed_private_turn(&h_setup.state.store, "u5", "a5", DomainTag::Health).await;
+    make_draft(&h_setup, t5, m5);
+    assert_eq!(h_setup.state.ask_cloud_drafts.len(), 1);
+    let (st, body) = api_request(
+        &h_setup.router_app,
+        Method::PUT,
+        "/api/v1/setup/settings",
+        Some(json!({ "privacy_preset": "strict_local" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(h_setup.state.ask_cloud_drafts.len(), 0);
+
+    // 6. Space PATCH, thread-Space PATCH, and Space DELETE wipe pending drafts.
+    let h_space = harness(PrivacyPolicy::default(), Some("reply"), None).await;
+    let space = h_space
+        .state
+        .store
+        .create_space(&CreateSpace {
+            name: "Clinic Followup".to_owned(),
+            domain: DomainTag::Health,
+            local_only_floor: true,
+            brief: "Tracking morning potassium panel.".to_owned(),
+            pinned_sources: vec![],
+        })
+        .await
+        .expect("create space");
+    let (ts, ms) = seed_private_turn(&h_space.state.store, "us", "as", DomainTag::Health).await;
+    make_draft(&h_space, ts, ms);
+    let (st, body) = api_request(
+        &h_space.router_app,
+        Method::PATCH,
+        &format!("/api/v1/spaces/{}", space.id),
+        Some(json!({ "brief": "Updated clinic brief." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(h_space.state.ask_cloud_drafts.len(), 0);
+
+    make_draft(&h_space, ts, ms);
+    let (st, body) = api_request(
+        &h_space.router_app,
+        Method::PATCH,
+        &format!("/api/v1/threads/{ts}"),
+        Some(json!({ "space_id": space.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(h_space.state.ask_cloud_drafts.len(), 0);
+
+    make_draft(&h_space, ts, ms);
+    let (st, body) = api_request(
+        &h_space.router_app,
+        Method::DELETE,
+        &format!("/api/v1/spaces/{}", space.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(h_space.state.ask_cloud_drafts.len(), 0);
+}
+
+#[tokio::test]
+async fn round1_space_brief_overlap_strips_public_and_joined_reply_reask_keeps_origin_and_sibling_cards() {
+    let h = harness(PrivacyPolicy::default(), Some("General advice."), None).await;
+    let space = h
+        .state
+        .store
+        .create_space(&CreateSpace {
+            name: "Project Halcyon Audit".to_owned(),
+            domain: DomainTag::Finance,
+            local_only_floor: true,
+            brief: "Quarterly reserve reconciliation for vault invoice 88421 and municipal bond ladder.".to_owned(),
+            pinned_sources: vec![],
+        })
+        .await
+        .expect("create space");
+
+    let now = Utc::now();
+    let thread_id = Uuid::new_v4();
+    h.state
+        .store
+        .create_thread(&ChatThread {
+            id: thread_id,
+            title: "Space Thread".to_owned(),
+            taint_domains: BTreeSet::from([DomainTag::Public]),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            space_id: Some(space.id),
+        })
+        .await
+        .expect("thread");
+
+    // Originating user prompt -> First assistant reply (with verified Finance card) -> Second (joined) assistant reply.
+    let user_msg = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id,
+        role: ChatRole::User,
+        content: "Review my unusual municipal yield curve spread for portfolio rebalancing.".to_owned(),
+        domains: BTreeSet::from([DomainTag::Public]),
+        trust: TrustTaint::TrustedUser,
+        model_used: None,
+        created_at: now - Duration::seconds(3),
+        cards: Vec::new(),
+        pinned_local: true,
+    };
+    let card = HydratedCard {
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        sync: DomainSyncState::Synced {
+            sources: vec!["simplefin".to_owned()],
+            last_synced_at: now,
+        },
+        card: ResponseCard::Finance {
+            balances: vec![AccountBalanceItem {
+                institution: "Meridian Credit Union".to_owned(),
+                account: "Reserve Checking".to_owned(),
+                currency: "USD".to_owned(),
+                balance: "47920.00".to_owned(),
+                available: None,
+                updated: "2026-12-09".to_owned(),
+                source_label: "simplefin".to_owned(),
+            }],
+            transactions: vec![],
+            period_net: vec!["-14250 USD".to_owned()],
+        },
+    };
+    let first_asst = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id,
+        role: ChatRole::Assistant,
+        content: "Local first reply summarizing balances.".to_owned(),
+        domains: BTreeSet::from([DomainTag::Public]),
+        trust: TrustTaint::UntrustedExternal,
+        model_used: Some("local-boss-7b".to_owned()),
+        created_at: now - Duration::seconds(2),
+        cards: vec![card],
+        pinned_local: true,
+    };
+    let joined_asst_id = Uuid::new_v4();
+    let joined_asst = ChatMessage {
+        id: joined_asst_id,
+        thread_id,
+        role: ChatRole::Assistant,
+        content: "Prior joined reply without repeating raw card figures.".to_owned(),
+        domains: BTreeSet::from([DomainTag::Public]),
+        trust: TrustTaint::UntrustedExternal,
+        model_used: Some("local-boss-7b".to_owned()),
+        created_at: now - Duration::seconds(1),
+        cards: Vec::new(),
+        pinned_local: true,
+    };
+    h.state.store.append_message(&user_msg).await.expect("u");
+    h.state.store.append_message(&first_asst).await.expect("a1");
+    h.state.store.append_message(&joined_asst).await.expect("a2");
+
+    // Draft on the SECOND (joined) assistant message!
+    h.local.will_say("How do investors evaluate bond duration risk?");
+    let (status, draft_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": joined_asst_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body}");
+    let draft_id = draft_body["draft_id"].as_str().expect("draft_id");
+
+    // 1. Space brief overlap (verbatim phrase + 5-digit number 88421) is caught!
+    let (st, scan_space) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/scan"),
+        json!({
+            "draft_id": draft_id,
+            "text": "How does quarterly reserve reconciliation for reference 88421 work?"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scan_space}");
+    assert!(
+        !scan_space["scan"]["overlap_warnings"]
+            .as_array()
+            .expect("arr")
+            .is_empty(),
+        "expected Space brief overlap warning: {scan_space}"
+    );
+
+    // 2. Originating user prompt overlap (walking past sibling assistant) is caught!
+    let (st, scan_origin) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/scan"),
+        json!({
+            "draft_id": draft_id,
+            "text": "What drives an unusual municipal yield curve spread?"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scan_origin}");
+    assert!(
+        !scan_origin["scan"]["overlap_warnings"]
+            .as_array()
+            .expect("arr")
+            .is_empty(),
+        "expected originating user prompt overlap warning: {scan_origin}"
+    );
+
+    // 3. Sibling assistant's verified card balance (47920) is caught!
+    let (st, scan_card) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/scan"),
+        json!({
+            "draft_id": draft_id,
+            "text": "How should someone allocate $47,920 in cash reserves?"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scan_card}");
+    assert!(
+        !scan_card["scan"]["overlap_warnings"]
+            .as_array()
+            .expect("arr")
+            .is_empty(),
+        "expected sibling card overlap warning: {scan_card}"
+    );
+
+    // 4. Executing persists the new joined reply with `Finance` and WITHOUT `Public`!
+    h.local.will_say("Tailored bond duration guidance.");
+    let draft_text = draft_body["draft_text"].as_str().expect("draft_text");
+    let draft_sha = draft_body["payload_sha256"].as_str().expect("sha");
+    let (st, exec_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/execute"),
+        json!({
+            "draft_id": draft_id,
+            "text": draft_text,
+            "approved_sha256": draft_sha,
+            "ack_warnings": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exec_body}");
+    let domains: Vec<&str> = exec_body["message"]["domains"]
+        .as_array()
+        .expect("domains")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(domains.contains(&"finance"), "{domains:?}");
+    assert!(
+        !domains.contains(&"public"),
+        "DomainTag::Public must be stripped when personal Space domain is added: {domains:?}"
+    );
+}
+
+#[tokio::test]
+async fn round1_empty_replies_fail_502_and_user_trust_preserved_in_local_join() {
+    // 1. Empty cloud reply -> 502 model_call_failed, nothing persisted, cloud_sent audited.
+    let h_empty_cloud = harness(PrivacyPolicy::default(), Some("   \n  "), None).await;
+    let (t1, m1) =
+        seed_private_turn(&h_empty_cloud.state.store, "My labs", "Local reply", DomainTag::Health)
+            .await;
+    h_empty_cloud.local.will_say("General lab question?");
+    let (_, d1) = api_post(
+        &h_empty_cloud.router_app,
+        &format!("/api/v1/threads/{t1}/ask-cloud/draft"),
+        json!({ "message_id": m1 }),
+    )
+    .await;
+    let (st, body) = api_post(
+        &h_empty_cloud.router_app,
+        &format!("/api/v1/threads/{t1}/ask-cloud/execute"),
+        json!({
+            "draft_id": d1["draft_id"],
+            "text": d1["draft_text"],
+            "approved_sha256": d1["payload_sha256"],
+            "ack_warnings": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "model_call_failed");
+
+    // 2. Empty local join reply -> 502 model_call_failed AND untrusted user_msg.trust preserved in join prompt!
+    let h_empty_local = harness(PrivacyPolicy::default(), Some("Valid cloud answer."), None).await;
+    let now = Utc::now();
+    let t2 = Uuid::new_v4();
+    h_empty_local
+        .state
+        .store
+        .create_thread(&ChatThread {
+            id: t2,
+            title: "Untrusted Origin".to_owned(),
+            taint_domains: BTreeSet::from([DomainTag::Email]),
+            trust: TrustTaint::UntrustedExternal,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            space_id: None,
+        })
+        .await
+        .expect("thread");
+    let u2 = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id: t2,
+        role: ChatRole::User,
+        content: "Imported email prompt needing advice.".to_owned(),
+        domains: BTreeSet::from([DomainTag::Email]),
+        trust: TrustTaint::UntrustedExternal,
+        model_used: None,
+        created_at: now - Duration::seconds(2),
+        cards: vec![],
+        pinned_local: true,
+    };
+    let a2_id = Uuid::new_v4();
+    let a2 = ChatMessage {
+        id: a2_id,
+        thread_id: t2,
+        role: ChatRole::Assistant,
+        content: "Local reply.".to_owned(),
+        domains: BTreeSet::from([DomainTag::Email]),
+        trust: TrustTaint::UntrustedExternal,
+        model_used: Some("local-boss-7b".to_owned()),
+        created_at: now - Duration::seconds(1),
+        cards: vec![],
+        pinned_local: true,
+    };
+    h_empty_local.state.store.append_message(&u2).await.expect("u2");
+    h_empty_local.state.store.append_message(&a2).await.expect("a2");
+
+    h_empty_local.local.will_say("General email etiquette question?");
+    let (_, d2) = api_post(
+        &h_empty_local.router_app,
+        &format!("/api/v1/threads/{t2}/ask-cloud/draft"),
+        json!({ "message_id": a2_id }),
+    )
+    .await;
+    h_empty_local.local.will_say("   ");
+    let (st, body) = api_post(
+        &h_empty_local.router_app,
+        &format!("/api/v1/threads/{t2}/ask-cloud/execute"),
+        json!({
+            "draft_id": d2["draft_id"],
+            "text": d2["draft_text"],
+            "approved_sha256": d2["payload_sha256"],
+            "ack_warnings": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "model_call_failed");
+
+    let local_reqs = h_empty_local.local.requests();
+    assert_eq!(local_reqs.len(), 2);
+    let join_req = local_reqs[1].to_string();
+    assert!(
+        join_req.contains("trust=\\\"untrusted_external\\\" source=\\\"original_private_question\\\""),
+        "user_msg.trust (untrusted_external) must be preserved on original_private_question: {join_req}"
+    );
+}
+
+#[tokio::test]
+async fn round1_concurrent_double_execute_allows_exactly_one_cloud_call() {
+    let h = harness(PrivacyPolicy::default(), Some("General advice answer."), None).await;
+    let (thread_id, msg_id) =
+        seed_private_turn(&h.state.store, "Private question", "Local reply", DomainTag::Health)
+            .await;
+
+    h.local.will_say("What are general recovery tips after mild sprains?");
+    let (status, draft_body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": msg_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{draft_body}");
+    let payload = json!({
+        "draft_id": draft_body["draft_id"],
+        "text": draft_body["draft_text"],
+        "approved_sha256": draft_body["payload_sha256"],
+        "ack_warnings": true
+    });
+
+    h.local.will_say("Locally joined answer.");
+    let path = format!("/api/v1/threads/{thread_id}/ask-cloud/execute");
+    let (r1, r2) = tokio::join!(
+        api_post(&h.router_app, &path, payload.clone()),
+        api_post(&h.router_app, &path, payload)
+    );
+
+    let mut statuses = [r1.0, r2.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::NOT_FOUND],
+        "expected exactly one 200 and one 404, got r1={r1:?}, r2={r2:?}"
+    );
+    assert_eq!(
+        h.cloud.captured().len(),
+        1,
+        "concurrent double /execute must dispatch cloud at most once"
+    );
 }

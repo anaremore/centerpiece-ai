@@ -501,6 +501,8 @@ pub async fn update_thread(
             .await?
             .ok_or_else(not_found)?;
         state.consents.forget_thread_turns(id);
+        // Issue #91 (`ADR-074`): reassigning a thread's Space invalidates pending drafts for it.
+        state.ask_cloud_drafts.forget_thread(id);
     }
     Ok(Json(thread))
 }

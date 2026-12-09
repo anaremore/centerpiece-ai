@@ -976,6 +976,9 @@ async fn save(
         }
         if let Some(policy) = prepared.policy {
             state.router.update_policy(policy.clone()).await;
+            if core_router::is_strict_local_policy(&policy) {
+                state.ask_cloud_drafts.forget_all();
+            }
             let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
             state.store.append_audit_event(&event).await?;
         }

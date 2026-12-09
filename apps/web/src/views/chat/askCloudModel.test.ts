@@ -262,6 +262,12 @@ describe("askCloudModel (Issue #91, ADR-074)", () => {
     assert.match(ASK_CLOUD_DISCLOSURE, /link this request to your account/u);
     assert.match(ASK_CLOUD_DISCLOSURE, /untrusted external input and joined locally/u);
 
+    // Mineral semantic warning tokens (no raw amber Tailwind colors), unmount timer cleanup, and [New Draft] recovery.
+    assert.doesNotMatch(modalSrc, /amber-\d+/u, "AskCloudModal must use Mineral semantic tokens");
+    assert.match(modalSrc, /border-ask\/40 bg-ask\/10/u);
+    assert.match(modalSrc, /clearTimeout/u, "AskCloudModal must clean up debounce timer on unmount");
+    assert.match(modalSrc, /New Draft/u, "AskCloudModal must offer in-modal [New Draft] recovery");
+
     const forbiddenHtml = new RegExp(["dangerously", "SetInnerHTML"].join(""), "u");
     const forbiddenBrand = new RegExp(["center", "piece"].join(""), "iu");
     const targets: readonly (readonly [string, string])[] = [

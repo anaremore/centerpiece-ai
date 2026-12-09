@@ -2,6 +2,7 @@ import { AlertTriangle, Cloud, ShieldAlert } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import {
   api,
+  ApiError,
   type AskCloudExecuteResponse,
   type AskCloudScan,
   type Message,
@@ -46,12 +47,33 @@ export default function AskCloudModal({
   const [scanning, setScanning] = useState(false);
   const [executing, setExecuting] = useState(false);
   const [error, setError] = useState<string>();
+  const [draftReloadKey, setDraftReloadKey] = useState(0);
+  const [needsNewDraft, setNeedsNewDraft] = useState(false);
   const scanSeq = useRef(0);
+  const scanTimer = useRef<number | undefined>(undefined);
+
+  function clearScanTimer() {
+    if (scanTimer.current !== undefined) {
+      window.clearTimeout(scanTimer.current);
+      scanTimer.current = undefined;
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      scanSeq.current += 1;
+      clearScanTimer();
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    scanSeq.current += 1;
+    clearScanTimer();
     setLoadingDraft(true);
+    setScanning(false);
     setError(undefined);
+    setNeedsNewDraft(false);
     setDraftId(undefined);
     setApprovedSha256(undefined);
     setScan(undefined);
@@ -70,6 +92,7 @@ export default function AskCloudModal({
       .catch((cause) => {
         if (!active) return;
         setError(errorMessage(cause));
+        setNeedsNewDraft(true);
       })
       .finally(() => {
         if (active) setLoadingDraft(false);
@@ -78,13 +101,19 @@ export default function AskCloudModal({
     return () => {
       active = false;
     };
-  }, [threadId, message.id]);
+  }, [threadId, message.id, draftReloadKey]);
+
+  function regenerateDraft() {
+    if (executing || loadingDraft) return;
+    setDraftReloadKey((k) => k + 1);
+  }
 
   function onEditText(next: string) {
     setText(next);
     setApprovedSha256(undefined);
     setAckWarnings(false);
     setError(undefined);
+    clearScanTimer();
     if (!draftId) return;
     const counter = deidentifiedCharCounter(next);
     if (counter.over) {
@@ -93,7 +122,8 @@ export default function AskCloudModal({
     }
     const seq = ++scanSeq.current;
     setScanning(true);
-    window.setTimeout(() => {
+    scanTimer.current = window.setTimeout(() => {
+      scanTimer.current = undefined;
       if (seq !== scanSeq.current) return;
       void api
         .askCloudScan(threadId, draftId, next)
@@ -105,6 +135,13 @@ export default function AskCloudModal({
         .catch((cause) => {
           if (seq !== scanSeq.current) return;
           setError(errorMessage(cause));
+          if (
+            cause instanceof ApiError &&
+            (cause.code === "draft_not_found" || cause.code === "draft_expired")
+          ) {
+            setDraftId(undefined);
+            setNeedsNewDraft(true);
+          }
         })
         .finally(() => {
           if (seq === scanSeq.current) setScanning(false);
@@ -114,6 +151,7 @@ export default function AskCloudModal({
 
   async function approveAndSend() {
     if (!draftId || !approvedSha256) return;
+    clearScanTimer();
     setExecuting(true);
     setError(undefined);
     try {
@@ -126,6 +164,20 @@ export default function AskCloudModal({
       onCompleted(result);
     } catch (cause) {
       setError(errorMessage(cause));
+      setNeedsNewDraft(true);
+      const retryableValidation =
+        cause instanceof ApiError &&
+        (cause.code === "empty_payload" ||
+          cause.code === "payload_too_long" ||
+          cause.code === "payload_hash_mismatch" ||
+          cause.code === "payload_not_scanned" ||
+          cause.code === "hard_pii_detected" ||
+          cause.code === "warnings_unacknowledged");
+      // Any other failure means the single-use draft was consumed, expired, or invalidated.
+      if (!retryableValidation) {
+        setDraftId(undefined);
+        setApprovedSha256(undefined);
+      }
       setExecuting(false);
     }
   }
@@ -152,6 +204,11 @@ export default function AskCloudModal({
           <Button disabled={executing} onClick={onClose}>
             Cancel
           </Button>
+          {needsNewDraft && !loadingDraft && (
+            <Button disabled={executing} onClick={regenerateDraft}>
+              New Draft
+            </Button>
+          )}
           <Button
             look="primary"
             disabled={!canApprove}
@@ -223,8 +280,8 @@ export default function AskCloudModal({
             )}
 
             {scan && !scan.has_hard_pii && warnings > 0 && (
-              <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                <p className="flex items-center gap-1.5 font-semibold text-amber-600 dark:text-amber-400">
+              <div className="flex flex-col gap-2 rounded-xl border border-ask/40 bg-ask/10 p-3 text-xs">
+                <p className="flex items-center gap-1.5 font-semibold text-ask">
                   <AlertTriangle aria-hidden className="size-4 shrink-0" />
                   Possible private overlap ({warnings})
                 </p>
