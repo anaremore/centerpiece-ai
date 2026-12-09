@@ -162,24 +162,33 @@ fn tokenize_text(input: &str) -> Vec<String> {
 }
 
 /// Builds an FTS5 match clause for one normalized token, safely double-quoted and expanded with
-/// its morphological stem so SQLCipher FTS5 candidate scans rescue English inflections before
-/// in-RAM `same_word` verification (`ADR-065`).
-#[cfg(feature = "sqlcipher")]
-fn fts_token_expr(tok: &str) -> String {
+/// its morphological stem (plus legacy `-s` singular and silent-`e` `-i*` participle prefix) so
+/// SQLCipher FTS5 candidate scans rescue English inflections (`ADR-065`).
+#[cfg(any(test, feature = "sqlcipher"))]
+pub(super) fn fts_token_expr(tok: &str) -> String {
     let clean = tok.replace('"', "");
     if clean.is_empty() {
         return String::new();
     }
     let stem = salient::stem_token(&clean);
+    let legacy = salient::legacy_singular(&clean);
     let mut terms = vec![format!("\"{clean}\"")];
     if stem != clean && !stem.is_empty() {
         terms.push(format!("\"{stem}\""));
+    }
+    if legacy != clean && legacy != stem && !legacy.is_empty() {
+        terms.push(format!("\"{legacy}\""));
     }
     if stem.len() >= salient::MIN_SALIENT_LEN && stem.bytes().all(|b| b.is_ascii_alphabetic()) {
         terms.push(format!("\"{stem}\"*"));
         if let Some(y_base) = stem.strip_suffix('y') {
             if y_base.len() >= 2 {
                 terms.push(format!("\"{y_base}ie\"*"));
+            }
+        }
+        if let Some(e_base) = stem.strip_suffix('e') {
+            if e_base.len() >= 3 && !e_base.ends_with('e') {
+                terms.push(format!("\"{e_base}i\"*"));
             }
         }
     }
@@ -190,19 +199,32 @@ fn fts_token_expr(tok: &str) -> String {
     }
 }
 
-/// Replaces non-alphanumeric/non-underscore separators with spaces and quotes each token
-/// so punctuated queries (`self-hosted`, `2026-12-03`, `bob@example.com`) match properly
-/// while blocking FTS5 operator injection.
-#[cfg(feature = "sqlcipher")]
-fn sanitize_fts_query(query: &str) -> String {
+/// Replaces non-alphanumeric/non-underscore separators with spaces, quotes each token (expanding
+/// morphological stems inside parenthesized `OR` groups), and joins token groups with explicit
+/// `AND` so punctuated and multi-word queries (`self-hosted`, `2026-12-03`, `401k allergies`,
+/// `café allergies`) are valid SQLite FTS5 syntax while blocking operator injection.
+#[cfg(any(test, feature = "sqlcipher"))]
+pub(super) fn sanitize_fts_query(query: &str) -> String {
     tokenize_text(query)
         .into_iter()
         .map(|tok| fts_token_expr(&tok))
         .filter(|expr| !expr.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" AND ")
 }
 
+/// Joins salient token expressions with `OR` for `search_memories_salient`'s FTS5 candidate scan.
+#[cfg(any(test, feature = "sqlcipher"))]
+pub(super) fn sanitize_salient_fts_query(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|tok| fts_token_expr(tok))
+        .filter(|expr| !expr.is_empty())
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+#[cfg(not(feature = "sqlcipher"))]
 fn entry_matches_all_tokens(entry: &MemoryEntry, query_tokens: &[String]) -> Option<f64> {
     if query_tokens.is_empty() {
         return None;
@@ -451,12 +473,7 @@ fn search_memories_salient_single_trust(
     #[cfg(feature = "sqlcipher")]
     let (mut sql, mut p) = {
         // `OR` instead of FTS5's implicit `AND`, with stem-expanded quoted terms.
-        let fts_query = tokens
-            .iter()
-            .map(|tok| fts_token_expr(tok))
-            .filter(|expr| !expr.is_empty())
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        let fts_query = sanitize_salient_fts_query(tokens);
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
@@ -534,6 +551,7 @@ fn search_memories_salient_single_trust(
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then(b.2.cmp(&a.2))
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
             .then_with(|| a.0.id.cmp(&b.0.id))
     });
     if scored.is_empty() {
@@ -868,11 +886,10 @@ fn fts_hits(
                 sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
                 push_source_ref_prefix(&mut p, prefix);
             }
-            let query_tokens = tokenize_text(query);
+            sql.push_str(" ORDER BY rank_score ASC");
             let limit = filter.limit.unwrap_or(20);
-            let scan_limit = limit.saturating_mul(4).max(100);
-            sql.push_str(" ORDER BY rank_score ASC LIMIT ?");
-            p.push(Value::Integer(limit_to_i64(scan_limit)));
+            sql.push_str(" LIMIT ?");
+            p.push(Value::Integer(limit_to_i64(limit)));
 
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
@@ -880,9 +897,6 @@ fn fts_hits(
             let mut idx = 1_usize;
             while let Some(row) = rows.next()? {
                 let entry = read_memory_row(row, cipher)?;
-                if entry_matches_all_tokens(&entry, &query_tokens).is_none() {
-                    continue;
-                }
                 let bm25_raw: f64 = row.get(9)?;
                 hits.push(MemorySearchHit {
                     entry,
@@ -891,9 +905,6 @@ fn fts_hits(
                     vector_rank: None,
                 });
                 idx += 1;
-                if hits.len() >= limit {
-                    break;
-                }
             }
             Ok(hits)
         }
@@ -949,7 +960,11 @@ fn fts_hits(
                     scored.push((entry, score));
                 }
             }
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+            scored.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
             scored.truncate(limit);
 
             Ok(scored

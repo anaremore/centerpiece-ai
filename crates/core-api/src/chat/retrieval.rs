@@ -527,7 +527,7 @@ async fn account_balances(
         .iter()
         .filter_map(|context| context.source_ref.clone())
         .collect();
-    let balances = state
+    let balances: Vec<MemoryEntry> = state
         .store
         .list_memories(&filter)
         .await?
@@ -537,14 +537,21 @@ async fn account_balances(
                 .source_refs
                 .iter()
                 .any(|r| core_connectors::is_simplefin_balance_ref(r))
-        });
-    // Balances the salient search already found count towards the cap.
-    let mut room = MAX_ACCOUNT_BALANCES;
+        })
+        .collect();
+    // Balances the salient search already found count towards the cap up front, regardless of
+    // where they appear in `balances` after MMR reordering.
+    let already_retrieved = balances
+        .iter()
+        .filter(|entry| have.contains(&entry.id.to_string()))
+        .count();
+    let mut room = MAX_ACCOUNT_BALANCES.saturating_sub(already_retrieved);
     let mut out = Vec::new();
     for entry in balances {
-        if have.contains(&entry.id.to_string()) {
-            room = room.saturating_sub(1);
-        } else if room > 0 {
+        if room == 0 {
+            break;
+        }
+        if !have.contains(&entry.id.to_string()) {
             room -= 1;
             out.push(memory_context(entry));
         }

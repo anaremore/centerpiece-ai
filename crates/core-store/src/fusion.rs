@@ -6,10 +6,11 @@
 //! and the lexical + semantic memory legs a chat turn fuses (`core-api` retrieval).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use chrono::{DateTime, Utc};
+use zeroize::Zeroizing;
 
 /// The `k` of `1 / (k + rank)`.
 pub const RRF_K: f64 = 60.0;
@@ -77,8 +78,9 @@ fn sanitize_f64(v: f64) -> f64 {
     }
 }
 
-/// L2-normalizes a finite, non-empty, non-zero embedding vector into `f64` unit length.
-fn normalize_embedding(vec: &[f32]) -> Option<Vec<f64>> {
+/// L2-normalizes a finite, non-empty, non-zero embedding vector into a drop-zeroized `f64` unit
+/// vector (`ADR-065`).
+fn normalize_embedding(vec: &[f32]) -> Option<Zeroizing<Vec<f64>>> {
     if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -91,7 +93,7 @@ fn normalize_embedding(vec: &[f32]) -> Option<Vec<f64>> {
     if !norm.is_finite() || norm <= 0.0 {
         return None;
     }
-    let mut unit = Vec::with_capacity(vec.len());
+    let mut unit = Zeroizing::new(Vec::with_capacity(vec.len()));
     for &v in vec {
         let u = f64::from(v) / norm;
         if !u.is_finite() {
@@ -202,7 +204,7 @@ where
         })
         .collect();
 
-    let unit_embeddings: Vec<Option<Vec<f64>>> = candidates
+    let unit_embeddings: Vec<Option<Zeroizing<Vec<f64>>>> = candidates
         .iter()
         .map(|c| c.embedding.and_then(normalize_embedding))
         .collect();
@@ -223,6 +225,7 @@ where
         .collect();
 
     let mut picked = vec![false; n];
+    let mut selected_keys: BTreeSet<K> = BTreeSet::new();
     let mut max_sim = vec![0.0_f64; n];
     let mut source_counts: HashMap<&str, usize> = HashMap::new();
     let mut selected: Vec<K> = Vec::with_capacity(limit.min(n));
@@ -230,7 +233,7 @@ where
     while selected.len() < limit {
         let mut best: Option<(usize, f64)> = None;
         for i in 0..n {
-            if picked[i] {
+            if picked[i] || selected_keys.contains(&candidates[i].key) {
                 continue;
             }
             if max_per_source > 0 {
@@ -265,6 +268,7 @@ where
         };
 
         picked[best_idx] = true;
+        selected_keys.insert(candidates[best_idx].key);
         selected.push(candidates[best_idx].key);
         if let Some(sk) = candidates[best_idx].source_key.as_deref() {
             *source_counts.entry(sk).or_insert(0) += 1;
@@ -274,14 +278,14 @@ where
             break;
         }
 
-        let best_emb = unit_embeddings[best_idx].as_deref();
+        let best_emb = unit_embeddings[best_idx].as_deref().map(Vec::as_slice);
         let best_toks = token_sets[best_idx].as_slice();
         for i in 0..n {
-            if picked[i] {
+            if picked[i] || selected_keys.contains(&candidates[i].key) {
                 continue;
             }
             let sim = pair_similarity(
-                unit_embeddings[i].as_deref(),
+                unit_embeddings[i].as_deref().map(Vec::as_slice),
                 best_emb,
                 token_sets[i].as_slice(),
                 best_toks,
@@ -295,40 +299,53 @@ where
     selected
 }
 
+const DOC_PREFIXES: &[&str] = &[
+    "pdf:",
+    "drop_folder:",
+    "local_repo:",
+    "file:",
+    "doc:",
+    "document:",
+];
+
+/// Whether a trailing `#...` fragment names a chunk/page/part marker rather than part of a
+/// filename (e.g. `Invoice #1001.pdf` keeps `#1001.pdf`, while `#page=1` / `#chunk-0` / `#part-2`
+/// is stripped).
+fn is_chunk_fragment(fragment: &str) -> bool {
+    let lower = fragment.trim().to_ascii_lowercase();
+    lower.starts_with("chunk")
+        || lower.starts_with("page=")
+        || lower.starts_with("page-")
+        || lower.starts_with("page:")
+        || lower.starts_with("part")
+}
+
 /// Extracts a normalized document/chunk crowding key from one `source_ref` string (`ADR-065`).
 ///
-/// - Strips any `#chunk-...` / `#page=...` fragment suffix so all chunks of one PDF or file share
-///   one crowding key.
-/// - Returns `Some(base)` when the ref carried a `#` fragment OR starts with a known document/file
-///   source prefix (`pdf:`, `drop_folder:`, `local_repo:`, `file:`, `doc:`, `document:`).
-/// - Returns `None` for plain user/chat notes (e.g. `personal:remember_note`) so standalone user
-///   memories are never capped against each other.
+/// - Checks known document/file source prefixes (`pdf:`, `drop_folder:`, `local_repo:`, `file:`,
+///   `doc:`, `document:`) first, returning `None` for non-document refs (including those containing
+///   `#`) and standalone user notes (`personal:remember_note`).
+/// - Strips only trailing `#chunk...` / `#page=...` / `#part...` fragments via `rsplit_once('#')`
+///   so filenames containing `#` (`drop_folder:docs:Invoice #1001.pdf#page=1` vs `#1002.pdf#page=1`)
+///   preserve distinct keys while chunks/pages of the same document share one key.
 #[must_use]
 pub fn document_source_key(raw_ref: &str) -> Option<String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some((base, _fragment)) = trimmed.split_once('#') {
-        let base = base.trim();
-        if !base.is_empty() {
-            return Some(base.to_owned());
-        }
+    let lower = trimmed.to_ascii_lowercase();
+    if !DOC_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    const DOC_PREFIXES: &[&str] = &[
-        "pdf:",
-        "drop_folder:",
-        "local_repo:",
-        "file:",
-        "doc:",
-        "document:",
-    ];
-    if DOC_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
-        Some(trimmed.to_owned())
-    } else {
+    let base = match trimmed.rsplit_once('#') {
+        Some((prefix, fragment)) if is_chunk_fragment(fragment) => prefix.trim(),
+        _ => trimmed,
+    };
+    if base.is_empty() {
         None
+    } else {
+        Some(base.to_owned())
     }
 }
 
@@ -346,13 +363,14 @@ pub fn memory_source_key(source_refs: &[String]) -> Option<String> {
 /// When `metadata_json` contains a non-empty `"thread_id"` or `"thread_key"`, scopes the key to
 /// `{source_base}#thread:{thread_id}` so a noisy email thread is capped at
 /// [`MAX_CHUNKS_PER_SOURCE`] without crowding out unrelated threads from the same mailbox.
-/// Otherwise uses `source` with any `#chunk` / `#...` fragment stripped.
+/// Otherwise uses `source` with any trailing `#chunk`/`#page`/`#part` fragment stripped.
 #[must_use]
 pub fn capture_source_key(source: &str, metadata_json: Option<&str>) -> Option<String> {
-    let base = source
-        .trim()
-        .split_once('#')
-        .map_or(source.trim(), |(prefix, _)| prefix.trim());
+    let trimmed = source.trim();
+    let base = match trimmed.rsplit_once('#') {
+        Some((prefix, fragment)) if is_chunk_fragment(fragment) => prefix.trim(),
+        _ => trimmed,
+    };
     if let Some(meta) = metadata_json {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(meta)
         {
@@ -700,6 +718,103 @@ mod tests {
         assert_eq!(
             task_source_key(Some("file:plan.md#chunk-2")).as_deref(),
             Some("file:plan.md")
+        );
+
+        // Review SF2: filenames containing `#` keep distinct keys, while trailing `#page=`/`#chunk`
+        // fragments strip cleanly and non-document `#` refs return `None`.
+        let inv1 = "drop_folder:docs:Invoice #1001.pdf#page=1".to_owned();
+        let inv2 = "drop_folder:docs:Invoice #1002.pdf#page=1".to_owned();
+        let inv3 = "drop_folder:docs:Invoice #1003.pdf#page=1".to_owned();
+        let inv1_p2 = "drop_folder:docs:Invoice #1001.pdf#page=2".to_owned();
+        assert_eq!(
+            memory_source_key(std::slice::from_ref(&inv1)).as_deref(),
+            Some("drop_folder:docs:Invoice #1001.pdf")
+        );
+        assert_eq!(
+            memory_source_key(std::slice::from_ref(&inv2)).as_deref(),
+            Some("drop_folder:docs:Invoice #1002.pdf")
+        );
+        assert_eq!(
+            memory_source_key(std::slice::from_ref(&inv3)).as_deref(),
+            Some("drop_folder:docs:Invoice #1003.pdf")
+        );
+        assert_eq!(
+            memory_source_key(std::slice::from_ref(&inv1)),
+            memory_source_key(&[inv1_p2])
+        );
+        assert_eq!(
+            memory_source_key(&["personal:remember_note#1".to_owned()]),
+            None
+        );
+        assert_eq!(memory_source_key(&["tag#foo".to_owned()]), None);
+
+        // All 3 distinct `Invoice #1001..1003.pdf#page=1` documents survive `mmr_rerank`.
+        let inv_candidates = vec![
+            MmrCandidate {
+                key: 1_u32,
+                score: 3.0,
+                lexical_rank: Some(1),
+                embedding: None,
+                tokens: vec!["invoic".into(), "1001".into()],
+                source_key: memory_source_key(&[inv1]),
+            },
+            MmrCandidate {
+                key: 2_u32,
+                score: 2.9,
+                lexical_rank: Some(2),
+                embedding: None,
+                tokens: vec!["invoic".into(), "1002".into()],
+                source_key: memory_source_key(&[inv2]),
+            },
+            MmrCandidate {
+                key: 3_u32,
+                score: 2.8,
+                lexical_rank: Some(3),
+                embedding: None,
+                tokens: vec!["invoic".into(), "1003".into()],
+                source_key: memory_source_key(&[inv3]),
+            },
+        ];
+        assert_eq!(
+            mmr_rerank(&inv_candidates, 5, MMR_LAMBDA, MAX_CHUNKS_PER_SOURCE),
+            [1, 2, 3],
+            "3 distinct Invoice #1001..1003 files must not collide under the per-source cap"
+        );
+    }
+
+    /// Review N2: `mmr_rerank` deduplicates repeated candidate keys so external callers never
+    /// receive duplicate winners.
+    #[test]
+    fn mmr_deduplicates_duplicate_candidate_keys() {
+        let candidates = vec![
+            MmrCandidate {
+                key: 7_u32,
+                score: 0.4,
+                lexical_rank: Some(2),
+                embedding: None,
+                tokens: vec!["alpha".into()],
+                source_key: None,
+            },
+            MmrCandidate {
+                key: 7_u32,
+                score: 1.0,
+                lexical_rank: Some(1),
+                embedding: None,
+                tokens: vec!["alpha".into()],
+                source_key: None,
+            },
+            MmrCandidate {
+                key: 9_u32,
+                score: 0.8,
+                lexical_rank: Some(3),
+                embedding: None,
+                tokens: vec!["beta".into()],
+                source_key: None,
+            },
+        ];
+        assert_eq!(
+            mmr_rerank(&candidates, 5, MMR_LAMBDA, MAX_CHUNKS_PER_SOURCE),
+            [7, 9]
         );
     }
 }

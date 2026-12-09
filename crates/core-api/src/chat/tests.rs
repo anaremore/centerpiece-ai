@@ -424,6 +424,9 @@ fn fuse_recall_enforces_per_source_cap_and_trust_isolation() {
     );
     assert_eq!(mixed.len(), 1);
     assert_eq!(mixed[0].id, trusted_mem.id);
+
+    // Review SF3: `"who works with me?"` keeps `"works"` as a retrieval token (not blanked out).
+    assert_eq!(crate::cards::retrieval_tokens("who works with me?"), ["works"]);
 }
 
 /// Issue #21: deleting a thread stops its running turns, and only those, and waits for them

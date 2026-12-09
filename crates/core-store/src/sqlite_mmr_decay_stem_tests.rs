@@ -831,3 +831,126 @@ async fn morphological_stem_rescue_matches_inflected_queries_end_to_end() {
     assert_eq!(task_hits.len(), 1);
     assert_eq!(task_hits[0].task.id, t.id);
 }
+
+/// Review B1 + SF1 (Fail-Without-Fix): Execute the exact FTS5 query strings emitted by
+/// `sanitize_fts_query` (`AND`) and `sanitize_salient_fts_query` (`OR`) against a real SQLite
+/// `fts5(..., tokenize='porter unicode61')` table on every platform, covering multi-word queries,
+/// mixed non-alpha + alpha (`401k allergies`), Unicode (`café allergies`), silent-`e` (`save` ->
+/// `Saving`), porter/diacritic/underscore parity, and hostile operator injection.
+#[test]
+fn fts5_queries_compile_and_match_against_real_sqlite_porter_unicode61() {
+    use super::memory_search::{sanitize_fts_query, sanitize_salient_fts_query};
+    use rusqlite::{params, Connection};
+
+    let conn = Connection::open_in_memory().expect("sqlite in-memory");
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE memories_fts USING fts5(content, tokenize='porter unicode61');",
+    )
+    .expect("create fts5 table");
+
+    let docs = [
+        (1_i64, "Severe peanut allergy and dentist appointment on Tuesday"),
+        (2_i64, "Review 401k allocation and seasonal allergy meds"),
+        (3_i64, "Café brunch menu with nut allergy warning"),
+        (4_i64, "Saving for retirement in index funds"),
+        (5_i64, "Creating a monthly grocery budget"),
+        (6_i64, "Connected fiber router and happy home network"),
+        (7_i64, "foo bar baz integration note"),
+    ];
+    for (id, text) in docs {
+        conn.execute(
+            "INSERT INTO memories_fts(rowid, content) VALUES (?1, ?2)",
+            params![id, text],
+        )
+        .expect("insert fts5");
+    }
+
+    let run_match = |fts_query: &str| -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY rowid ASC")
+            .expect("prepare");
+        stmt.query_map(params![fts_query], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("FTS5 rejected query `{fts_query}`: {e}"))
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+
+    // Multi-word AND (B1: failed with `fts5: syntax error near "("` before `.join(" AND ")`).
+    assert_eq!(run_match(&sanitize_fts_query("allergies appointments")), vec![1]);
+    // Mixed single-term + OR-group operands (B1: failed with `near "OR"`).
+    assert_eq!(run_match(&sanitize_fts_query("401k allergies")), vec![2]);
+    assert_eq!(run_match(&sanitize_fts_query("allergies 401k")), vec![2]);
+    // Unicode + alpha mixed operands.
+    assert_eq!(run_match(&sanitize_fts_query("café allergies")), vec![3]);
+    assert_eq!(run_match(&sanitize_fts_query("allergies café")), vec![3]);
+    // Silent-e participle matching (SF1: `save` -> `Saving`, `create` -> `Creating`).
+    assert_eq!(run_match(&sanitize_fts_query("save retirement")), vec![4]);
+    assert_eq!(run_match(&sanitize_fts_query("create budget")), vec![5]);
+    // Porter / diacritic / underscore parity (SF1).
+    assert_eq!(run_match(&sanitize_fts_query("connection")), vec![6]);
+    assert_eq!(run_match(&sanitize_fts_query("cafe")), vec![3]);
+    assert_eq!(run_match(&sanitize_fts_query("happiness")), vec![6]);
+    assert_eq!(run_match(&sanitize_fts_query("foo_bar")), vec![7]);
+    // Legacy `-s` plural parity (`menus` -> `menu`).
+    assert_eq!(run_match(&sanitize_fts_query("menus")), vec![3]);
+
+    // Salient OR query across multi-word tokens.
+    let salient_q = sanitize_salient_fts_query(&tokens(&["401k", "allergies", "save"]));
+    assert_eq!(run_match(&salient_q), vec![1, 2, 3, 4]);
+
+    // Hostile FTS5 operator injection must parse cleanly with zero syntax error.
+    let hostile = sanitize_fts_query("\"unclosed OR NOT title:* (foo) -bar ^baz");
+    let _ = run_match(&hostile);
+}
+
+/// Review B2 (Fail-Without-Fix): Equal-score memories tie-break newest-first (`updated_at DESC`)
+/// rather than by random UUID order.
+#[tokio::test]
+async fn equal_score_memories_tie_break_newest_first() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+    let mut ids_newest_first = Vec::new();
+    for i in 0..5_i64 {
+        let m = memory_with(
+            &format!("Ledger summary {i}"),
+            &format!("Account balance summary for vault entry {i}"),
+            DomainTag::Finance,
+            TrustTaint::TrustedUser,
+            Vec::new(),
+            now - Duration::minutes(i),
+        );
+        store.upsert_memory(&m).await.expect("upsert");
+        ids_newest_first.push(m.id);
+    }
+
+    let salient = store
+        .search_memories_salient(
+            "balance",
+            &MemoryFilter {
+                limit: Some(5),
+                ..MemoryFilter::default()
+            },
+        )
+        .await
+        .expect("salient");
+    assert_eq!(
+        salient[0].entry.id, ids_newest_first[0],
+        "newest equal-score memory must rank first in salient search"
+    );
+
+    let hybrid = store
+        .search_memories_hybrid(
+            "balance",
+            None,
+            &MemoryFilter {
+                limit: Some(5),
+                ..MemoryFilter::default()
+            },
+        )
+        .await
+        .expect("hybrid");
+    assert_eq!(
+        hybrid[0].entry.id, ids_newest_first[0],
+        "newest equal-score memory must rank first in hybrid search"
+    );
+}

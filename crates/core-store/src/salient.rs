@@ -275,12 +275,39 @@ fn normalize_verbal_stem(stem: &str) -> String {
     stem.to_owned()
 }
 
+/// Non-inflection and lexicalized words whose surface suffixes would otherwise collide with
+/// unrelated base words (e.g. `"evening"` -> `"even"`, `"interesting"` -> `"interest"`,
+/// `"wedding"` -> `"wed"`, `"united"` -> `"unit"`, `"limited"` -> `"limit"`, `"dating"` -> `"date"`,
+/// `"working"` -> `"work"`). Sorted for binary search.
+const PROTECTED_STEMS: &[&str] = &[
+    "dating",
+    "evening",
+    "interesting",
+    "limited",
+    "series",
+    "species",
+    "united",
+    "wedding",
+    "working",
+];
+
+/// Legacy plain-`s` singularizer preserved so [`same_word`] is a strict monotonic superset of
+/// pre-`ADR-065` matching (`movies`/`movie`, `calories`/`calorie`, `menus`/`menu`, `taxis`/`taxi`,
+/// `cafés`/`café`).
+#[must_use]
+pub(crate) fn legacy_singular(w: &str) -> &str {
+    match w.strip_suffix('s') {
+        Some(stem) if stem.len() >= MIN_SALIENT_LEN && !stem.ends_with('s') => stem,
+        _ => w,
+    }
+}
+
 /// Lightweight, deterministic English suffix stemmer (Issue #103, `ADR-065`).
 ///
 /// Pure Rust, zero external dependencies, `O(len)`, ASCII-safe:
 /// - Non-ASCII Unicode words pass through unchanged.
-/// - Pure-ASCII tokens are lowercased; short words (`len < 4`) and non-alphabetic tokens
-///   (digits, underscores, contractions) are never mangled.
+/// - Pure-ASCII tokens are lowercased; short words (`len < 4`), non-alphabetic tokens
+///   (digits, underscores, contractions), and [`PROTECTED_STEMS`] are never mangled.
 /// - Normalizes common English inflections: `-ies` -> `-y`, `-ied` -> `-y`,
 ///   `-sses`/`-xes`/`-ches`/`-shes` -> strip `es`, `-s` (not `-ss`/`-us`/`-is`), `-ing`/`-ed`
 ///   with doubled-consonant undo and silent-`e` alignment (`scheduled`/`schedule` -> `schedul`,
@@ -291,7 +318,10 @@ pub fn stem_token(word: &str) -> String {
         return word.to_owned();
     }
     let lower = word.to_ascii_lowercase();
-    if lower.len() < 4 || !lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if lower.len() < 4
+        || !lower.bytes().all(|b| b.is_ascii_alphabetic())
+        || PROTECTED_STEMS.binary_search(&lower.as_str()).is_ok()
+    {
         return lower;
     }
 
@@ -317,6 +347,12 @@ pub fn stem_token(word: &str) -> String {
     } else {
         lower
     };
+
+    // Guard protected stems after plural `-s` stripping too (`"evenings"` -> `"evening"`,
+    // `"weddings"` -> `"wedding"`).
+    if PROTECTED_STEMS.binary_search(&base.as_str()).is_ok() {
+        return base;
+    }
 
     // Phase 2: participial / past tense (`-ied`, `-ing`, `-ed`).
     if base.len() >= 5 && base.ends_with("ied") {
@@ -379,9 +415,15 @@ pub fn stemmed_salient_tokens(text: &str) -> Vec<String> {
 
 /// Whole-word equality with lightweight morphological stem rescue (`"allergies"` / `"allergy"`,
 /// `"appointments"` / `"appointment"`, `"cancelled"` / `"cancel"`, `"running"` / `"run"`).
+///
+/// Strictly monotonic superset of the legacy plain-`s` rule (`movies`/`movie`, `calories`/`calorie`,
+/// `menus`/`menu`, `taxis`/`taxi`, `cafés`/`café`), so existing privacy-tainting matches can never
+/// be lost.
 #[must_use]
 pub fn same_word(word: &str, token: &str) -> bool {
-    word == token || stem_token(word) == stem_token(token)
+    word == token
+        || legacy_singular(word) == legacy_singular(token)
+        || stem_token(word) == stem_token(token)
 }
 
 /// How many distinct `tokens` occur as whole words in `words`.
@@ -500,5 +542,63 @@ mod tests {
         assert!(!same_word("bus", "bu"));
         assert!(!same_word("his", "hi"));
         assert!(!same_word("red", "re"));
+    }
+
+    #[test]
+    fn protected_stems_are_sorted_and_prevent_false_collisions() {
+        assert!(PROTECTED_STEMS.windows(2).all(|w| w[0] < w[1]));
+        for (word, unrelated) in [
+            ("interesting", "interest"),
+            ("evening", "even"),
+            ("evenings", "even"),
+            ("wedding", "wed"),
+            ("weddings", "wed"),
+            ("united", "unit"),
+            ("limited", "limit"),
+            ("dating", "date"),
+            ("working", "work"),
+            ("working", "works"),
+        ] {
+            assert!(
+                !same_word(word, unrelated),
+                "{word} must not falsely collide with {unrelated}"
+            );
+            assert!(
+                !same_word(unrelated, word),
+                "{unrelated} must not falsely collide with {word}"
+            );
+        }
+        assert_eq!(stem_token("series"), "series");
+        assert_eq!(stem_token("species"), "species");
+        assert!(same_word("evenings", "evening"));
+        assert!(same_word("weddings", "wedding"));
+        assert!(same_word("works", "work"));
+    }
+
+    /// Review B3: `same_word` must be a strict monotonic superset of the legacy plain-`s` rule
+    /// so no previously matching personal record can ever stop matching.
+    #[test]
+    fn same_word_is_strict_monotonic_superset_of_legacy_singular() {
+        for (plural, singular) in [
+            ("movies", "movie"),
+            ("calories", "calorie"),
+            ("cookies", "cookie"),
+            ("brownies", "brownie"),
+            ("selfies", "selfie"),
+            ("smoothies", "smoothie"),
+            ("hoodies", "hoodie"),
+            ("menus", "menu"),
+            ("taxis", "taxi"),
+            ("cafés", "café"),
+        ] {
+            assert!(
+                same_word(plural, singular),
+                "regression: {plural} must match {singular}"
+            );
+            assert!(
+                same_word(singular, plural),
+                "regression: {singular} must match {plural}"
+            );
+        }
     }
 }

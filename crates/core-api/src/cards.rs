@@ -126,13 +126,11 @@ pub fn resolve_sync_state(facts: &SyncFacts, has_records: bool) -> DomainSyncSta
     }
 }
 
-/// Issue #37 / Issue #103: action/framing verbs that say what to do or ask how something works,
-/// never what to look for. They are not used to match stored records, so "play it" never pulls up
-/// a "Google Play" email, "turn them off" never a message that mentions a turn, and "how DNS
-/// works" never pulls up a personal note mentioning a "working title".
+/// Issue #37: action verbs that say what to do, never what to look for. They are not used to
+/// match stored records, so "play it" never pulls up a "Google Play" email and "turn them off"
+/// never a message that mentions a turn.
 pub const GENERIC_ACTION_WORDS: &[&str] = &[
     "check", "next", "open", "pause", "play", "playing", "show", "skip", "start", "stop", "turn",
-    "works",
 ];
 
 /// The salient words of `message` that may match stored records (Layer B): without the
