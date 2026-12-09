@@ -16,6 +16,9 @@ import {
   GOOGLE_READ_SCOPES,
   GOOGLE_WRITE_SCOPES,
   googleScopeLabel,
+  isPendingAuthComplete,
+  scopeSignature,
+  type PendingGoogleAuth,
 } from "../googleScopes";
 
 const GooglePhotosImport = lazy(() =>
@@ -115,12 +118,17 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
   // Active account whose permissions the user is updating (re-authorizing with new scopes).
   const [editing, setEditing] = useState<{ slug: string; scopes: GoogleScope[] }>();
   // The account whose consent page is open, and its link.
-  const [pending, setPending] = useState<{ slug: string; url: string }>();
+  const [pending, setPending] = useState<PendingGoogleAuth>();
   const action = useAction();
   const accounts = status.data?.accounts ?? [];
   const reuseFrom = accounts.find((a) => a.has_client)?.slug;
-  const pendingDone = accounts.some((a) => a.slug === pending?.slug && a.status === "active");
+  const pendingDone = isPendingAuthComplete(pending, accounts);
   const reload = status.reload;
+
+  // Clear the pending banner once polling observes completion.
+  useEffect(() => {
+    if (pending && pendingDone) setPending(undefined);
+  }, [pending, pendingDone]);
 
   // While Google's consent page is open, look for the result now and then (at most 10 minutes).
   useEffect(() => {
@@ -133,8 +141,8 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
     return () => clearInterval(timer);
   }, [pending, pendingDone, reload]);
 
-  const open = (slug: string, url: string) => {
-    setPending({ slug, url });
+  const open = (slug: string, url: string, baselineScopes?: string) => {
+    setPending({ slug, url, baselineScopes });
     window.open(url, "_blank", "noopener,noreferrer");
   };
 
@@ -150,11 +158,13 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
     });
 
   /** Re-authorize an existing account with updated (opt-in or narrowed) scopes. */
-  const updatePermissions = (slug: string, nextScopes: GoogleScope[]) =>
+  const updatePermissions = (account: GoogleAccount, nextScopes: GoogleScope[]) =>
     void action.run(async () => {
-      const started = await api.startGoogle(nextScopes, undefined, slug);
+      const started = await api.startGoogle(nextScopes, undefined, account.slug);
       setEditing(undefined);
-      open(started.slug, started.authorize_url);
+      const baseline =
+        account.status === "active" ? scopeSignature(account.scopes) : undefined;
+      open(started.slug, started.authorize_url, baseline);
     });
 
   const showForm = accounts.length === 0 || adding;
@@ -173,6 +183,9 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
       );
       setClientJson("");
       setLabel("");
+      // Issue #115b review (SF5): always reset to read-only defaults so opt-in write scopes from
+      // one account never pre-check on a second account.
+      setScopes([...DEFAULT_GOOGLE_SCOPES]);
       setAdding(false);
       open(started.slug, started.authorize_url);
     });
@@ -214,9 +227,23 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
                     </Button>
                   )}
                   {pending?.slug === account.slug && (
-                    <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
-                      Open Google sign-in
-                    </a>
+                    <>
+                      <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+                        Open Google sign-in
+                      </a>
+                      <Button
+                        look="ghost"
+                        disabled={action.busy}
+                        onClick={() =>
+                          void action.run(async () => {
+                            await reload();
+                            setPending(undefined);
+                          })
+                        }
+                      >
+                        Refresh status
+                      </Button>
+                    </>
                   )}
                   <Button
                     look="ghost"
@@ -253,7 +280,7 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       disabled={action.busy || editing.scopes.length === 0}
-                      onClick={() => updatePermissions(account.slug, editing.scopes)}
+                      onClick={() => updatePermissions(account, editing.scopes)}
                     >
                       Update permissions
                     </Button>
@@ -317,7 +344,14 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
               Connect Google
             </Button>
             {adding && (
-              <Button look="ghost" disabled={action.busy} onClick={() => setAdding(false)}>
+              <Button
+                look="ghost"
+                disabled={action.busy}
+                onClick={() => {
+                  setScopes([...DEFAULT_GOOGLE_SCOPES]);
+                  setAdding(false);
+                }}
+              >
                 Cancel
               </Button>
             )}
@@ -325,7 +359,14 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
         </form>
       ) : (
         <div>
-          <Button look="ghost" disabled={action.busy} onClick={() => setAdding(true)}>
+          <Button
+            look="ghost"
+            disabled={action.busy}
+            onClick={() => {
+              setScopes([...DEFAULT_GOOGLE_SCOPES]);
+              setAdding(true);
+            }}
+          >
             + Add another Google account
           </Button>
         </div>

@@ -1,8 +1,44 @@
-import type { GoogleScope } from "../api.ts";
+import type { GoogleAccount, GoogleScope } from "../api.ts";
 
 export interface GoogleScopeOption {
   id: GoogleScope;
   label: string;
+}
+
+/** Pending Google OAuth consent flow tracked by GoogleConnectorCard. */
+export interface PendingGoogleAuth {
+  slug: string;
+  url: string;
+  /**
+   * Canonical sorted scope signature captured before re-authorizing an already-active account
+   * (Issue #115b review B2). Undefined for initial connects / reauth_required reconnects.
+   */
+  baselineScopes?: string;
+}
+
+export function scopeSignature(scopes: readonly GoogleScope[]): string {
+  return [...new Set(scopes)].sort().join(",");
+}
+
+/**
+ * Whether a pending Google OAuth consent flow has completed on the daemon.
+ *
+ * For initial connects or `reauth_required` reconnects (`baselineScopes === undefined`), the flow
+ * completes once the account becomes `active`. For an already-active account re-authorizing via
+ * Permissions (`baselineScopes !== undefined`), it completes once the account's granted scope
+ * signature changes from the pre-reauth baseline so polling actually runs and clears the banner.
+ */
+export function isPendingAuthComplete(
+  pending: PendingGoogleAuth | undefined,
+  accounts: readonly GoogleAccount[],
+): boolean {
+  if (!pending) return false;
+  const account = accounts.find((a) => a.slug === pending.slug);
+  if (!account || account.status !== "active") return false;
+  if (pending.baselineScopes !== undefined) {
+    return scopeSignature(account.scopes) !== pending.baselineScopes;
+  }
+  return true;
 }
 
 /** Read-only Google scopes offered in Settings -> Connections. */

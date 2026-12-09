@@ -294,6 +294,62 @@ pub(crate) fn is_email_write_intent(message: &str) -> bool {
         || has_pair("reply", "to")
 }
 
+/// Issue #115b review (B4): whether `message` asks to send, draft, compose, or reply to an email,
+/// for offering `email__send` / `email__reply` on scope-granted local turns.
+///
+/// Unlike [`is_email_write_intent`] (which yields to `EMAIL_READ_CUES` so combined prompts like
+/// `"reply to Sam's latest email"` still hydrate the inbox card), this still matches explicit
+/// compose/reply imperatives when words like `"latest"`, `"recent"`, `"unread"`, or `"inbox"`
+/// describe which email to reply to.
+#[must_use]
+pub(crate) fn asks_for_email_write(message: &str) -> bool {
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    if matches!(
+        words.first().map(String::as_str),
+        Some(
+            "did" | "has" | "have" | "do" | "does" | "who" | "when" | "where" | "what"
+                | "whats" | "what's" | "any" | "are" | "is"
+        )
+    ) {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let starts_write_verb = match trimmed[0].as_str() {
+        "send" | "draft" | "compose" | "write" | "reply" | "respond" | "forward" => true,
+        "email" => trimmed.get(1).is_some_and(|next| {
+            !matches!(
+                next.as_str(),
+                "from" | "about" | "by" | "regarding" | "with" | "on" | "received" | "sent"
+            )
+        }),
+        _ => false,
+    };
+    if starts_write_verb {
+        return true;
+    }
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let has_triple = |a: &str, b: &str, c: &str| {
+        words.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    };
+    has_triple("send", "an", "email")
+        || has_triple("draft", "an", "email")
+        || has_triple("write", "an", "email")
+        || has_triple("compose", "an", "email")
+        || has_pair("send", "email")
+        || has_pair("draft", "email")
+        || has_pair("write", "email")
+        || has_pair("compose", "email")
+        || has_triple("draft", "a", "reply")
+        || has_pair("reply", "to")
+        || has_pair("respond", "to")
+}
+
 /// Issue #115a (`ADR-063`): whether `message` is creating/setting a reminder or recurring schedule
 /// (e.g. `"Remind me every weekday at 7:30am to check my calendar"`), so unrelated `CALENDAR` /
 /// `TASKS` / `EMAIL` read cards are not hydrated on top of the schedule-creation turn.

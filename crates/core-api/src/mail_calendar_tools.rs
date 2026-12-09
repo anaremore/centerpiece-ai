@@ -24,7 +24,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use core_connectors::{
-    extract_bare_email_address, has_mime_header_injection, validate_email_address,
+    extract_bare_email_address, has_invisible_or_bidi, has_mime_header_injection,
     validate_google_calendar_id, validate_google_event_id, validate_rfc5322_message_id_list,
     CalendarEventTimeInput, CreateCalendarEventRequest, GoogleScope, SendGmailRequest,
     UpdateCalendarEventRequest, MAX_WRITE_CALENDAR_ATTENDEES,
@@ -41,7 +41,7 @@ use core_router::{sanitize_context_data, ToolDefinition};
 use core_store::{
     CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore, SqliteStore,
 };
-use core_types::{DomainTag, TaintedContext, TrustTaint};
+use core_types::{CalendarEventStatus, DomainTag, TaintedContext, TrustTaint};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -238,16 +238,25 @@ fn create_event_descriptor() -> ToolDescriptor {
 fn update_event_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: UPDATE_EVENT.to_owned(),
-        description: "Draft updates to an existing synced Google Calendar event (identified by its \
-            UUID event_id from calendar__list_events) for the user's 1-tap approval before saving."
+        description: "Draft updates to an existing synced Google Calendar event (identified by \
+            event_id UUID from calendar__list_events, or unambiguously by event_title and optional \
+            date YYYY-MM-DD) for the user's 1-tap approval before saving."
             .to_owned(),
         input_schema: json!({
             "type": "object",
-            "required": ["event_id"],
             "properties": {
                 "event_id": {
                     "type": "string",
                     "description": "UUID of the synced calendar event from calendar__list_events"
+                },
+                "event_title": {
+                    "type": "string",
+                    "maxLength": MAX_QUERY_CHARS,
+                    "description": "Existing event title/keywords to find when event_id is omitted"
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Optional local date (YYYY-MM-DD) to disambiguate event_title"
                 },
                 "title": {
                     "type": "string",
@@ -334,17 +343,28 @@ fn send_email_descriptor() -> ToolDescriptor {
 fn reply_email_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: REPLY_EMAIL.to_owned(),
-        description: "Draft a reply to a synced Gmail email (identified by its UUID email_id from \
-            email__search_messages) for the user's 1-tap approval. Automatically resolves the \
-            recipient, Re: subject, In-Reply-To/References headers, thread, and account."
+        description: "Draft a reply to a synced Gmail email (identified by email_id UUID from \
+            email__search_messages, or unambiguously by from and/or subject) for the user's 1-tap \
+            approval. Automatically resolves recipient, Re: subject, In-Reply-To/References \
+            headers, thread, and account."
             .to_owned(),
         input_schema: json!({
             "type": "object",
-            "required": ["email_id", "body"],
+            "required": ["body"],
             "properties": {
                 "email_id": {
                     "type": "string",
                     "description": "UUID of the synced email from email__search_messages"
+                },
+                "from": {
+                    "type": "string",
+                    "maxLength": MAX_QUERY_CHARS,
+                    "description": "Sender name or email to match when email_id is omitted"
+                },
+                "subject": {
+                    "type": "string",
+                    "maxLength": MAX_QUERY_CHARS,
+                    "description": "Subject keywords to match when email_id is omitted"
                 },
                 "body": {
                     "type": "string",
@@ -645,7 +665,12 @@ impl fmt::Debug for EmailSendArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmailReplyArgs {
-    email_id: String,
+    #[serde(default)]
+    email_id: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
     body: String,
     #[serde(default)]
     reply_all: bool,
@@ -655,6 +680,8 @@ impl fmt::Debug for EmailReplyArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmailReplyArgs")
             .field("email_id", &self.email_id)
+            .field("from", &self.from.as_ref().map(|_| REDACTED))
+            .field("subject", &self.subject.as_ref().map(|_| REDACTED))
             .field("body_bytes", &self.body.len())
             .field("reply_all", &self.reply_all)
             .finish()
@@ -695,7 +722,12 @@ impl fmt::Debug for CalendarCreateEventArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CalendarUpdateEventArgs {
-    event_id: String,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    event_title: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -714,6 +746,8 @@ impl fmt::Debug for CalendarUpdateEventArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CalendarUpdateEventArgs")
             .field("event_id", &self.event_id)
+            .field("event_title", &self.event_title.as_ref().map(|_| REDACTED))
+            .field("date", &self.date.as_ref().map(|_| REDACTED))
             .field("has_title", &self.title.is_some())
             .field("has_start", &self.start.is_some())
             .field("has_end", &self.end.is_some())
@@ -832,7 +866,7 @@ fn google_slug_from_source(source: &str, service_suffix: &str) -> Option<String>
     valid_google_slug(slug).then(|| slug.to_owned())
 }
 
-async fn resolve_google_account_for_preview(
+async fn resolve_google_account_with_scope(
     google: &GoogleOAuth,
     store: &SqliteStore,
     explicit: Option<&str>,
@@ -841,6 +875,17 @@ async fn resolve_google_account_for_preview(
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         if !valid_google_slug(raw) {
             return Err(McpError::InvalidArguments("invalid Google account slug"));
+        }
+        if !google.has_active_scope(raw, scope).await {
+            return Err(McpError::InvalidArguments(match scope {
+                GoogleScope::GmailSend => {
+                    "Google account does not have Gmail send permission granted"
+                }
+                GoogleScope::CalendarEvents => {
+                    "Google account does not have calendar write permission granted"
+                }
+                _ => "Google account does not have the required permission granted",
+            }));
         }
         return Ok(raw.to_owned());
     }
@@ -853,15 +898,46 @@ async fn resolve_google_account_for_preview(
             "multiple Google accounts have write permission; specify account",
         ));
     }
-    // Fallback for preview stability when a single connected account's scope was revoked between
-    // queue and approval execution (execution strictly re-verifies the scope and fails closed).
-    let all = google.list_token_slugs(store).await;
-    if all.len() == 1 {
-        return Ok(all[0].clone());
+    Err(McpError::InvalidArguments(match scope {
+        GoogleScope::GmailSend => {
+            "no connected Google account has Gmail send permission granted"
+        }
+        GoogleScope::CalendarEvents => {
+            "no connected Google account has calendar write permission granted"
+        }
+        _ => "no connected Google account has the required permission granted",
+    }))
+}
+
+fn format_existing_event_window(ev: &core_types::CalendarEventRecord) -> String {
+    if ev.all_day {
+        let start_d = ev
+            .local_date
+            .clone()
+            .unwrap_or_else(|| ev.starts_at.format("%Y-%m-%d").to_string());
+        let end_d = ev.ends_at.format("%Y-%m-%d").to_string();
+        format!("{start_d} – {end_d} (all day)")
+    } else {
+        let start_s = ev
+            .starts_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M %:z")
+            .to_string();
+        let end_s = ev
+            .ends_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M %:z")
+            .to_string();
+        format!("{start_s} – {end_s}")
     }
-    Err(McpError::InvalidArguments(
-        "no connected Google account is available for this write action",
-    ))
+}
+
+/// Strips ASCII control chars and invisible/bidi chars from synced external subjects when deriving
+/// a clean `Re:` reply subject (Issue #115b review SF1).
+fn strip_invisible_and_control(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !has_invisible_or_bidi(&c.to_string()))
+        .collect()
 }
 
 fn local_midnight_utc(date: NaiveDate) -> DateTime<Utc> {
@@ -1146,11 +1222,14 @@ impl CalendarQueryTools {
         CalendarCreateEventArgs,
         CalendarEventTimeInput,
         CalendarEventTimeInput,
+        Vec<String>,
     )> {
         let args: CalendarCreateEventArgs = serde_json::from_str(call.arguments_json())
             .map_err(|_| McpError::InvalidArguments("invalid arguments for calendar__create_event"))?;
-        if has_mime_header_injection(&args.title) {
-            return Err(McpError::InvalidArguments("title contains control characters"));
+        if has_mime_header_injection(&args.title) || has_invisible_or_bidi(&args.title) {
+            return Err(McpError::InvalidArguments(
+                "title contains disallowed control or invisible characters",
+            ));
         }
         let title = args.title.trim();
         if title.is_empty() || title.chars().count() > MAX_WRITE_CALENDAR_TITLE_CHARS {
@@ -1168,8 +1247,10 @@ impl CalendarQueryTools {
             _ => return Err(McpError::InvalidArguments("end must be strictly after start")),
         }
         if let Some(loc) = args.location.as_deref() {
-            if has_mime_header_injection(loc) {
-                return Err(McpError::InvalidArguments("location contains control characters"));
+            if has_mime_header_injection(loc) || has_invisible_or_bidi(loc) {
+                return Err(McpError::InvalidArguments(
+                    "location contains disallowed control or invisible characters",
+                ));
             }
             if loc.trim().chars().count() > MAX_WRITE_CALENDAR_LOCATION_CHARS {
                 return Err(McpError::InvalidArguments("location is too long"));
@@ -1183,20 +1264,21 @@ impl CalendarQueryTools {
         if args.attendees.len() > MAX_WRITE_CALENDAR_ATTENDEES {
             return Err(McpError::InvalidArguments("too many attendees (max 20)"));
         }
+        let mut attendees = Vec::with_capacity(args.attendees.len());
         for attendee in &args.attendees {
-            if has_mime_header_injection(attendee) || !attendee.contains('@') {
-                return Err(McpError::InvalidArguments("invalid attendee email address"));
-            }
+            let clean = extract_bare_email_address(attendee)
+                .ok_or(McpError::InvalidArguments("invalid attendee email address"))?;
+            attendees.push(clean);
         }
-        Ok((args, start, end))
+        Ok((args, start, end, attendees))
     }
 
     async fn format_create_diff(
         &self,
         call: &TaintedContext<McpToolCall>,
     ) -> McpResult<String> {
-        let (args, start, end) = self.parse_create_args(call.as_local_ref())?;
-        let account = resolve_google_account_for_preview(
+        let (args, start, end, attendees) = self.parse_create_args(call.as_local_ref())?;
+        let account = resolve_google_account_with_scope(
             &self.google,
             &self.store,
             args.account.as_deref(),
@@ -1215,13 +1297,8 @@ impl CalendarQueryTools {
         if let Some(loc) = args.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(format!("Location: {}", single_line_diff_field(loc)));
         }
-        if !args.attendees.is_empty() {
-            let list: Vec<String> = args
-                .attendees
-                .iter()
-                .map(|a| single_line_diff_field(a))
-                .collect();
-            lines.push(format!("Attendees: {}", list.join(", ")));
+        if !attendees.is_empty() {
+            lines.push(format!("Attendees: {}", attendees.join(", ")));
         }
         if let Some(desc) = args.description.as_deref().filter(|s| !s.trim().is_empty()) {
             lines.push(format!("Description:\n{}", multiline_diff_field(desc)));
@@ -1234,11 +1311,11 @@ impl CalendarQueryTools {
         call: &McpToolCall,
     ) -> McpResult<(McpToolOutput, LocalOutputTaint)> {
         let taint = Self::taint();
-        let (args, start, end) = match self.parse_create_args(call) {
+        let (args, start, end, attendees) = match self.parse_create_args(call) {
             Ok(parsed) => parsed,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
         };
-        let account = match resolve_google_account_for_preview(
+        let account = match resolve_google_account_with_scope(
             &self.google,
             &self.store,
             args.account.as_deref(),
@@ -1249,23 +1326,6 @@ impl CalendarQueryTools {
             Ok(slug) => slug,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
         };
-        // Re-verify opt-in CalendarEvents scope at execution time (TOCTOU defense).
-        if !self
-            .google
-            .has_active_scope(&account, GoogleScope::CalendarEvents)
-            .await
-        {
-            return Ok((
-                answer(
-                    format!(
-                        "Google account \"{account}\" does not have calendar write permission \
-                         granted. Enable \"Create & edit calendar events\" in Settings → Connections."
-                    ),
-                    true,
-                ),
-                taint,
-            ));
-        }
         let writer = match self.google.workspace_writer(&account) {
             Ok(w) => w,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
@@ -1286,7 +1346,7 @@ impl CalendarQueryTools {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned),
-            attendees: args.attendees,
+            attendees,
         };
         let record = match writer.create_calendar_event(&req).await {
             Ok(record) => record,
@@ -1326,34 +1386,114 @@ impl CalendarQueryTools {
     )> {
         let args: CalendarUpdateEventArgs = serde_json::from_str(call.arguments_json())
             .map_err(|_| McpError::InvalidArguments("invalid arguments for calendar__update_event"))?;
-        let uuid = Uuid::parse_str(args.event_id.trim())
-            .map_err(|_| McpError::InvalidArguments("event_id must be a valid UUID"))?;
-        let existing = self
-            .store
-            .get_calendar_event(uuid)
-            .await?
-            .ok_or(McpError::InvalidArguments("calendar event not found in local vault"))?;
+        let existing = if let Some(raw_id) = args
+            .event_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let uuid = Uuid::parse_str(raw_id)
+                .map_err(|_| McpError::InvalidArguments("event_id must be a valid UUID"))?;
+            self.store
+                .get_calendar_event(uuid)
+                .await?
+                .ok_or(McpError::InvalidArguments("calendar event not found in local vault"))?
+        } else {
+            // Issue #115b review (SF6): allow unambiguous 1-turn lookup by event_title and/or date.
+            let title_query = validate_optional_query("event_title", args.event_title.as_deref())
+                .map_err(|_| McpError::InvalidArguments("event_title is invalid"))?;
+            let date_range = match args.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_date) => {
+                    let (start_utc, day) = parse_date_bound("date", raw_date, false)
+                        .map_err(|_| McpError::InvalidArguments("date must be YYYY-MM-DD"))?;
+                    let (end_utc, _) = parse_date_bound("date", raw_date, true)
+                        .map_err(|_| McpError::InvalidArguments("date must be YYYY-MM-DD"))?;
+                    Some((start_utc, end_utc, (day, day)))
+                }
+                None => None,
+            };
+            if title_query.is_none() && date_range.is_none() {
+                return Err(McpError::InvalidArguments(
+                    "calendar__update_event requires event_id or event_title/date",
+                ));
+            }
+            let (from, to, local_date_range) = match date_range {
+                Some((f, t, dr)) => (Some(f), Some(t), Some(dr)),
+                None => (None, None, None),
+            };
+            let candidates: Vec<_> = self
+                .store
+                .list_calendar_events(&CalendarEventFilter {
+                    from,
+                    to,
+                    local_date_range,
+                    source: None,
+                    query: title_query,
+                    include_cancelled: false,
+                    limit: Some(10),
+                })
+                .await?
+                .into_iter()
+                .filter(|ev| {
+                    ev.status != CalendarEventStatus::Cancelled
+                        && google_slug_from_source(&ev.source, ":calendar").is_some()
+                })
+                .collect();
+            match candidates.len() {
+                0 => {
+                    return Err(McpError::InvalidArguments(
+                        "no matching synced Google Calendar event found",
+                    ))
+                }
+                1 => candidates.into_iter().next().unwrap(),
+                _ => {
+                    return Err(McpError::InvalidArguments(
+                        "multiple calendar events matched; pass event_id from calendar__list_events or narrow event_title/date",
+                    ))
+                }
+            }
+        };
+        // Issue #115b review (SF2): refuse updates to cancelled tombstones.
+        if existing.status == CalendarEventStatus::Cancelled {
+            return Err(McpError::InvalidArguments(
+                "cannot update a cancelled calendar event",
+            ));
+        }
         let account = google_slug_from_source(&existing.source, ":calendar").ok_or(
             McpError::InvalidArguments(
                 "updating events is currently supported only for connected Google Calendar accounts",
             ),
         )?;
+        // Issue #115b review (SF1): enforce CalendarEvents scope at queue time AND execution time.
+        if !self
+            .google
+            .has_active_scope(&account, GoogleScope::CalendarEvents)
+            .await
+        {
+            return Err(McpError::InvalidArguments(
+                "Google account does not have calendar write permission granted",
+            ));
+        }
         validate_google_calendar_id(&existing.calendar_id)
             .map_err(|_| McpError::InvalidArguments("invalid Google calendar identifier"))?;
         validate_google_event_id(&existing.external_id)
             .map_err(|_| McpError::InvalidArguments("invalid Google calendar event identifier"))?;
 
         if let Some(title) = args.title.as_deref() {
-            if has_mime_header_injection(title) {
-                return Err(McpError::InvalidArguments("title contains control characters"));
+            if has_mime_header_injection(title) || has_invisible_or_bidi(title) {
+                return Err(McpError::InvalidArguments(
+                    "title contains disallowed control or invisible characters",
+                ));
             }
             if title.trim().is_empty() || title.trim().chars().count() > MAX_WRITE_CALENDAR_TITLE_CHARS {
                 return Err(McpError::InvalidArguments("title must be 1 to 256 characters"));
             }
         }
         if let Some(loc) = args.location.as_deref() {
-            if has_mime_header_injection(loc) {
-                return Err(McpError::InvalidArguments("location contains control characters"));
+            if has_mime_header_injection(loc) || has_invisible_or_bidi(loc) {
+                return Err(McpError::InvalidArguments(
+                    "location contains disallowed control or invisible characters",
+                ));
             }
             if loc.trim().chars().count() > MAX_WRITE_CALENDAR_LOCATION_CHARS {
                 return Err(McpError::InvalidArguments("location is too long"));
@@ -1421,7 +1561,29 @@ impl CalendarQueryTools {
         let mut lines = taint_warning_lines(call, DomainTag::Calendar);
         lines.push("Update calendar event (via Google Calendar)".to_owned());
         lines.push(format!("Account: {}", single_line_diff_field(&account)));
+        // Issue #115b review (SF2): always display Calendar, current start-end in local time,
+        // and existing attendees so recurring instances are unambiguously identified.
+        lines.push(format!("Calendar: {}", single_line_diff_field(&existing.calendar_id)));
         lines.push(format!("Event: {}", single_line_diff_field(&existing.title)));
+        lines.push(format!("Current time: {}", format_existing_event_window(&existing)));
+        if !existing.attendees.is_empty() {
+            let att_list: Vec<String> = existing
+                .attendees
+                .iter()
+                .take(10)
+                .map(|a| single_line_diff_field(a))
+                .collect();
+            let suffix = if existing.attendees.len() > 10 {
+                format!(" (+{} more)", existing.attendees.len() - 10)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "Existing attendees ({}): {}{suffix}",
+                existing.attendees.len(),
+                att_list.join(", ")
+            ));
+        }
         if let Some(title) = args.title.as_deref() {
             lines.push(format!("New title: {}", single_line_diff_field(title)));
         }
@@ -1452,7 +1614,7 @@ impl CalendarQueryTools {
                             .to_string()
                     }
                 });
-            lines.push(format!("When: {start_s} – {end_s}"));
+            lines.push(format!("New time: {start_s} – {end_s}"));
         }
         if let Some(loc) = args.location.as_deref() {
             lines.push(format!("Location: {}", single_line_diff_field(loc)));
@@ -1718,7 +1880,10 @@ impl EmailQueryTools {
         ))
     }
 
-    fn parse_send_args(&self, call: &McpToolCall) -> McpResult<EmailSendArgs> {
+    fn parse_send_args(
+        &self,
+        call: &McpToolCall,
+    ) -> McpResult<(EmailSendArgs, Vec<String>, Vec<String>)> {
         let args: EmailSendArgs = serde_json::from_str(call.arguments_json())
             .map_err(|_| McpError::InvalidArguments("invalid arguments for email__send"))?;
         if args.to.is_empty() {
@@ -1727,28 +1892,42 @@ impl EmailQueryTools {
         if args.to.len().saturating_add(args.cc.len()) > MAX_WRITE_EMAIL_RECIPIENTS {
             return Err(McpError::InvalidArguments("too many recipients (max 20)"));
         }
-        // Strictly reject SMTP/MIME header injection (\r, \n, \0, ASCII control chars) and commas
-        // at queue time so injection attempts are never even queued as pending approvals.
-        for addr in args.to.iter().chain(args.cc.iter()) {
-            if has_mime_header_injection(addr)
-                || addr.contains([',', ';'])
-                || !addr.contains('@')
-                || addr.trim().is_empty()
-            {
+        // Issue #115b review (SF1): run the exact same recipient validation (extracting bare
+        // `addr-spec` from `"Name <user@example.com>"` and rejecting CR/LF/NUL/bidi/controls)
+        // at BOTH queue time and send time so doomed approvals are never queued.
+        let mut to_validated = Vec::with_capacity(args.to.len());
+        for addr in &args.to {
+            if has_mime_header_injection(addr) || has_invisible_or_bidi(addr) || addr.contains([',', ';']) {
                 return Err(McpError::InvalidArguments(
                     "recipient address is malformed or contains disallowed control characters",
                 ));
             }
+            let bare = extract_bare_email_address(addr).ok_or(McpError::InvalidArguments(
+                "recipient address is malformed or contains disallowed control characters",
+            ))?;
+            to_validated.push(bare);
         }
-        if has_mime_header_injection(&args.subject) {
+        let mut cc_validated = Vec::with_capacity(args.cc.len());
+        for addr in &args.cc {
+            if has_mime_header_injection(addr) || has_invisible_or_bidi(addr) || addr.contains([',', ';']) {
+                return Err(McpError::InvalidArguments(
+                    "CC recipient address is malformed or contains disallowed control characters",
+                ));
+            }
+            let bare = extract_bare_email_address(addr).ok_or(McpError::InvalidArguments(
+                "CC recipient address is malformed or contains disallowed control characters",
+            ))?;
+            cc_validated.push(bare);
+        }
+        if has_mime_header_injection(&args.subject) || has_invisible_or_bidi(&args.subject) {
             return Err(McpError::InvalidArguments(
-                "subject contains disallowed control characters",
+                "subject contains disallowed control or invisible characters",
             ));
         }
         let subject = args.subject.trim();
         if subject.is_empty()
             || subject.chars().count() > MAX_WRITE_EMAIL_SUBJECT_CHARS
-            || subject.len() > 998
+            || subject.len() > 980
         {
             return Err(McpError::InvalidArguments("subject must be 1 to 512 characters"));
         }
@@ -1760,12 +1939,12 @@ impl EmailQueryTools {
                 "email body must be non-empty and at most 16 KiB",
             ));
         }
-        Ok(args)
+        Ok((args, to_validated, cc_validated))
     }
 
     async fn format_send_diff(&self, call: &TaintedContext<McpToolCall>) -> McpResult<String> {
-        let args = self.parse_send_args(call.as_local_ref())?;
-        let account = resolve_google_account_for_preview(
+        let (args, to_validated, cc_validated) = self.parse_send_args(call.as_local_ref())?;
+        let account = resolve_google_account_with_scope(
             &self.google,
             &self.store,
             args.account.as_deref(),
@@ -1775,11 +1954,9 @@ impl EmailQueryTools {
         let mut lines = taint_warning_lines(call, DomainTag::Email);
         lines.push("Send email (via Gmail)".to_owned());
         lines.push(format!("Account: {}", single_line_diff_field(&account)));
-        let to_list: Vec<String> = args.to.iter().map(|s| single_line_diff_field(s)).collect();
-        lines.push(format!("To: {}", to_list.join(", ")));
-        if !args.cc.is_empty() {
-            let cc_list: Vec<String> = args.cc.iter().map(|s| single_line_diff_field(s)).collect();
-            lines.push(format!("CC: {}", cc_list.join(", ")));
+        lines.push(format!("To: {}", to_validated.join(", ")));
+        if !cc_validated.is_empty() {
+            lines.push(format!("CC: {}", cc_validated.join(", ")));
         }
         lines.push(format!("Subject: {}", single_line_diff_field(&args.subject)));
         lines.push(format!("Body:\n{}", multiline_diff_field(&args.body)));
@@ -1791,11 +1968,11 @@ impl EmailQueryTools {
         call: &McpToolCall,
     ) -> McpResult<(McpToolOutput, LocalOutputTaint)> {
         let taint = Self::taint();
-        let args = match self.parse_send_args(call) {
-            Ok(args) => args,
+        let (args, to_validated, cc_validated) = match self.parse_send_args(call) {
+            Ok(parsed) => parsed,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
         };
-        let account = match resolve_google_account_for_preview(
+        let account = match resolve_google_account_with_scope(
             &self.google,
             &self.store,
             args.account.as_deref(),
@@ -1806,37 +1983,6 @@ impl EmailQueryTools {
             Ok(slug) => slug,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
         };
-        // Re-verify opt-in GmailSend scope at execution time (TOCTOU defense).
-        if !self
-            .google
-            .has_active_scope(&account, GoogleScope::GmailSend)
-            .await
-        {
-            return Ok((
-                answer(
-                    format!(
-                        "Google account \"{account}\" does not have Gmail send permission \
-                         granted. Enable \"Send emails\" in Settings → Connections."
-                    ),
-                    true,
-                ),
-                taint,
-            ));
-        }
-        let mut to_validated = Vec::with_capacity(args.to.len());
-        for raw in &args.to {
-            match validate_email_address(raw) {
-                Ok(addr) => to_validated.push(addr),
-                Err(err) => return Ok((answer(err.to_string(), true), taint)),
-            }
-        }
-        let mut cc_validated = Vec::with_capacity(args.cc.len());
-        for raw in &args.cc {
-            match validate_email_address(raw) {
-                Ok(addr) => cc_validated.push(addr),
-                Err(err) => return Ok((answer(err.to_string(), true), taint)),
-            }
-        }
         let writer = match self.google.workspace_writer(&account) {
             Ok(w) => w,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
@@ -1872,7 +2018,7 @@ impl EmailQueryTools {
     async fn resolve_reply(
         &self,
         call: &McpToolCall,
-    ) -> McpResult<(String, SendGmailRequest)> {
+    ) -> McpResult<(String, core_types::EmailRecord, SendGmailRequest)> {
         let args: EmailReplyArgs = serde_json::from_str(call.arguments_json())
             .map_err(|_| McpError::InvalidArguments("invalid arguments for email__reply"))?;
         if args.body.contains('\0')
@@ -1883,18 +2029,76 @@ impl EmailQueryTools {
                 "reply body must be non-empty and at most 16 KiB",
             ));
         }
-        let uuid = Uuid::parse_str(args.email_id.trim())
-            .map_err(|_| McpError::InvalidArguments("email_id must be a valid UUID"))?;
-        let original = self
-            .store
-            .get_email(uuid)
-            .await?
-            .ok_or(McpError::InvalidArguments("original email not found in local vault"))?;
+        let original = if let Some(raw_id) = args
+            .email_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let uuid = Uuid::parse_str(raw_id)
+                .map_err(|_| McpError::InvalidArguments("email_id must be a valid UUID"))?;
+            self.store
+                .get_email(uuid)
+                .await?
+                .ok_or(McpError::InvalidArguments("original email not found in local vault"))?
+        } else {
+            // Issue #115b review (SF6): allow unambiguous 1-turn lookup by from and/or subject.
+            let from_filter = validate_optional_query("from", args.from.as_deref())
+                .map_err(|_| McpError::InvalidArguments("from filter is invalid"))?;
+            let subject_query = validate_optional_query("subject", args.subject.as_deref())
+                .map_err(|_| McpError::InvalidArguments("subject filter is invalid"))?;
+            if from_filter.is_none() && subject_query.is_none() {
+                return Err(McpError::InvalidArguments(
+                    "email__reply requires email_id or from/subject",
+                ));
+            }
+            let rows = self
+                .store
+                .list_emails(&EmailFilter {
+                    since: None,
+                    until: None,
+                    source: None,
+                    query: subject_query,
+                    from_filter,
+                    unread_only: false,
+                    limit: Some(10),
+                    include_deleted: false,
+                })
+                .await?;
+            let candidates: Vec<_> = crate::cards::dedup_emails_across_sources(rows)
+                .into_iter()
+                .filter(|em| google_slug_from_source(&em.source, ":gmail").is_some())
+                .collect();
+            match candidates.len() {
+                0 => {
+                    return Err(McpError::InvalidArguments(
+                        "no matching synced Gmail email found",
+                    ))
+                }
+                1 => candidates.into_iter().next().unwrap(),
+                _ => {
+                    return Err(McpError::InvalidArguments(
+                        "multiple Gmail emails matched; pass email_id from email__search_messages or narrow from/subject",
+                    ))
+                }
+            }
+        };
         let account = google_slug_from_source(&original.source, ":gmail").ok_or(
             McpError::InvalidArguments(
                 "replying is currently supported only for connected Google (Gmail) accounts",
             ),
         )?;
+        // Issue #115b review (SF1): enforce GmailSend scope on the resolved account at BOTH queue
+        // time and execution time so doomed approvals are never queued.
+        if !self
+            .google
+            .has_active_scope(&account, GoogleScope::GmailSend)
+            .await
+        {
+            return Err(McpError::InvalidArguments(
+                "Google account does not have Gmail send permission granted",
+            ));
+        }
         let reply_to = extract_bare_email_address(&original.from).ok_or(
             McpError::InvalidArguments("original email sender does not have a valid email address"),
         )?;
@@ -1910,11 +2114,9 @@ impl EmailQueryTools {
                 }
             }
         }
-        let clean_orig_subject: String = original
-            .subject
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
+        // Issue #115b review (SF1): strip both control AND invisible/bidi characters from synced
+        // external subjects (e.g. marketing emails with U+200B/U+FEFF) so reply sends cleanly.
+        let clean_orig_subject = strip_invisible_and_control(&original.subject);
         let trimmed_subject = clean_orig_subject.trim();
         let subject = if trimmed_subject.is_empty() {
             "Re: (No subject)".to_owned()
@@ -1926,20 +2128,25 @@ impl EmailQueryTools {
         } else {
             format!("Re: {trimmed_subject}")
         };
-        let subject: String = subject.chars().take(MAX_WRITE_EMAIL_SUBJECT_CHARS).collect();
+        let mut subject: String = subject.chars().take(MAX_WRITE_EMAIL_SUBJECT_CHARS).collect();
+        while subject.len() > 980 {
+            subject.pop();
+        }
         let validated_msg_id = original
             .message_id
             .as_deref()
             .and_then(|id| validate_rfc5322_message_id_list(id, false).ok());
+        let thread_id = original.thread_key.clone().filter(|t| !t.trim().is_empty());
 
         Ok((
             account,
+            original,
             SendGmailRequest {
                 to: vec![reply_to],
                 cc,
                 subject,
                 body: args.body,
-                thread_id: original.thread_key.filter(|t| !t.trim().is_empty()),
+                thread_id,
                 in_reply_to: validated_msg_id.clone(),
                 references: validated_msg_id,
             },
@@ -1947,7 +2154,12 @@ impl EmailQueryTools {
     }
 
     async fn format_reply_diff(&self, call: &TaintedContext<McpToolCall>) -> McpResult<String> {
-        let (account, req) = self.resolve_reply(call.as_local_ref()).await?;
+        let (account, original, req) = self.resolve_reply(call.as_local_ref()).await?;
+        let received_local = original
+            .received_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M %:z")
+            .to_string();
         let mut lines = taint_warning_lines(call, DomainTag::Email);
         lines.push("Reply to email (via Gmail)".to_owned());
         lines.push(format!("Account: {}", single_line_diff_field(&account)));
@@ -1956,6 +2168,7 @@ impl EmailQueryTools {
             lines.push(format!("CC: {}", req.cc.join(", ")));
         }
         lines.push(format!("Subject: {}", single_line_diff_field(&req.subject)));
+        lines.push(format!("Replying to message from: {received_local}"));
         lines.push(format!("Body:\n{}", multiline_diff_field(&req.body)));
         Ok(lines.join("\n"))
     }
@@ -1965,27 +2178,10 @@ impl EmailQueryTools {
         call: &McpToolCall,
     ) -> McpResult<(McpToolOutput, LocalOutputTaint)> {
         let taint = Self::taint();
-        let (account, req) = match self.resolve_reply(call).await {
+        let (account, _original, req) = match self.resolve_reply(call).await {
             Ok(resolved) => resolved,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),
         };
-        // Re-verify opt-in GmailSend scope at execution time (TOCTOU defense).
-        if !self
-            .google
-            .has_active_scope(&account, GoogleScope::GmailSend)
-            .await
-        {
-            return Ok((
-                answer(
-                    format!(
-                        "Google account \"{account}\" does not have Gmail send permission \
-                         granted. Enable \"Send emails\" in Settings → Connections."
-                    ),
-                    true,
-                ),
-                taint,
-            ));
-        }
         let writer = match self.google.workspace_writer(&account) {
             Ok(w) => w,
             Err(err) => return Ok((answer(err.to_string(), true), taint)),

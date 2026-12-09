@@ -341,7 +341,7 @@ impl McpHost {
         };
         let target = self.inner.resolve(call.as_local_ref())?;
         let taint = ApprovalProvenance::capture(&call);
-        if gate.is_unattended && target.tool.refuse_unattended {
+        if (gate.is_unattended || call.is_background()) && target.tool.refuse_unattended {
             self.inner
                 .record(&target.tool, &taint, None, "blocked", "unattended_refused")
                 .await?;

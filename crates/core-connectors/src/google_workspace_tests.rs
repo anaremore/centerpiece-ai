@@ -1143,3 +1143,253 @@ async fn workspace_writer_refuses_without_write_scope() {
     assert!(matches!(cal_err, ConnectorError::ReauthRequired("scope_not_granted")));
     assert!(h.api.writes.lock().expect("writes").is_empty());
 }
+
+/// Issue #115b review (B1): creating an event on `"primary"` resolves the canonical primary
+/// calendar ID from `organizer.email` (e.g. `me@example.com`), so write-back + subsequent
+/// `GoogleCalendarPoller::poll` produce **exactly 1 row** (zero duplicates!).
+#[tokio::test]
+async fn calendar_create_writeback_deduplicates_with_poller_canonical_primary_id() {
+    use core_store::{CalendarEventFilter, CalendarEventStore};
+
+    let h = Harness::new(
+        &[GoogleScope::CalendarReadonly, GoogleScope::CalendarEvents],
+        GoogleTokenStatus::Active,
+    )
+    .await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let start = DateTime::parse_from_rfc3339("2026-12-15T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let end = start + ChronoDuration::hours(1);
+
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_dedup_1",
+            "status": "confirmed",
+            "summary": "Dentist",
+            "organizer": { "email": "me@example.com" },
+            "start": { "dateTime": "2026-12-15T14:00:00Z" },
+            "end": { "dateTime": "2026-12-15T15:00:00Z" }
+        }"#,
+    );
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Dentist".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(end),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect("create");
+    assert_eq!(created.calendar_id, "me@example.com");
+    h.store
+        .upsert_calendar_events(std::slice::from_ref(&created))
+        .await
+        .expect("upsert write-back");
+
+    // Now run `GoogleCalendarPoller::poll` returning the same event on primary `me@example.com`.
+    h.api.on(
+        "/calendar/v3/users/me/calendarList",
+        any,
+        200,
+        r#"{"items":[{"id":"me@example.com","primary":true,"selected":true}]}"#,
+    );
+    h.api.on(
+        "/calendar/v3/calendars/me@example.com/events",
+        any,
+        200,
+        r#"{
+            "items":[{
+                "id":"gcal_dedup_1",
+                "status":"confirmed",
+                "summary":"Dentist (Synced)",
+                "organizer":{"email":"me@example.com"},
+                "start":{"dateTime":"2026-12-15T14:00:00Z"},
+                "end":{"dateTime":"2026-12-15T15:00:00Z"}
+            }],
+            "nextSyncToken":"sync-1"
+        }"#,
+    );
+    h.poller(GoogleService::Calendar)
+        .poll()
+        .await
+        .expect("calendar poll");
+
+    let rows = h
+        .store
+        .list_calendar_events(&CalendarEventFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(
+        rows.len(),
+        1,
+        "write-back + poller sync must update the exact same row (zero duplicates!): {rows:?}"
+    );
+    assert_eq!(rows[0].id, created.id);
+    assert_eq!(rows[0].title, "Dentist (Synced)");
+}
+
+/// Issue #115b review (B3 + SF3 + SF4 + N3):
+/// - Pure-ASCII subject containing `=?` is RFC 2047-encoded so mail clients cannot spoof it.
+/// - Long `To:`/`Cc:`/`References:` headers fold so every MIME header line is `<= 998` bytes.
+/// - `update_calendar_event` `PATCH` explicitly nulls out `date` vs `dateTime` on `all_day` toggle.
+/// - `validate_google_calendar_id(".")` is rejected.
+#[tokio::test]
+async fn writer_rfc2047_spoof_header_folding_all_day_patch_and_dot_calendar_id() {
+    assert!(validate_google_calendar_id(".").is_err());
+    assert!(validate_google_calendar_id("..").is_err());
+
+    let h = Harness::new(
+        &[GoogleScope::GmailSend, GoogleScope::CalendarEvents],
+        GoogleTokenStatus::Active,
+    )
+    .await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    // B3 + SF3: RFC 2047 encoded-word spoof in ASCII subject + 10 long recipients + long References.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        200,
+        r#"{"id":"m-spoof-test","threadId":"t-1"}"#,
+    );
+    let long_to: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                "recipient-number-{i:02}-{}",
+                "a".repeat(40)
+            ) + "@very-long-subdomain-example-corp.example.com"
+        })
+        .collect();
+    let long_cc: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                "carboncopy-number-{i:02}-{}",
+                "b".repeat(40)
+            ) + "@very-long-subdomain-example-corp.example.com"
+        })
+        .collect();
+    let long_refs: String = (0..8)
+        .map(|i| format!("<message-id-{i:02}-{}@example.com>", "c".repeat(120)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spoof_subject = "Report =?UTF-8?B?U1BPT0Y=?=";
+    writer
+        .send_gmail_message(&SendGmailRequest {
+            to: long_to,
+            cc: long_cc,
+            subject: spoof_subject.to_owned(),
+            body: "Plain body".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: Some(long_refs),
+        })
+        .await
+        .expect("send");
+
+    {
+        let writes = h.api.writes.lock().expect("writes");
+        let raw_b64 = writes[0].2["raw"].as_str().expect("raw");
+        let raw_mime = String::from_utf8(Base64UrlUnpadded::decode_vec(raw_b64).expect("b64"))
+            .expect("utf8");
+        let header_block = raw_mime.split("\r\n\r\n").next().expect("headers");
+        // B3: literal `Report =?UTF-8?B?U1BPT0Y=?=` must NOT appear unencoded in Subject header!
+        assert!(
+            !header_block.contains("Subject: Report =?UTF-8?B?U1BPT0Y=?="),
+            "B3: ASCII subject containing =? must be RFC 2047-encoded: {header_block}"
+        );
+        assert!(
+            header_block.contains("Subject: =?UTF-8?B?"),
+            "B3: expected outer RFC 2047 encoded-word on Subject: {header_block}"
+        );
+        // SF3: EVERY single MIME header line MUST be <= 998 octets!
+        for line in header_block.split("\r\n") {
+            assert!(
+                line.len() <= 998,
+                "SF3: MIME header line exceeded 998 octets ({} bytes): {line}",
+                line.len()
+            );
+        }
+    }
+
+    // SF4: PATCH start/end explicitly includes opposite null field for Google Calendar all_day toggles.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events/ev_toggle_1",
+        any,
+        200,
+        r#"{
+            "id": "ev_toggle_1",
+            "status": "confirmed",
+            "summary": "All Day Event",
+            "start": { "date": "2026-12-20" },
+            "end": { "date": "2026-12-21" }
+        }"#,
+    );
+    writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "ev_toggle_1".to_owned(),
+            title: None,
+            start: Some(CalendarEventTimeInput::Date(
+                NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+            )),
+            end: Some(CalendarEventTimeInput::Date(
+                NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+            )),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("patch to all_day");
+
+    let start_dt = DateTime::parse_from_rfc3339("2026-12-20T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "ev_toggle_1".to_owned(),
+            title: None,
+            start: Some(CalendarEventTimeInput::DateTime(start_dt)),
+            end: Some(CalendarEventTimeInput::DateTime(start_dt + ChronoDuration::hours(1))),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("patch to timed");
+
+    let writes = h.api.writes.lock().expect("writes");
+    let patch_all_day = &writes[1].2;
+    assert_eq!(patch_all_day["start"]["date"], "2026-12-20");
+    assert!(
+        patch_all_day["start"].get("dateTime") == Some(&serde_json::Value::Null),
+        "SF4: all-day PATCH must set dateTime: null: {patch_all_day}"
+    );
+    let patch_timed = &writes[2].2;
+    assert!(patch_timed["start"]["dateTime"].is_string());
+    assert!(
+        patch_timed["start"].get("date") == Some(&serde_json::Value::Null),
+        "SF4: timed PATCH must set date: null: {patch_timed}"
+    );
+}

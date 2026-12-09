@@ -482,13 +482,24 @@ async fn finish(
                 return (CallbackPage::Failed, "failed", pending.scopes.clone());
             }
         };
-        // The grant of a replaced client, revoked once the new one works. Not for the same client:
-        // revoking its old refresh token would end the grant the new tokens belong to as well.
-        let replaced_grant = match (&pending.new_client, &stored) {
-            (Some(new), Some(old)) if new.client_id != old.client_id => {
-                provider.refresh_token(&slug).await.ok().flatten()
-            }
-            _ => None,
+        // Revoke the previous refresh token once the new grant is stored when either:
+        // (a) the OAuth client was replaced (different `client_id`), or
+        // (b) re-authorization narrowed away an opt-in write scope (`GmailSend` / `CalendarEvents`,
+        //     Issue #115b review B2), so the old write-capable refresh token does not linger at Google.
+        let prev_summary = provider.summary(&slug).await.ok().flatten();
+        let dropped_write_scope = prev_summary.as_ref().is_some_and(|prev| {
+            prev.scopes
+                .iter()
+                .any(|scope| scope.is_write() && !tokens.granted_scopes.contains(scope))
+        });
+        let client_replaced = matches!(
+            (&pending.new_client, &stored),
+            (Some(new), Some(old)) if new.client_id != old.client_id
+        );
+        let replaced_grant = if client_replaced || dropped_write_scope {
+            provider.refresh_token(&slug).await.ok().flatten()
+        } else {
+            None
         };
         // Client and tokens are committed together, only now that consent succeeded.
         if let Some(new) = &pending.new_client {
@@ -890,7 +901,15 @@ mod tests {
     }
 
     async fn start_flow(app: &Router, with_client: bool) -> (StatusCode, String, Option<String>) {
-        let mut body = json!({ "scopes": ["gmail_readonly", "calendar_readonly"] });
+        start_flow_with_scopes(app, with_client, &["gmail_readonly", "calendar_readonly"]).await
+    }
+
+    async fn start_flow_with_scopes(
+        app: &Router,
+        with_client: bool,
+        scopes: &[&str],
+    ) -> (StatusCode, String, Option<String>) {
+        let mut body = json!({ "scopes": scopes });
         if with_client {
             body["client_secret_json"] = json!(client_json());
         }
@@ -1342,7 +1361,12 @@ mod tests {
         assert!(!topology(&state).contains(&core_types::DomainTag::Email));
 
         let app = crate::app(state.clone());
-        let (_, _, oauth_state) = start_flow(&app, true).await;
+        let (_, _, oauth_state) = start_flow_with_scopes(
+            &app,
+            true,
+            &["gmail_readonly", "calendar_readonly", "tasks_readonly"],
+        )
+        .await;
         let (status, _) = callback(&app, &format!("code=c&state={}", oauth_state.expect("state"))).await;
         assert_eq!(status, StatusCode::OK);
 
@@ -1475,7 +1499,8 @@ mod tests {
             .connectors()
             .enable_polling(Arc::new(core_connectors::IngestSink::new(Arc::clone(&store))));
         let app = crate::app(state.clone());
-        let (_, _, oauth_state) = start_flow(&app, true).await;
+        let (_, _, oauth_state) =
+            start_flow_with_scopes(&app, true, &["health_readonly"]).await;
         let (status, _) = callback(&app, &format!("code=c&state={}", oauth_state.expect("state"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(google_keys(&state), BTreeSet::from(["google:google:health".to_owned()]));
@@ -1696,5 +1721,67 @@ mod tests {
             .await
             .expect("raw")
             .is_empty());
+    }
+
+    /// Issue #115b review (B2): re-authorizing an active account to drop a write scope
+    /// (`GmailSend`) intersects Google's cumulative returned scope string with `pending.scopes`
+    /// AND revokes the previous write-capable refresh token at Google!
+    #[tokio::test]
+    async fn reauth_dropping_write_scope_intersects_granted_scopes_and_revokes_old_token() {
+        let (state, fake, _store, _api) = setup_with_api().await;
+        // Seed stored client + active grant WITH GmailSend.
+        state
+            .google()
+            .provider()
+            .store_client(
+                "google",
+                &GoogleClient::from_client_secret_json(client_json().as_bytes()).expect("client"),
+            )
+            .await
+            .expect("store client");
+        connect_with(&state, &[GoogleScope::GmailReadonly, GoogleScope::GmailSend]).await;
+
+        // Google returns cumulative scopes still including gmail.send when re-authorizing with
+        // only gmail_readonly.
+        *fake.scope.lock().expect("scope") = Some(
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
+                .to_owned(),
+        );
+        let app = crate::app(state.clone());
+        let (status, text) = send(
+            &app,
+            Method::POST,
+            "/api/v1/connectors/google/oauth/start",
+            Some(json!({ "slug": "google", "scopes": ["gmail_readonly"] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let start_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let oauth_state = url::Url::parse(start_json["authorize_url"].as_str().expect("url"))
+            .expect("url")
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        let (cb_status, _) = callback(&app, &format!("code=narrow-code&state={oauth_state}")).await;
+        assert_eq!(cb_status, StatusCode::OK);
+
+        // Stored grant MUST contain ONLY gmail_readonly (gmail_send dropped!).
+        let summary = state
+            .google()
+            .provider()
+            .summary("google")
+            .await
+            .expect("summary")
+            .expect("exists");
+        assert_eq!(summary.scopes, BTreeSet::from([GoogleScope::GmailReadonly]));
+
+        // Best-effort revoke MUST have been called for the old write-capable refresh token!
+        let calls = fake.calls.lock().expect("calls");
+        assert!(
+            calls.iter().any(|(ep, _)| *ep == GoogleEndpoint::Revoke),
+            "expected best-effort revoke of old write-capable refresh token: {calls:?}"
+        );
     }
 }

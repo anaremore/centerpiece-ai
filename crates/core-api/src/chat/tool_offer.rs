@@ -206,39 +206,33 @@ pub(super) async fn offered_tools(
             tools.push(def);
         }
     }
-    // Issue #115b (`ADR-064`): offer opt-in approval-gated email/calendar write tools ONLY on
-    // local turns (`ForceLocal`, `stays_local`, or no cloud configured — never hijacking
+    // Issue #115b (`ADR-064`, review B4): offer opt-in approval-gated email/calendar write tools
+    // ONLY on local turns (`ForceLocal`, `stays_local`, or no cloud configured — never hijacking
     // `AskBeforeCloud`/`OpenDefault`!) when the user has an active connected Google account with
     // `GmailSend` / `CalendarEvents` granted AND the message has write/reply/create/update intent.
+    // Collect all write tools first and truncate ONCE so adding the second write tool never evicts
+    // the first within the 4-tool budget.
     let email_write =
         email_write_offered(state, body, request, domains, cloud_tools, stays_local).await;
-    if email_write {
-        for def in [
-            crate::mail_calendar_tools::send_email_tool_definition(),
-            crate::mail_calendar_tools::reply_email_tool_definition(),
-        ] {
-            if !tools.iter().any(|t| t.name == def.name) {
-                if tools.len() >= tools::MAX_OFFERED {
-                    tools.truncate(tools::MAX_OFFERED - 1);
-                }
-                tools.push(def);
-            }
-        }
-    }
     let calendar_write =
         calendar_write_offered(state, body, request, domains, cloud_tools, stays_local).await;
+    let mut write_defs = Vec::new();
+    if email_write {
+        write_defs.push(crate::mail_calendar_tools::send_email_tool_definition());
+        write_defs.push(crate::mail_calendar_tools::reply_email_tool_definition());
+    }
     if calendar_write {
-        for def in [
-            crate::mail_calendar_tools::create_event_tool_definition(),
-            crate::mail_calendar_tools::update_event_tool_definition(),
-        ] {
-            if !tools.iter().any(|t| t.name == def.name) {
-                if tools.len() >= tools::MAX_OFFERED {
-                    tools.truncate(tools::MAX_OFFERED - 1);
-                }
-                tools.push(def);
-            }
+        write_defs.push(crate::mail_calendar_tools::create_event_tool_definition());
+        write_defs.push(crate::mail_calendar_tools::update_event_tool_definition());
+    }
+    write_defs.retain(|def| !tools.iter().any(|existing| existing.name == def.name));
+    write_defs.truncate(tools::MAX_OFFERED);
+    if !write_defs.is_empty() {
+        let keep = tools::MAX_OFFERED.saturating_sub(write_defs.len());
+        if tools.len() > keep {
+            tools.truncate(keep);
         }
+        tools.extend(write_defs);
     }
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
@@ -529,7 +523,7 @@ async fn email_write_offered(
             .verified_cards
             .iter()
             .any(|card| card.domain == DomainTag::Email);
-    if !touches_email || !crate::cards::is_email_write_intent(&body.message) {
+    if !touches_email || !crate::cards::asks_for_email_write(&body.message) {
         return false;
     }
     !state

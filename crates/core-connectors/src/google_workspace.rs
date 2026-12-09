@@ -1912,7 +1912,9 @@ pub fn has_mime_header_injection(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
-fn has_invisible_or_bidi(s: &str) -> bool {
+/// Returns `true` if `s` contains invisible, zero-width, control, or Unicode bidi characters.
+#[must_use]
+pub fn has_invisible_or_bidi(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -2028,7 +2030,7 @@ pub fn validate_email_address(raw: &str) -> Result<String, ConnectorError> {
 /// Rejects any input containing `\r`, `\n`, `\0`, or ASCII control characters.
 #[must_use]
 pub fn extract_bare_email_address(raw: &str) -> Option<String> {
-    if has_mime_header_injection(raw) {
+    if has_mime_header_injection(raw) || has_invisible_or_bidi(raw) {
         return None;
     }
     let trimmed = raw.trim();
@@ -2065,10 +2067,11 @@ pub fn validate_google_event_id(id: &str) -> Result<(), ConnectorError> {
 
 /// Validates a Google Calendar ID (`"primary"` or `"user@group.calendar.google.com"`).
 ///
-/// Rejects `/`, `\`, `?`, `#`, `%`, `..`, whitespace, and control characters.
+/// Rejects `.`, `..`, `/`, `\`, `?`, `#`, `%`, whitespace, and control characters.
 pub fn validate_google_calendar_id(id: &str) -> Result<(), ConnectorError> {
     let valid = !id.is_empty()
         && id.len() <= 256
+        && id != "."
         && !id.contains("..")
         && id.bytes().all(|b| {
             b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
@@ -2109,7 +2112,8 @@ pub fn validate_rfc5322_message_id_list(
         ));
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 998 || !trimmed.is_ascii() {
+    let max_total = if allow_multiple { 4096 } else { 900 };
+    if trimmed.is_empty() || trimmed.len() > max_total || !trimmed.is_ascii() {
         return Err(ConnectorError::InvalidConfig(
             "message-id header is empty, too long, or non-ASCII".to_owned(),
         ));
@@ -2122,6 +2126,7 @@ pub fn validate_rfc5322_message_id_list(
     }
     for token in &tokens {
         let valid = token.len() >= 5
+            && token.len() <= 900
             && token.starts_with('<')
             && token.ends_with('>')
             && token[1..token.len() - 1].contains('@')
@@ -2135,10 +2140,12 @@ pub fn validate_rfc5322_message_id_list(
     Ok(tokens.join(" "))
 }
 
-/// Encodes an already-validated subject line for RFC 5322: pure printable ASCII is emitted as-is,
-/// while UTF-8 subjects are encoded as RFC 2047 `=?UTF-8?B?...?=` chunks so the header stays ASCII.
+/// Encodes an already-validated subject line for RFC 5322: pure printable ASCII without RFC 2047
+/// encoded-word prefixes (`=?`) is emitted as-is; any non-ASCII or `=?`-containing subject is
+/// RFC 2047 UTF-8 Base64 encoded so recipient mail clients cannot decode attacker-injected
+/// encoded-words into text that never appeared on the approval card (Issue #115b review B3).
 fn encode_rfc5322_subject(subject: &str) -> String {
-    if subject.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+    if subject.bytes().all(|b| (0x20..=0x7E).contains(&b)) && !subject.contains("=?") {
         return subject.to_owned();
     }
     // Split UTF-8 bytes into <= 45-byte chunks (60 base64 chars, <= 75 total per encoded-word).
@@ -2228,6 +2235,20 @@ impl CalendarEventTimeInput {
         match self {
             Self::DateTime(dt) => json!({ "dateTime": dt.to_rfc3339() }),
             Self::Date(d) => json!({ "date": d.format("%Y-%m-%d").to_string() }),
+        }
+    }
+
+    /// Merge-patch JSON for Google Calendar `PATCH`: explicitly clears the opposite field (`date`
+    /// vs `dateTime`) with `null` so toggling `all_day` never returns HTTP 400 (Issue #115b SF4).
+    fn to_patch_api_json(self) -> serde_json::Value {
+        match self {
+            Self::DateTime(dt) => {
+                json!({ "dateTime": dt.to_rfc3339(), "date": serde_json::Value::Null })
+            }
+            Self::Date(d) => json!({
+                "date": d.format("%Y-%m-%d").to_string(),
+                "dateTime": serde_json::Value::Null
+            }),
         }
     }
 }
@@ -2416,7 +2437,7 @@ impl GoogleWorkspaceWriter {
         let subject = request.subject.trim();
         if subject.is_empty()
             || subject.chars().count() > MAX_WRITE_EMAIL_SUBJECT_CHARS
-            || subject.len() > 998
+            || subject.len() > 980
         {
             return Err(ConnectorError::InvalidConfig(
                 "email subject must be 1 to 512 characters".to_owned(),
@@ -2452,13 +2473,15 @@ impl GoogleWorkspaceWriter {
         // Re-verify active GmailSend grant immediately before acquiring token & calling Gmail API.
         self.require_scope(GoogleScope::GmailSend).await?;
 
+        // Issue #115b review (SF3): fold `To:`, `Cc:`, and `References:` headers so every
+        // RFC 5322 header line stays strictly <= 998 octets even with up to 20 long addresses.
         let mut mime = String::new();
         mime.push_str("To: ");
-        mime.push_str(&to_addrs.join(", "));
+        mime.push_str(&to_addrs.join(",\r\n "));
         mime.push_str("\r\n");
         if !cc_addrs.is_empty() {
             mime.push_str("Cc: ");
-            mime.push_str(&cc_addrs.join(", "));
+            mime.push_str(&cc_addrs.join(",\r\n "));
             mime.push_str("\r\n");
         }
         mime.push_str("Subject: ");
@@ -2470,8 +2493,12 @@ impl GoogleWorkspaceWriter {
             mime.push_str("\r\n");
         }
         if let Some(ref refs) = references {
+            let folded_refs = refs
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join("\r\n ");
             mime.push_str("References: ");
-            mime.push_str(refs);
+            mime.push_str(&folded_refs);
             mime.push_str("\r\n");
         }
         mime.push_str("MIME-Version: 1.0\r\n");
@@ -2609,9 +2636,19 @@ impl GoogleWorkspaceWriter {
             .transport
             .post_json(&url, &token, &serde_json::Value::Object(payload))
             .await?;
-        drop(token);
 
-        self.parse_calendar_write_response(calendar_id, response, "calendar create")
+        let parsed = self.parse_calendar_write_event(response, "calendar create")?;
+        let canonical_calendar_id = self
+            .resolve_canonical_calendar_id(calendar_id, &parsed, &token)
+            .await;
+        drop(token);
+        let source = google_cursor_slug(&self.account, GoogleService::Calendar);
+        Ok(calendar_event_record_from_api(
+            &source,
+            &canonical_calendar_id,
+            &parsed,
+            Utc::now(),
+        ))
     }
 
     /// Validates and patches an existing Google Calendar event
@@ -2647,16 +2684,16 @@ impl GoogleWorkspaceWriter {
         match (request.start, request.end) {
             (Some(start), Some(end)) => {
                 validate_time_pair(start, end)?;
-                payload.insert("start".to_owned(), start.to_api_json());
-                payload.insert("end".to_owned(), end.to_api_json());
+                payload.insert("start".to_owned(), start.to_patch_api_json());
+                payload.insert("end".to_owned(), end.to_patch_api_json());
             }
             (Some(start), None) => {
                 validate_time_bounds(start)?;
-                payload.insert("start".to_owned(), start.to_api_json());
+                payload.insert("start".to_owned(), start.to_patch_api_json());
             }
             (None, Some(end)) => {
                 validate_time_bounds(end)?;
-                payload.insert("end".to_owned(), end.to_api_json());
+                payload.insert("end".to_owned(), end.to_patch_api_json());
             }
             (None, None) => {}
         }
@@ -2707,17 +2744,65 @@ impl GoogleWorkspaceWriter {
             .transport
             .patch_json(&url, &token, &serde_json::Value::Object(payload))
             .await?;
-        drop(token);
 
-        self.parse_calendar_write_response(calendar_id, response, "calendar update")
+        let parsed = self.parse_calendar_write_event(response, "calendar update")?;
+        let canonical_calendar_id = self
+            .resolve_canonical_calendar_id(calendar_id, &parsed, &token)
+            .await;
+        drop(token);
+        let source = google_cursor_slug(&self.account, GoogleService::Calendar);
+        Ok(calendar_event_record_from_api(
+            &source,
+            &canonical_calendar_id,
+            &parsed,
+            Utc::now(),
+        ))
     }
 
-    fn parse_calendar_write_response(
+    /// Issue #115b review (B1): resolves `"primary"` to the account's canonical calendar ID (such
+    /// as `me@example.com`, matching `GoogleCalendarPoller::calendars()`) so write-backs and
+    /// subsequent background syncs share the exact same row UUID and never create duplicate rows.
+    async fn resolve_canonical_calendar_id(
         &self,
-        calendar_id: &str,
+        requested: &str,
+        event: &CalendarApiEvent,
+        access_token: &str,
+    ) -> String {
+        if requested != "primary" {
+            return requested.to_owned();
+        }
+        if let Some(org_email) = event
+            .organizer
+            .as_ref()
+            .and_then(|o| o.email.as_deref())
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && validate_google_calendar_id(e).is_ok())
+        {
+            return org_email.to_owned();
+        }
+        #[derive(Deserialize)]
+        struct CalendarMeta {
+            id: String,
+        }
+        let url = api_url(&self.endpoints.calendar, &["calendars", "primary"], &[]);
+        if let Ok(resp) = self.transport.get(&url, access_token).await {
+            if (200..=299).contains(&resp.status) {
+                if let Ok(meta) = serde_json::from_slice::<CalendarMeta>(&resp.body) {
+                    let id = meta.id.trim();
+                    if !id.is_empty() && validate_google_calendar_id(id).is_ok() {
+                        return id.to_owned();
+                    }
+                }
+            }
+        }
+        requested.to_owned()
+    }
+
+    fn parse_calendar_write_event(
+        &self,
         response: GoogleApiResponse,
         what: &str,
-    ) -> Result<CalendarEventRecord, ConnectorError> {
+    ) -> Result<CalendarApiEvent, ConnectorError> {
         match response.status {
             200..=299 => {
                 let parsed: CalendarApiEvent =
@@ -2731,13 +2816,7 @@ impl GoogleWorkspaceWriter {
                         "unexpected event id in Google {what} response"
                     )));
                 }
-                let source = google_cursor_slug(&self.account, GoogleService::Calendar);
-                Ok(calendar_event_record_from_api(
-                    &source,
-                    calendar_id,
-                    &parsed,
-                    Utc::now(),
-                ))
+                Ok(parsed)
             }
             401 => Err(ConnectorError::Unauthorized),
             status => Err(ConnectorError::Http(format!(

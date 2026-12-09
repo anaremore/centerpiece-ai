@@ -1348,24 +1348,44 @@ mod write_tool_tests {
             .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
             .await
             .expect("approve"));
-        let output = state
+        let err = state
             .mcp
             .execute_approved(approval_id, &policy, None)
             .await
-            .expect("exec returns clean error output");
-        assert!(output.as_local_ref().is_error, "revoked scope must fail cleanly");
+            .expect_err("revoked scope must fail cleanly without calling Gmail API");
         assert!(
-            output.as_local_ref().text().contains("Gmail send permission"),
-            "{}",
-            output.as_local_ref().text()
+            matches!(err, McpError::InvalidArguments(_)),
+            "expected clean refusal error, got {err:?}"
         );
-        assert!(output.is_force_local_only());
         assert!(api.recorded().is_empty(), "revoked scope must make ZERO Gmail API calls");
+
+        // SF1: invoking email__send while GmailSend is NOT granted refuses at queue time too
+        // (never queuing a doomed pending approval).
+        let doomed = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            SEND_EMAIL,
+            json!({ "to": "sam@example.com", "subject": "Late", "body": "On my way" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let queue_err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(doomed, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect_err("missing scope must refuse at queue time");
+        assert!(matches!(queue_err, McpError::InvalidArguments(_)), "{queue_err:?}");
     }
 
-    /// Test 4: `human_diff` includes sanitized fields, reveals/neutralizes bidi control chars in
-    /// `to`/`subject`, AND prepends explicit warnings for `UntrustedExternal` and cross-domain
-    /// private data (`Health`).
+    /// Test 4 (updated for SF1):
+    /// - Bidi control chars in `to`/`subject` are rejected immediately at queue time (zero doomed
+    ///   approvals queued).
+    /// - Valid `"Sam <sam@example.com>"` display-name syntax works cleanly at queue and send time.
+    /// - Bidi control chars in `body` are revealed/neutralized (`\u{202E}`) in `human_diff`,
+    ///   alongside explicit warnings for `UntrustedExternal` and cross-domain `Health` taint.
     #[tokio::test]
     async fn human_diff_reveals_bidi_and_warns_on_untrusted_and_cross_domain_taint() {
         let (state, api) = write_test_state().await;
@@ -1376,13 +1396,33 @@ mod write_tool_tests {
             consent: None,
             is_unattended: false,
         };
+
+        // SF1: bidi chars in `to` or `subject` are rejected at queue time!
+        for bad in [
+            json!({ "to": "sam\u{202E}@example.com", "subject": "Hi", "body": "x" }),
+            json!({ "to": "sam@example.com", "subject": "Invoice \u{202E}fdp.exe", "body": "x" }),
+        ] {
+            let call = McpToolCall::new(EMAIL_SERVER_ID, SEND_EMAIL, bad.as_object().unwrap())
+                .expect("call");
+            let err = state
+                .mcp
+                .invoke(
+                    TaintedContext::new(call, DomainTag::Email, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await
+                .expect_err("bidi in header must be refused at queue time");
+            assert!(matches!(err, McpError::InvalidArguments(_)), "{err:?}");
+        }
+
+        // Valid "Sam <sam@example.com>" with bidi in body + UntrustedExternal + Health taint:
         let call = McpToolCall::new(
             EMAIL_SERVER_ID,
             SEND_EMAIL,
             json!({
-                "to": "sam\u{202E}@example.com",
-                "subject": "Invoice \u{202E}fdp.exe",
-                "body": "See details."
+                "to": "Sam <sam@example.com>",
+                "subject": "Quarterly Update",
+                "body": "See details \u{202E}fdp.exe"
             })
             .as_object()
             .unwrap(),
@@ -1414,10 +1454,12 @@ mod write_tool_tests {
             "missing cross-domain warning: {diff}"
         );
         assert!(diff.contains("Account: google"), "{diff}");
-        assert!(diff.contains("\\u{202E}"), "bidi char must be revealed: {diff}");
+        assert!(diff.contains("To: sam@example.com"), "expected normalized bare addr: {diff}");
+        assert!(diff.contains("\\u{202E}"), "bidi char in body must be revealed: {diff}");
         assert!(!diff.contains('\u{202E}'), "raw bidi char must be neutralized: {diff}");
+        assert!(api.recorded().is_empty());
 
-        // Even if the user approves, the writer refuses sending addresses/subjects with bidi chars.
+        // Approving that normalized display-name email succeeds end-to-end!
         assert!(state
             .store
             .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
@@ -1428,8 +1470,8 @@ mod write_tool_tests {
             .execute_approved(approval_id, &policy, None)
             .await
             .expect("exec");
-        assert!(exec.as_local_ref().is_error);
-        assert!(api.recorded().is_empty());
+        assert!(!exec.as_local_ref().is_error, "{}", exec.as_local_ref().text());
+        assert_eq!(api.recorded().len(), 1);
     }
 
     /// Tests 5 & 6:
@@ -1845,5 +1887,320 @@ mod write_tool_tests {
             .expect("local mail");
             assert!(local_mail.tools.iter().any(|t| t.name == "email__send"));
         }
+    }
+
+    /// Issue #115b review (B4):
+    /// 1. Adding `[email__send, email__reply]` when 4 other tools are already ranked MUST NOT
+    ///    self-evict `email__send` (both remain in the 4-tool budget).
+    /// 2. `"Reply to Sam's latest email saying I'm running late"` and `"Reply to the unread email
+    ///    from Alice"` MUST still offer `email__reply` despite `"latest"`/`"unread"`.
+    #[tokio::test]
+    async fn b4_write_tools_do_not_self_evict_and_reply_to_latest_email_offers_reply_tool() {
+        let (state, _api) = write_test_state().await;
+        crate::start_personal_tools(&state).await;
+        state
+            .router
+            .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal))
+            .await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[GoogleScope::GmailReadonly, GoogleScope::GmailSend],
+        )
+        .await;
+
+        // Seed 4 personal tools matching "tasks" so the generic ranker fills all 4 slots first.
+        let t1 = fresh_thread(&state).await;
+        let (req, _) = build_request(
+            &state,
+            &chat_body(
+                t1,
+                "Send an email to Sam about my tasks and remind me note",
+                "force_local",
+            ),
+        )
+        .await
+        .expect("req");
+        let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.len() <= 4, "must respect 4-tool cap: {names:?}");
+        assert!(
+            names.contains(&"email__send") && names.contains(&"email__reply"),
+            "B4: both email__send and email__reply must stay in offered tools without self-eviction: {names:?}"
+        );
+
+        // Read cues ("latest", "unread") describing which email to reply to MUST still offer email__reply!
+        for prompt in [
+            "Reply to Sam's latest email saying I'm running late",
+            "Reply to the unread email from Alice",
+        ] {
+            let t = fresh_thread(&state).await;
+            let (r, _) = build_request(&state, &chat_body(t, prompt, "auto"))
+                .await
+                .expect("reply req");
+            let r_names: Vec<&str> = r.tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert!(
+                r_names.contains(&"email__reply"),
+                "B4: {prompt:?} must offer email__reply: {r_names:?}"
+            );
+        }
+    }
+
+    /// Issue #115b review (SF1, SF2, SF6, N1, N2, N3):
+    /// - SF1: replying to a synced email with U+200B/U+FEFF invisible chars in its subject strips
+    ///   them cleanly and succeeds after approval.
+    /// - SF2: cancelled calendar events are rejected on update; `calendar__update_event` preview
+    ///   ALWAYS includes `Calendar:`, `Current time:`, and `Existing attendees`.
+    /// - SF6: 1-turn `email__reply` by `{from, subject}` and `calendar__update_event` by
+    ///   `{event_title, date}` resolve unambiguous records and reject ambiguous/0-match queries.
+    /// - N1: `schedule_tools::normalize_user_action` refuses scheduling `email__send`/`calendar__create_event`.
+    /// - N2: `McpHost::invoke` with `call.as_background()` refuses write tools even when `gate.is_unattended == false`.
+    /// - N3: direct unit checks for `is_calendar_write_intent` and `asks_for_email_write`.
+    #[tokio::test]
+    async fn sf1_sf2_sf6_and_n1_n2_n3_regression_guards() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let now = Utc::now();
+
+        // SF1 + SF6: email with U+200B/U+FEFF in subject, replied to by {from, subject} without UUID!
+        let marketing = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("th-mkt".to_owned()),
+            message_id: Some("<mkt-1@example.com>".to_owned()),
+            from: "Sam <sam@example.com>".to_owned(),
+            subject: "\u{FEFF}Summer\u{200B} Picnic".to_owned(),
+            ..make_email(
+                "google:google:gmail",
+                "g-mkt",
+                "Sam <sam@example.com>",
+                "\u{FEFF}Summer\u{200B} Picnic",
+                "Bring snacks",
+                now,
+                true,
+                Some("<mkt-1@example.com>"),
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&marketing))
+            .await
+            .expect("seed marketing");
+
+        let reply_by_query = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "from": "Sam", "subject": "Picnic", "body": "Count me in!" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("reply");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: rep_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(reply_by_query, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("1-turn reply by from/subject must succeed")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        let rep_app = state.store.get_approval(rep_id).await.expect("get").expect("exists");
+        assert!(rep_app.human_diff.contains("To: sam@example.com"), "{}", rep_app.human_diff);
+        assert!(rep_app.human_diff.contains("Subject: Re: Summer Picnic"), "{}", rep_app.human_diff);
+        state
+            .store
+            .decide_approval(rep_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve");
+        let rep_out = state
+            .mcp
+            .execute_approved(rep_id, &policy, None)
+            .await
+            .expect("exec reply");
+        assert!(!rep_out.as_local_ref().is_error, "{}", rep_out.as_local_ref().text());
+
+        // SF6 ambiguity: adding a second matching email from Sam makes {from: "Sam"} fail cleanly!
+        let second_sam = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            ..make_email(
+                "google:google:gmail",
+                "g-mkt-2",
+                "Sam <sam@example.com>",
+                "Other Topic",
+                "Hi",
+                now,
+                false,
+                None,
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&second_sam))
+            .await
+            .expect("seed 2nd");
+        let ambiguous_reply = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "from": "Sam", "body": "Ambiguous" }).as_object().unwrap(),
+        )
+        .expect("ambig");
+        assert!(matches!(
+            state
+                .mcp
+                .invoke(
+                    TaintedContext::new(ambiguous_reply, DomainTag::Email, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await,
+            Err(McpError::InvalidArguments(_))
+        ));
+
+        // SF2 + SF6: cancelled calendar event rejected; active event updated by {event_title, date}
+        // shows Calendar, Current time, and Existing attendees even when only location changes!
+        let cancelled = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_cancelled_1".to_owned(),
+            calendar_id: "me@example.com".to_owned(),
+            ..make_event(
+                "ev_cancelled_1",
+                "Cancelled Standup",
+                DateTime::parse_from_rfc3339("2027-03-10T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-03-10T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-03-10"),
+                CalendarEventStatus::Cancelled,
+            )
+        };
+        let active_ev = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_standup_1".to_owned(),
+            calendar_id: "me@example.com".to_owned(),
+            attendees: vec!["sam@example.com".to_owned(), "alex@example.com".to_owned()],
+            ..make_event(
+                "ev_standup_1",
+                "Team Standup",
+                DateTime::parse_from_rfc3339("2027-03-10T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-03-10T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-03-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(&[cancelled.clone(), active_ev.clone()])
+            .await
+            .expect("seed events");
+
+        let update_cancelled = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_id": cancelled.id.to_string(), "location": "Room Z" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("upd cancelled");
+        assert!(matches!(
+            state
+                .mcp
+                .invoke(
+                    TaintedContext::new(update_cancelled, DomainTag::Calendar, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await,
+            Err(McpError::InvalidArguments(_))
+        ));
+
+        let update_by_title = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({
+                "event_title": "Team Standup",
+                "date": "2027-03-10",
+                "location": "Room 402"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("upd title");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: upd_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(update_by_title, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("1-turn update by title/date")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        let upd_app = state.store.get_approval(upd_id).await.expect("get").expect("exists");
+        assert!(upd_app.human_diff.contains("Calendar: me@example.com"), "{}", upd_app.human_diff);
+        assert!(upd_app.human_diff.contains("Current time:"), "{}", upd_app.human_diff);
+        assert!(
+            upd_app.human_diff.contains("Existing attendees (2): sam@example.com, alex@example.com"),
+            "{}",
+            upd_app.human_diff
+        );
+
+        // N1: schedule_tools::normalize_user_action refuses scheduling unattended-refused write tools!
+        let sched_err = crate::schedule_tools::normalize_user_action(
+            &state.mcp,
+            core_types::JobAction::InvokeTool {
+                server_id: EMAIL_SERVER_ID.to_owned(),
+                tool_name: SEND_EMAIL.to_owned(),
+                arguments_json: r#"{"to":"a@b.com","subject":"s","body":"b"}"#.to_owned(),
+            },
+        )
+        .expect_err("N1: scheduling email__send must be rejected at creation time");
+        assert!(sched_err.contains("cannot be scheduled"), "{sched_err}");
+
+        // N2: call.as_background() is refused in McpHost::invoke even when gate.is_unattended == false!
+        let bg_call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            SEND_EMAIL,
+            json!({ "to": "sam@example.com", "subject": "BG", "body": "Nope" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("bg");
+        let bg_err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(bg_call, DomainTag::Email, TrustTaint::TrustedUser)
+                    .as_background(),
+                gate,
+            )
+            .await
+            .expect_err("N2: background-marked call must be refused");
+        assert!(matches!(bg_err, McpError::UnattendedRefused), "{bg_err:?}");
+
+        // N3: direct unit tests for is_calendar_write_intent and asks_for_email_write!
+        assert!(crate::cards::is_calendar_write_intent("add dentist tomorrow at 2pm to my calendar"));
+        assert!(crate::cards::is_calendar_write_intent("reschedule my dentist appointment to 4pm"));
+        assert!(!crate::cards::is_calendar_write_intent("what's on my calendar tomorrow?"));
+        assert!(!crate::cards::is_calendar_write_intent("Remind me every weekday at 7:30am to check my calendar"));
+        assert!(!crate::cards::is_calendar_write_intent("add a task to call dentist"));
+        assert!(crate::cards::asks_for_email_write("Reply to Sam's latest email saying I'm running late"));
+        assert!(crate::cards::asks_for_email_write("Send an email to Sam"));
+        assert!(!crate::cards::asks_for_email_write("What's my latest email from Sam?"));
+        assert!(!crate::cards::asks_for_email_write("Did Sam send me an email?"));
+        assert_eq!(api.recorded().len(), 1);
     }
 }
