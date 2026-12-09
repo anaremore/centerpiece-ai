@@ -59,6 +59,8 @@ pub async fn forget_recent(
         // Issue #99 review: names of the forgotten records leave RAM at once.
         state.invalidate_entities();
         let consents = state.consents.forget_turns();
+        // Issue #91 (`ADR-074`): pending de-identified ask-cloud drafts leave RAM at once.
+        let ask_cloud_drafts = state.ask_cloud_drafts.forget_all();
         // Issue #39a: web images fetched in the window leave RAM at once.
         let web_images = state.web_images.cache.forget_since(since);
         let detail = json!({
@@ -66,6 +68,7 @@ pub async fn forget_recent(
             "since": since,
             "counts": counts,
             "pending_consents": consents,
+            "pending_ask_cloud_drafts": ask_cloud_drafts,
             "web_images": web_images,
         });
         let event = audit_event(actor, "privacy_forget_recent", "forgotten", detail);

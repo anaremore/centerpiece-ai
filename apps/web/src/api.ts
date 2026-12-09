@@ -402,6 +402,35 @@ export interface Message {
   pinned_local?: boolean;
 }
 
+/** Issue #91 (`ADR-074`): 3-layer Rust de-identification scan output. */
+export interface AskCloudScan {
+  has_hard_pii: boolean;
+  hard_pii_categories: string[];
+  entity_warnings: string[];
+  overlap_warnings: string[];
+}
+
+export interface AskCloudDraftResponse {
+  draft_id: string;
+  draft_text: string;
+  payload_sha256: string;
+  scan: AskCloudScan;
+  expires_at: string;
+  disclosure: string;
+}
+
+export interface AskCloudScanResponse {
+  payload_sha256: string;
+  scan: AskCloudScan;
+}
+
+export interface AskCloudExecuteResponse {
+  message: Message;
+  cloud_provider: string;
+  cloud_model: string;
+  payload_sha256: string;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Structured domain cards (`card.v1`, `core_types::cards`). Built by the daemon from stored records,
 // never by a model. Every text field is untrusted plain text: render it as text, never as HTML or
@@ -2040,6 +2069,33 @@ export const api = {
   },
   messages: (thread: string) =>
     json<{ thread: Thread; messages: Message[] }>("GET", `/threads/${thread}/messages?limit=500`),
+  /** Issue #91 (`ADR-074`): Local Boss -> Cloud Consultant -> Local Join. */
+  askCloudDraft: (threadId: string, messageId: string) =>
+    json<AskCloudDraftResponse>(
+      "POST",
+      `/threads/${encodeURIComponent(threadId)}/ask-cloud/draft`,
+      { message_id: messageId },
+    ),
+  askCloudScan: (threadId: string, draftId: string, text: string) =>
+    json<AskCloudScanResponse>(
+      "POST",
+      `/threads/${encodeURIComponent(threadId)}/ask-cloud/scan`,
+      { draft_id: draftId, text },
+    ),
+  askCloudExecute: (
+    threadId: string,
+    body: {
+      draft_id: string;
+      text: string;
+      approved_sha256: string;
+      ack_warnings: boolean;
+    },
+  ) =>
+    json<AskCloudExecuteResponse>(
+      "POST",
+      `/threads/${encodeURIComponent(threadId)}/ask-cloud/execute`,
+      body,
+    ),
   tasks: async (filter: { status?: TaskStatus; domain?: Domain; limit?: number } = {}) =>
     (await json<{ tasks: Task[] }>("GET", `/tasks${query(filter)}`)).tasks,
   createTask: (task: { title: string; domain: Domain; due_at?: string | null }) =>

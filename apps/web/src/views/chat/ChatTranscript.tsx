@@ -22,6 +22,7 @@ import {
   type TurnActivity,
 } from "../turnActivity";
 import { SentFiles } from "./Attachments";
+import { canAskCloudDeidentified } from "./askCloudModel";
 import { Bubble, HistoryMessage, StreamingReply } from "./MessageList";
 import { ConsentCard } from "./PrivacyControls";
 import { LocalServerRecovery, StarterPrompts, VisionModelRecovery } from "./RecoveryAndStarters";
@@ -146,6 +147,13 @@ export function ChatTranscript({
               ...cloudRetry,
               latest: index === messages.length - 1,
               threadLocked: thread?.locked_local,
+              cloudModels,
+            })}
+            askCloudDeidentified={canAskCloudDeidentified({
+              cloudModel,
+              message,
+              activity,
+              policy,
               cloudModels,
             })}
             onAction={onMessageAction}

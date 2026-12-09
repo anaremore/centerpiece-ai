@@ -531,6 +531,8 @@ pub async fn delete_thread(
         }
         state.turns.cancel_and_wait(id, CANCEL_WAIT).await;
         state.consents.forget_thread_turns(id);
+        // Issue #91 (`ADR-074`): pending de-identified drafts for this thread leave RAM with it.
+        state.ask_cloud_drafts.forget_thread(id);
         // Issue #39a: the web images the thread showed leave RAM with it.
         state.web_images.cache.forget_thread(id);
         if !state.store.delete_thread(id).await? {

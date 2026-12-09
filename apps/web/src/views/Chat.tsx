@@ -74,6 +74,7 @@ import { type Unsettled, useTurnStream } from "./chat/useTurnStream";
 import { useVoiceMemo } from "./chat/useVoiceMemo";
 
 const SpaceModal = lazy(() => import("./chat/SpaceModal"));
+const AskCloudModal = lazy(() => import("./chat/AskCloudModal"));
 
 /** The browser's own idea of whether it is online. */
 function subscribeOnline(onChange: () => void) {
@@ -125,6 +126,8 @@ export function Chat({
   const spaces = useResource(api.listSpaces);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>();
   const [spaceModal, setSpaceModal] = useState<{ open: true; space?: Space }>();
+  // Issue #91 (`ADR-074`): lazy modal state for "Ask Cloud (De-identified)…".
+  const [askCloudTarget, setAskCloudTarget] = useState<{ threadId: string; message: Message }>();
   const [thread, setThread] = useState<Thread>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
@@ -565,7 +568,9 @@ export function Chat({
   const messageActionRef = useRef<(action: MessageAction) => void>(() => {});
   messageActionRef.current = (action) => {
     if (action.kind === "edit") editAndResend(action.message);
-    else retry(action.message, action.origin);
+    else if (action.kind === "ask_cloud_deidentified") {
+      if (thread && !turn) setAskCloudTarget({ threadId: thread.id, message: action.message });
+    } else retry(action.message, action.origin);
   };
   const [onMessageAction] = useState(
     () => (action: MessageAction) => messageActionRef.current(action),
@@ -880,6 +885,24 @@ export function Chat({
         />
       </section>
       <ArchivedUndoToast archivedUndo={list.archivedUndo} onUndo={list.undoArchive} />
+      {askCloudTarget && (
+        <Suspense fallback={null}>
+          <AskCloudModal
+            key={`${askCloudTarget.threadId}:${askCloudTarget.message.id}`}
+            open
+            threadId={askCloudTarget.threadId}
+            message={askCloudTarget.message}
+            onClose={() => setAskCloudTarget(undefined)}
+            onCompleted={(result) => {
+              setAskCloudTarget(undefined);
+              setMessages((prev) =>
+                prev.some((m) => m.id === result.message.id) ? prev : [...prev, result.message],
+              );
+              list.reloadRail();
+            }}
+          />
+        </Suspense>
+      )}
       {!isRemote && spaceModal && (
         <Suspense fallback={null}>
           <SpaceModal

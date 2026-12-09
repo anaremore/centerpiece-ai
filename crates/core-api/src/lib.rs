@@ -11,6 +11,7 @@
 
 mod ambient;
 mod approvals;
+pub mod ask_cloud;
 mod assets;
 mod attachments;
 mod audio;
@@ -315,6 +316,8 @@ pub struct AppState {
     /// Issue #105 (`ADR-071`): `true` only when `start_data_tools` registered the built-in
     /// `DataLocalTools` server (never set for a user-configured external MCP server named `data`).
     builtin_data_tools: Arc<AtomicBool>,
+    /// Issue #91 (`ADR-074`): RAM-only bounded store of pending de-identified Ask Cloud drafts.
+    ask_cloud_drafts: Arc<ask_cloud::AskCloudDraftStore>,
 }
 
 impl AppState {
@@ -446,7 +449,16 @@ impl AppState {
             base_mcp_domains,
             doctor_context,
             builtin_data_tools: Arc::new(AtomicBool::new(false)),
+            ask_cloud_drafts: Arc::default(),
         }
+    }
+
+    /// Issue #91 (`ADR-074`): overrides the RAM-only ask-cloud draft TTL (for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_ask_cloud_draft_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.ask_cloud_drafts = Arc::new(ask_cloud::AskCloudDraftStore::with_ttl(ttl));
+        self
     }
 
     /// Issue #106 (`ADR-070`): supplies read-only host/vault/MCP metadata for
@@ -1017,6 +1029,12 @@ fn user_routes() -> Router<AppState> {
         // Issue #67: the Stop button. Hanging up no longer stops a turn, so stopping is explicit.
         .route("/threads/:id/cancel", post(chat::cancel_thread))
         .route("/threads/:id/messages", get(records::list_messages))
+        // Issue #91 (`ADR-074`): user-triggered de-identified Cloud Consultant (Local Boss ->
+        // Cloud Consultant -> Local Join). Accessible locally and on paired devices after unlock;
+        // every route enforces StrictLocal block (`403`) and configured cloud check (`409`).
+        .route("/threads/:id/ask-cloud/draft", post(ask_cloud::draft))
+        .route("/threads/:id/ask-cloud/scan", post(ask_cloud::scan))
+        .route("/threads/:id/ask-cloud/execute", post(ask_cloud::execute))
         // Issue #45: a turn may carry attached files, so its body may be larger than the rest.
         .route(
             "/chat",

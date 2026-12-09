@@ -64,6 +64,7 @@ export const HistoryMessage = memo(function HistoryMessage({
   canRetry = false,
   canRetryCloud = false,
   askCloud = false,
+  askCloudDeidentified = false,
   latest = true,
   onAction,
 }: {
@@ -83,6 +84,8 @@ export const HistoryMessage = memo(function HistoryMessage({
   canRetryCloud?: boolean;
   /** Issue #54: the 1-click "Ask Cloud" chip is allowed for this reply (see `canAskCloud`). */
   askCloud?: boolean;
+  /** Issue #91 (`ADR-074`): show "Ask Cloud (De-identified)…" on LocalOnly/pinned replies. */
+  askCloudDeidentified?: boolean;
   /** Issue #94: the newest reply, whose action row a touchscreen shows without a tap. */
   latest?: boolean;
   /** Message actions (Issue #46). Must be stable. Without it there are none (Quick Chat). */
@@ -105,23 +108,26 @@ export const HistoryMessage = memo(function HistoryMessage({
         <Pencil aria-hidden className="size-3.5" />
       </MessageActionButton>
     );
-  } else if (onAction && canRetry) {
+  } else if (onAction && (canRetry || askCloudDeidentified)) {
     actions = (
       <>
-        <MessageActionButton
-          label="Retry locally"
-          title="Retry on this machine"
-          disabled={busy}
-          onClick={() => onAction({ kind: "retry", message, origin: "retry_local" })}
-        >
-          <RotateCcw aria-hidden className="size-3.5" />
-        </MessageActionButton>
+        {canRetry && (
+          <MessageActionButton
+            label="Retry locally"
+            title="Retry on this machine"
+            disabled={busy}
+            onClick={() => onAction({ kind: "retry", message, origin: "retry_local" })}
+          >
+            <RotateCcw aria-hidden className="size-3.5" />
+          </MessageActionButton>
+        )}
         {askCloud ? (
           <AskCloudChip
             disabled={busy}
             onClick={() => onAction({ kind: "retry", message, origin: "retry_cloud" })}
           />
         ) : (
+          canRetry &&
           canRetryCloud && (
             <MessageActionButton
               label="Retry on cloud"
@@ -132,6 +138,12 @@ export const HistoryMessage = memo(function HistoryMessage({
               <Cloud aria-hidden className="size-3.5" />
             </MessageActionButton>
           )
+        )}
+        {askCloudDeidentified && (
+          <AskCloudDeidentifiedButton
+            disabled={busy}
+            onClick={() => onAction({ kind: "ask_cloud_deidentified", message })}
+          />
         )}
       </>
     );
@@ -389,6 +401,35 @@ function AskCloudChip({ disabled, onClick }: { disabled: boolean; onClick: () =>
     >
       <Cloud aria-hidden className="size-3.5" />
       Ask Cloud
+    </button>
+  );
+}
+
+/**
+ * Issue #91 (`ADR-074`): subtle action button on `LocalOnly` / pinned assistant replies that opens
+ * the de-identified Cloud Consultant approval modal.
+ */
+function AskCloudDeidentifiedButton({
+  disabled,
+  onClick,
+}: {
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      title={
+        disabled
+          ? "Ask Cloud (De-identified)… (after the current answer)"
+          : "Draft a short de-identified question to ask the cloud model with 0 history and join the answer locally."
+      }
+      disabled={disabled}
+      onClick={onClick}
+      className="ml-1 inline-flex h-7 shrink-0 items-center [@media(hover:none)]:h-9 gap-1 rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-text disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+    >
+      <Cloud aria-hidden className="size-3.5" />
+      Ask Cloud (De-identified)…
     </button>
   );
 }

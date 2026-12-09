@@ -45,7 +45,7 @@ use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
     message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
     space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest,
-    ProjectedHistory, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
+    ProjectedHistory, PromptMessage, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -144,6 +144,41 @@ pub enum TurnStatus {
     /// Issue #70: one of the model's tool calls is about to run. `label` is a fixed phrase or the
     /// call's server and tool names, never its arguments, so it carries no user text.
     RunningTool { label: String },
+}
+
+/// Fixed 1-line general-advice system prompt for de-identified cloud consultant calls (`ADR-074`).
+pub const DEIDENTIFIED_CLOUD_SYSTEM_PROMPT: &str =
+    "Answer the user's general question clearly and concisely.";
+
+/// Maximum collected reply bytes for stateless 1-shot local/cloud calls (`ADR-074`).
+const MAX_ONESHOT_REPLY_BYTES: usize = 64 * 1024;
+
+/// Outcome of a stateless 1-shot de-identified cloud consultant call (`ADR-074`).
+#[derive(Clone)]
+pub struct DeidentifiedCloudReply {
+    pub content: String,
+    pub provider_kind: String,
+    pub model: String,
+}
+
+impl fmt::Debug for DeidentifiedCloudReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeidentifiedCloudReply")
+            .field("content", &"[REDACTED]")
+            .field("provider_kind", &self.provider_kind)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// Returns `true` when `policy` is strict-local (no cloud allowed anywhere or `Public` is `LocalOnly`).
+#[must_use]
+pub fn is_strict_local_policy(policy: &PrivacyPolicy) -> bool {
+    policy.matches_preset(PrivacyPreset::StrictLocal)
+        || policy.policy_for(DomainTag::Public) == DomainPolicy::LocalOnly
+        || DomainTag::ALL
+            .iter()
+            .all(|d| policy.policy_for(*d) != DomainPolicy::CloudAllowed)
 }
 
 /// Issue #96 (`ADR-058`): the status shown while a subscription CLI runs its own web search.
@@ -2853,6 +2888,190 @@ impl ModelRouter {
         .with_action_breadcrumbs(&req.action_breadcrumbs))
     }
 
+    /// Runs a stateless, strictly local 1-shot completion without touching any cloud backend or
+    /// persisting messages to a thread (`ADR-074`).
+    ///
+    /// Validates the loopback endpoint and verifies the local model tag, acquires the local GPU
+    /// permit at `priority`, and collects text deltas up to [`MAX_ONESHOT_REPLY_BYTES`].
+    pub async fn complete_local_oneshot(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        priority: LocalPriority,
+    ) -> RouterResult<(String, String)> {
+        let local = self.local_config();
+        let model = local.model.clone();
+        validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
+        validate_local_model_tag(&model)?;
+        verify_local_model(&self.models_http, &local, &model, false).await?;
+
+        let caps = self
+            .model_caps
+            .caps(&self.models_http, &local, &model)
+            .await;
+        let prepared = PreparedRequest {
+            model: model.clone(),
+            system_prompt: system_prompt.to_owned(),
+            messages: vec![
+                PromptMessage {
+                    role: ChatRole::System,
+                    content: system_prompt.to_owned(),
+                },
+                PromptMessage {
+                    role: ChatRole::User,
+                    content: user_content.to_owned(),
+                },
+            ],
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature,
+            max_tokens,
+            priority,
+            effort: Some(EffectiveEffort::Off),
+            tool_choice: None,
+            allow_web_search: false,
+        };
+        let permit = self.acquire_local_permit(priority).await?;
+        let dispatched = dispatch_local(
+            &self.local_http,
+            &local,
+            prepared,
+            permit,
+            caps.effort,
+        )
+        .await?;
+        if dispatched.effort_rejected {
+            self.model_caps
+                .remember_effort(&local, &model, EffortSupport::None);
+        }
+        let mut stream = dispatched.stream;
+        let mut out = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk? {
+                StreamChunk::TextDelta(delta) => {
+                    append_capped_utf8(&mut out, &delta, MAX_ONESHOT_REPLY_BYTES);
+                }
+                StreamChunk::Done => break,
+                StreamChunk::ReasoningDelta(_)
+                | StreamChunk::ToolCallDelta(_)
+                | StreamChunk::Usage(_)
+                | StreamChunk::BackendSwitched(_)
+                | StreamChunk::WebSearch => {}
+            }
+        }
+        Ok((out, model))
+    }
+
+    /// Runs a stateless 1-shot de-identified cloud consultant call (`ADR-074`) strictly through
+    /// `TaintedContext` -> `CloudCleared<PreparedRequest>` with:
+    /// - **0 conversation history**
+    /// - **0 tools** (and `allow_web_search = false`)
+    /// - **0 recalled memories, goals, cards, or ambient context**
+    /// - fixed 1-line general-advice system prompt ([`DEIDENTIFIED_CLOUD_SYSTEM_PROMPT`])
+    pub async fn complete_cloud_deidentified_oneshot(
+        &self,
+        thread_id: Uuid,
+        question: &str,
+    ) -> RouterResult<DeidentifiedCloudReply> {
+        let policy = self.policy.read().await.clone();
+        if is_strict_local_policy(&policy) {
+            return Err(RouterError::PrivacyBlocked {
+                reason: "strict_local_blocked".to_owned(),
+                domains: BTreeSet::from([DomainTag::Public]),
+            });
+        }
+        let cloud = self.cloud().ok_or(RouterError::CloudNotConfigured)?;
+        let cloud_info = cloud.info();
+        let now = self.clock.now();
+
+        let prepared = PreparedRequest {
+            model: cloud_info.model.clone(),
+            system_prompt: DEIDENTIFIED_CLOUD_SYSTEM_PROMPT.to_owned(),
+            messages: vec![
+                PromptMessage {
+                    role: ChatRole::System,
+                    content: DEIDENTIFIED_CLOUD_SYSTEM_PROMPT.to_owned(),
+                },
+                PromptMessage {
+                    role: ChatRole::User,
+                    content: question.to_owned(),
+                },
+            ],
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: Some(1024),
+            priority: LocalPriority::Interactive,
+            effort: None,
+            tool_choice: None,
+            allow_web_search: false,
+        };
+
+        let tainted = TaintedContext::new(prepared, DomainTag::Public, TrustTaint::TrustedUser)
+            .with_thread_id(thread_id);
+        let consent = (policy.policy_for(DomainTag::Public) == DomainPolicy::AskBeforeCloud)
+            .then(|| {
+                CloudConsentGrant::new([DomainTag::Public], now, now + chrono::Duration::seconds(60))
+                    .for_thread(thread_id)
+            });
+        let mut cleared = tainted
+            .try_into_cloud_payload_at(&policy, consent.as_ref(), now)
+            .map_err(|err| match err {
+                CloudGateError::BlockedLocalOnly { domains } => RouterError::PrivacyBlocked {
+                    reason: "strict_local_blocked".to_owned(),
+                    domains,
+                },
+                CloudGateError::BlockedBackgroundPolicy => RouterError::PrivacyBlocked {
+                    reason: "background_cloud_disabled".to_owned(),
+                    domains: BTreeSet::from([DomainTag::Public]),
+                },
+                CloudGateError::ConsentRequired { domains, .. } => RouterError::PrivacyBlocked {
+                    reason: "consent_required".to_owned(),
+                    domains,
+                },
+            })?
+            .without_tools();
+        let _redactions = cleared.scrub_hard_pii();
+
+        cloud.check_ready(cleared.payload()).await?;
+        let mut stream = cloud.dispatch(cleared).await?;
+
+        let mut provider_kind = cloud_info.provider_kind.to_owned();
+        let mut model = cloud_info.model;
+        let mut out = String::new();
+        while let Some(chunk) = stream.next().await {
+            if let Some(committed) = stream.committed_profile() {
+                provider_kind = committed.provider_kind.to_owned();
+                model = committed.model.clone();
+            }
+            match chunk? {
+                StreamChunk::TextDelta(delta) => {
+                    append_capped_utf8(&mut out, &delta, MAX_ONESHOT_REPLY_BYTES);
+                }
+                StreamChunk::BackendSwitched(switch) => {
+                    provider_kind = switch.provider_kind.to_owned();
+                    model = switch.model;
+                }
+                StreamChunk::Done => break,
+                StreamChunk::ReasoningDelta(_)
+                | StreamChunk::ToolCallDelta(_)
+                | StreamChunk::Usage(_)
+                | StreamChunk::WebSearch => {}
+            }
+        }
+        if let Some(committed) = stream.committed_profile() {
+            provider_kind = committed.provider_kind.to_owned();
+            model = committed.model.clone();
+        }
+        Ok(DeidentifiedCloudReply {
+            content: out,
+            provider_kind,
+            model,
+        })
+    }
+
     /// Reserves the local GPU admission queue for the full lifetime of an interactive foreground
     /// chat turn across multi-round tool calls (Issue #101b).
     ///
@@ -3161,6 +3380,23 @@ fn local_context_items(req: &RouteRequest) -> std::borrow::Cow<'_, [RetrievedCon
             all.extend(files.as_local_ref().context_items());
             std::borrow::Cow::Owned(all)
         }
+    }
+}
+
+/// Appends `delta` into `out` without exceeding `max_bytes`, slicing cleanly on a UTF-8 boundary.
+fn append_capped_utf8(out: &mut String, delta: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if delta.len() <= remaining {
+        out.push_str(delta);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !delta.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&delta[..end]);
     }
 }
 
