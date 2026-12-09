@@ -55,6 +55,8 @@ pub(crate) use request::build_request;
 #[cfg(test)]
 pub use retrieval::retrieve_turn_context;
 #[cfg(test)]
+pub(crate) use retrieval::{retrieve_turn_context_pinned_embedded, RecallMode};
+#[cfg(test)]
 pub use routes::{MAX_SEARCH_CHARS, MAX_SEARCH_HITS};
 #[cfg(test)]
 pub(crate) use tool_offer::turn_stays_local;

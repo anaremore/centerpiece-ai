@@ -134,6 +134,10 @@ pub struct ChatThread {
     /// hides it from the active list; it is reversible and deletes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<DateTime<Utc>>,
+    /// Issue #107 (`ADR-072`): optional taint-scoped Space this thread belongs to.
+    /// `None` for regular threads (and after a Space is non-destructively deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<Uuid>,
 }
 
 impl fmt::Debug for ChatThread {
@@ -147,6 +151,7 @@ impl fmt::Debug for ChatThread {
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field("archived_at", &self.archived_at)
+            .field("space_id", &self.space_id)
             .finish()
     }
 }
@@ -1566,6 +1571,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         };
         assert!(!format!("{thread:?}").contains(sentinel));
 

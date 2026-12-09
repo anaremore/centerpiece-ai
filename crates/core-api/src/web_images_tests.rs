@@ -824,6 +824,7 @@ async fn new_thread(state: &AppState, locked_local: bool) -> Uuid {
         created_at: now,
         updated_at: now,
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&thread).await.expect("thread");
     thread.id
@@ -1051,6 +1052,7 @@ async fn deleting_a_thread_wipes_its_images() {
         created_at: now,
         updated_at: now,
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&thread).await.expect("thread");
     let (mine, _) = state.web_images.cache.insert(z(png(8, 8))).expect("insert");

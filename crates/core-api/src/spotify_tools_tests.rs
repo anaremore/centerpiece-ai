@@ -382,6 +382,7 @@ async fn hybrid_thread(store: &SqliteStore) -> uuid::Uuid {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");

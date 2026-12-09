@@ -91,7 +91,11 @@ pub(crate) fn turn_stays_local(
     request: &RouteRequest,
     thread_locked: bool,
 ) -> bool {
-    if thread_locked || request.attachments.is_some() || request.input_domains.is_empty() {
+    if thread_locked
+        || request.force_local_only
+        || request.attachments.is_some()
+        || request.input_domains.is_empty()
+    {
         return true;
     }
     let mut domains = request.input_domains.clone();
@@ -659,6 +663,7 @@ fn web_images_offered(
     stays_local: bool,
 ) -> bool {
     if request.public_search_blocked
+        || request.force_local_only
         || thread_locked
         || stays_local
         || request.attachments.is_some()

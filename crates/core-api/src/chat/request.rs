@@ -5,8 +5,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use chrono::{DateTime, Utc};
-use core_router::{RouteRequest, RouteTarget, TurnAttachments};
-use core_store::ThreadStore;
+use core_router::{space_brief_context, RouteRequest, RouteTarget, TurnAttachments};
+use core_store::{SpaceStore, ThreadStore};
 use core_types::{
     ActiveCapabilities, ChatRole, DomainTag, TaintedContext, TrustTaint, CAPABILITY_GATED_DOMAINS,
 };
@@ -16,7 +16,7 @@ use crate::{cards::hydrate_turn_cards, error::ApiError, tools, AppState};
 
 use super::{
     intent::{monotonic_merge, IntentInput, Stage3, StageInputs},
-    retrieval::{retrieve_turn_context_with, RecallMode},
+    retrieval::{retrieve_turn_context_with_pinned, RecallMode},
     tool_offer::{active_capabilities, offered_tools},
     turn_domains, ChatRequest,
 };
@@ -43,6 +43,16 @@ pub(crate) async fn build_request_with(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
+    // Issue #107 (`ADR-072`): load the thread's taint-scoped Space if assigned.
+    // Fails closed if the Space row's AEAD authentication fails (e.g., tampered floor/domain)
+    // or if the Space row is missing (`Ok(None)`).
+    let (active_space, missing_space) = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => (Some(space), false),
+            None => (None, true),
+        },
+        None => (None, false),
+    };
     let mut typed = typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
     // Issue #52: a device domain found in the typed words counts only on a hub that can serve it.
     // Read only when Stage 1 or a carried topic found one; an explicit choice is never gated.
@@ -62,8 +72,26 @@ pub(crate) async fn build_request_with(
         Some(_) => explicit_routing(&typed.own),
         None => auto_routing(state, body, &thread, attachments.is_some(), &typed).await?,
     };
-    let domains = routing.domains.clone();
+    let policy = state.router.policy().await;
+    let mut domains = routing.domains.clone();
     let own_domains = routing.own.clone();
+    let mut recall_mode = routing.recall;
+    let mut space_local_only = missing_space;
+    if let Some(space) = &active_space {
+        // Monotonically union the Space's domain into the turn's domains.
+        domains.insert(space.domain);
+        if domains.iter().any(|d| *d != DomainTag::Public) {
+            domains.remove(&DomainTag::Public);
+        }
+        space_local_only = space.is_local_only(&policy);
+        if recall_mode == RecallMode::PublicOnly
+            && (space.domain != DomainTag::Public || space_local_only)
+        {
+            recall_mode = RecallMode::Filtered;
+        }
+    } else if missing_space && recall_mode == RecallMode::PublicOnly {
+        recall_mode = RecallMode::Filtered;
+    }
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
@@ -71,19 +99,22 @@ pub(crate) async fn build_request_with(
         TrustTaint::TrustedUser,
     );
     request.target = body.target;
+    request.force_local_only = space_local_only;
     // Issue #99: Stage 3's image topic, only on a turn that is `public` alone. Pre-hydration
     // checks again everything the turn carries (`web_images::prehydration_query`). A turn that
     // dropped the private topic of the turn before it searches nothing at all (review SF1).
-    request.public_search_blocked = routing.search_blocked;
-    if !routing.search_blocked && domains.iter().all(|d| *d == DomainTag::Public) {
+    // Issue #107 (`ADR-072`): a `LocalOnly` Space also blocks all outbound public web search
+    // and image pre-hydration.
+    request.public_search_blocked = routing.search_blocked || space_local_only;
+    if !request.public_search_blocked && domains.iter().all(|d| *d == DomainTag::Public) {
         request.image_query = routing.image_query.clone();
     }
     let mut wants_ambient = false;
     if body.use_memory {
         // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
         // read only from turns it may see. All of them only if it certainly stays on this device.
-        let policy = state.router.policy().await;
         let may_read_local = thread.locked_local
+            || request.force_local_only
             || attachments.is_some()
             || body.target == RouteTarget::ForceLocal
             || domains.is_empty()
@@ -98,12 +129,16 @@ pub(crate) async fn build_request_with(
             &policy,
         )
         .await?;
-        request.retrieved_memories = retrieve_turn_context_with(
+        let pinned_sources: &[String] = active_space
+            .as_ref()
+            .map_or(&[], |s| s.pinned_sources.as_slice());
+        request.retrieved_memories = retrieve_turn_context_with_pinned(
             state,
             &body.message,
             &carried,
             &domains,
-            routing.recall,
+            recall_mode,
+            pinned_sources,
         )
         .await?;
         // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
@@ -115,10 +150,15 @@ pub(crate) async fn build_request_with(
         // hue lights" keeps `smart_home` for its route, taint and tool offer, but does not show
         // the same card again (with its grounding directive, the model re-summarized the lights
         // instead of answering). A tool that changes the home still refreshes its card.
-        if routing.recall != RecallMode::PublicOnly {
+        if recall_mode != RecallMode::PublicOnly {
             request.verified_cards = hydrate_turn_cards(state, &body.message, &own_domains).await?;
             wants_ambient = true;
         }
+    }
+    // Issue #107 (`ADR-072`): inject the active Space's non-empty project brief into Zone 3
+    // (escaped via `sanitize_context_data`, never touching Zone 1).
+    if let Some(brief_ctx) = active_space.as_ref().and_then(space_brief_context) {
+        request.retrieved_memories.push(brief_ctx);
     }
     request.attachments = attachments;
     let offer = offered_tools(state, body, &request, &domains, &thread).await;

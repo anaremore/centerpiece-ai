@@ -386,6 +386,7 @@ async fn a_turn_names_what_it_recalled_on_its_start_event_only() {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");

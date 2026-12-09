@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Offset, TimeZone, Utc};
 use core_store::{
-    AuditStore, GoalFilter, PrivacyClass, ProfileStore, ThreadStore, UsageEvent, UsageLane,
-    UsageStore, UsageSurface,
+    AuditStore, GoalFilter, PrivacyClass, ProfileStore, SpaceStore, ThreadStore, UsageEvent,
+    UsageLane, UsageStore, UsageSurface,
 };
 use core_types::{
     back_reference, AuditEvent, BackReference, ChatMessage, ChatRole, CloudConsentGrant,
@@ -44,8 +44,8 @@ use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXE
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
     message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
-    ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
-    RetrievedContext,
+    space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest,
+    ProjectedHistory, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -1303,6 +1303,9 @@ pub struct ModelRouter {
     topology: std::sync::RwLock<OsTopology>,
     /// Where the approved style and goals live. Without one, Zone 1 has no style and Zone 3 no goals.
     profile: std::sync::RwLock<Option<Arc<dyn ProfileStore>>>,
+    /// Issue #107 (`ADR-072`): authoritative Spaces store checked under the per-thread lock so
+    /// Space domain & `local_only_floor` are enforced even on consent redemption or direct calls.
+    spaces: std::sync::RwLock<Option<Arc<dyn SpaceStore>>>,
     /// Per-model capabilities (reasoning, vision, tools) from Ollama's `/api/show`
     /// (Issues #12e, #95).
     model_caps: Arc<ModelCapabilities>,
@@ -1388,6 +1391,7 @@ impl ModelRouter {
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             topology: std::sync::RwLock::new(OsTopology::default()),
             profile: std::sync::RwLock::new(None),
+            spaces: std::sync::RwLock::new(None),
             model_caps: Arc::new(ModelCapabilities::default()),
             usage,
         })
@@ -1482,6 +1486,23 @@ impl ModelRouter {
 
     fn profile_store(&self) -> Option<Arc<dyn ProfileStore>> {
         self.profile
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Issue #107 (`ADR-072`): attaches the authoritative [`SpaceStore`] so `route_stream`
+    /// enforces each thread's Space domain, `local_only_floor`, and Zone 3 brief under the
+    /// per-thread lock.
+    pub fn set_space_store(&self, store: Arc<dyn SpaceStore>) {
+        *self
+            .spaces
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    fn space_store(&self) -> Option<Arc<dyn SpaceStore>> {
+        self.spaces
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1822,7 +1843,7 @@ impl ModelRouter {
     ///
     /// Serializes concurrent calls on the same `thread_id` across the history load,
     /// policy decision, and `append_message` / `update_thread_taint` critical section.
-    pub async fn route_stream(&self, req: RouteRequest) -> RouterResult<RoutedStream> {
+    pub async fn route_stream(&self, mut req: RouteRequest) -> RouterResult<RoutedStream> {
         let request_id = Uuid::new_v4();
         let thread_lock = self.lock_for_thread(req.thread_id);
         let thread_guard = thread_lock.lock().await;
@@ -1836,11 +1857,40 @@ impl ModelRouter {
             .ok_or(RouterError::ThreadNotFound(req.thread_id))?;
         let mut history = self.threads.list_messages(req.thread_id, None).await?;
 
+        // Issue #107 (`ADR-072`): load the thread's authoritative Space under the per-thread lock.
+        // Fails closed on AEAD tamper (`StoreError::Crypto`), on a missing Space row (`Ok(None)`),
+        // or if a thread has `space_id` set without a configured `SpaceStore`.
+        let (active_space, unresolved_space) = match thread.space_id {
+            Some(space_id) => match self.space_store() {
+                Some(store) => match store.get_space(space_id).await? {
+                    Some(space) => (Some(space), false),
+                    None => (None, true),
+                },
+                None => (None, true),
+            },
+            None => (None, false),
+        };
+        // Always strip any pre-attached Space brief before re-injecting the live Space's brief
+        // under the per-thread lock so redeemed consent tokens never send a detached/edited brief.
+        req.retrieved_memories.retain(|m| {
+            !m.source_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(SPACE_BRIEF_SOURCE_PREFIX))
+        });
+        if let Some(space) = &active_space {
+            if let Some(brief_ctx) = space_brief_context(space) {
+                req.retrieved_memories.push(brief_ctx);
+            }
+        }
+
         // `RouteRequest::new` promises that a request without input domains stays local.
         let unclassified_input = req.input_domains.is_empty();
 
-        // 2. The turn's own taint: its input, retrieved records and cards. Never the thread's.
+        // 2. The turn's own taint: its input, active Space domain, retrieved records and cards.
         let mut turn_domains = req.input_domains.clone();
+        if let Some(space) = &active_space {
+            turn_domains.insert(space.domain);
+        }
         let mut turn_trust = req.input_trust;
         for mem in &req.retrieved_memories {
             turn_domains.insert(mem.domain);
@@ -1898,9 +1948,15 @@ impl ModelRouter {
             }
         }
 
+        let space_local_only = unresolved_space
+            || active_space
+                .as_ref()
+                .is_some_and(|space| space.is_local_only(&policy));
+
         // `locked_local` on the thread is now only an explicit lock (a thread created locked);
         // the router never sets it.
         let force_local = thread.locked_local
+            || space_local_only
             || req.force_local_only
             || unclassified_input
             || turn_domains.is_empty()
@@ -1909,6 +1965,8 @@ impl ModelRouter {
             || policy.contains_local_only(&turn_domains);
         let local_reason = if attached {
             "attachments_stay_local"
+        } else if space_local_only {
+            "space_local_only_floor"
         } else if leans_on_local_only {
             "back_reference_to_local_turn"
         } else {

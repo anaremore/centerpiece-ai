@@ -968,6 +968,7 @@ pub(crate) fn weather_offered(turn: &WeatherTurn<'_>) -> bool {
     let request = turn.request;
     if !turn.registered
         || turn.thread_locked
+        || request.force_local_only
         || request.public_search_blocked
         || request.attachments.is_some()
         || request.answer_only
@@ -1052,6 +1053,7 @@ pub(crate) async fn prehydrate_weather_card(
 ) -> Option<HydratedCard> {
     if !state.weather.is_registered()
         || request.attachments.is_some()
+        || request.force_local_only
         || request.public_search_blocked
         || request.answer_only
         || request.priority == LocalPriority::Background
@@ -1067,7 +1069,19 @@ pub(crate) async fn prehydrate_weather_card(
         Ok(Some(thread)) => thread,
         _ => return None,
     };
-    if thread.locked_local || !thread.taint_domains.iter().all(|d| *d == DomainTag::Public) {
+    let space_blocks = match thread.space_id {
+        Some(space_id) => {
+            match core_store::SpaceStore::get_space(state.store.as_ref(), space_id).await {
+                Ok(Some(space)) => space.is_local_only(&policy) || space.domain != DomainTag::Public,
+                Ok(None) | Err(_) => true,
+            }
+        }
+        None => false,
+    };
+    if thread.locked_local
+        || space_blocks
+        || !thread.taint_domains.iter().all(|d| *d == DomainTag::Public)
+    {
         return None;
     }
     let only_public = !request.input_domains.is_empty()

@@ -989,6 +989,8 @@ pub(crate) fn web_search_offered(turn: &WebSearchTurn<'_>) -> bool {
     if !turn.registered
         || !turn.provider_configured
         || turn.thread_locked
+        || request.force_local_only
+        || request.public_search_blocked
         || request.attachments.is_some()
         || turn.policy.policy_for(DomainTag::Public) != DomainPolicy::CloudAllowed
     {
@@ -1004,7 +1006,7 @@ pub(crate) fn web_search_offered(turn: &WebSearchTurn<'_>) -> bool {
         turn.policy,
         &domains,
         request.answer_only,
-        false,
+        request.force_local_only,
         request.priority == LocalPriority::Background,
     ) {
         return false;

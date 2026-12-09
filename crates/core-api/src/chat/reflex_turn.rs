@@ -7,7 +7,7 @@ use axum::response::sse::Event;
 use chrono::Utc;
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::RouteRequest;
-use core_store::{AuditStore, MemoryStore, RawCaptureStore, ThreadStore};
+use core_store::{AuditStore, MemoryStore, RawCaptureStore, SpaceStore, ThreadStore};
 use core_types::{
     ActiveCapabilities, ChatMessage, ChatRole, DomainTag, TaintedContext, TrustTaint, TurnSurface,
 };
@@ -99,7 +99,22 @@ async fn reflex_turn(
     events: &mpsc::Sender<Event>,
 ) -> Result<Option<Event>, core_store::StoreError> {
     let request_id = Uuid::new_v4();
+    let policy = state.router.policy().await;
+    let (active_space, missing_space) = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => (Some(space), false),
+            None => (None, true),
+        },
+        None => (None, false),
+    };
+    let space_local_only = missing_space
+        || active_space
+            .as_ref()
+            .is_some_and(|space| space.is_local_only(&policy));
     let mut domains = turn_domains(message, None, ActiveCapabilities::ALL);
+    if let Some(space) = &active_space {
+        domains.insert(space.domain);
+    }
     if let Some(domain) = state.mcp.domain(action.server) {
         domains.insert(domain);
     }
@@ -113,7 +128,7 @@ async fn reflex_turn(
             "model": REFLEX_MODEL,
             "domains": domains,
             "trust": trust,
-            "locked_local": thread.locked_local,
+            "locked_local": thread.locked_local || space_local_only,
             "pinned_local": true,
             "omitted_turns": 0,
             "retrieved_count": 0,
@@ -143,10 +158,9 @@ async fn reflex_turn(
 
     let mut tainted = TaintedContext::new_multi(call.clone(), domains.iter().copied(), trust)
         .with_thread_id(thread.id);
-    if thread.locked_local {
+    if thread.locked_local || space_local_only {
         tainted = tainted.force_local();
     }
-    let policy = state.router.policy().await;
     let gate = GateContext {
         policy: &policy,
         consent: None,
@@ -330,9 +344,20 @@ pub(super) async fn not_connected_guide(
         domains.extend(card.taint_domains());
     }
     let policy = state.router.policy().await;
+    let space_local_only = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => space.is_local_only(&policy),
+            // Missing Space row fails closed.
+            None => true,
+        },
+        None => false,
+    };
     Ok(Some(Guide {
         reply,
-        local_only: thread.locked_local || policy.contains_local_only(&domains),
+        local_only: thread.locked_local
+            || request.force_local_only
+            || space_local_only
+            || policy.contains_local_only(&domains),
     }))
 }
 

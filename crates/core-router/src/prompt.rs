@@ -819,6 +819,31 @@ pub struct RetrievedContext {
     pub source_ref: Option<String>,
 }
 
+/// Prefix of [`RetrievedContext::source_ref`] for a Space's Zone 3 project brief (`ADR-072`).
+pub const SPACE_BRIEF_SOURCE_PREFIX: &str = "space_brief:";
+
+/// Formats a Space's non-empty project brief as a Zone 3 [`RetrievedContext`] item (`ADR-072`).
+///
+/// Carries `domain = space.domain` and `trust = TrustTaint::TrustedUser`. `build_three_zone_prompt`
+/// passes the content through [`sanitize_context_data`] inside `<context_data>` in Zone 3,
+/// preserving Zone 1 `prefix_stability == 1.0`.
+#[must_use]
+pub fn space_brief_context(space: &core_types::Space) -> Option<RetrievedContext> {
+    let brief = space.brief.trim();
+    if brief.is_empty() {
+        return None;
+    }
+    Some(RetrievedContext {
+        content: format!(
+            "Active Space project brief ({}):\n{brief}",
+            space.name.trim()
+        ),
+        domain: space.domain,
+        trust: TrustTaint::TrustedUser,
+        source_ref: Some(format!("{SPACE_BRIEF_SOURCE_PREFIX}{}", space.id)),
+    })
+}
+
 impl fmt::Debug for RetrievedContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetrievedContext")
@@ -1405,13 +1430,20 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         zone3.push_str(cards);
     }
 
-    // Issue #112 (+ review SF1 / SF2 / N1): deterministic empty-recall & Vision metadata-only
-    // notes keyed on THIS turn's own domains (never history domains), omitted on tool-calling
-    // turns and attached-image turns, and gated on `is_local`.
+    // Issue #112 (+ review SF1 / SF2 / N1) & Issue #107 review (N2): deterministic empty-recall &
+    // Vision metadata-only notes keyed on THIS turn's own domains (never history domains),
+    // excluding Space project briefs (`SPACE_BRIEF_SOURCE_PREFIX`) so a Space brief never masks
+    // an empty vault or triggers `VISION_METADATA_ONLY_NOTE` as if a photo memory had been
+    // recalled, omitted on tool-calling turns and attached-image turns, and gated on `is_local`.
+    let has_recalled_memories = params.retrieved_memories.iter().any(|m| {
+        !m.source_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(SPACE_BRIEF_SOURCE_PREFIX))
+    });
     if params.is_local
         && tools.is_empty()
         && !params.has_image_attachments
-        && params.retrieved_memories.is_empty()
+        && !has_recalled_memories
         && params.verified_cards.is_empty()
     {
         let personal: Vec<&str> = params
@@ -1433,10 +1465,13 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
     });
     let turn_has_vision = params.turn_input_domains.contains(&DomainTag::Vision)
         || has_vault_photos_card
-        || params
-            .retrieved_memories
-            .iter()
-            .any(|m| m.domain == DomainTag::Vision);
+        || params.retrieved_memories.iter().any(|m| {
+            m.domain == DomainTag::Vision
+                && !m
+                    .source_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(SPACE_BRIEF_SOURCE_PREFIX))
+        });
     if params.is_local && turn_has_vision && !params.has_image_attachments {
         if has_vault_photos_card {
             zone3.push_str(VISION_CARD_TEXT_ONLY_NOTE);
@@ -4192,5 +4227,52 @@ mod window_tests {
         let zone3 = &built.messages.last().expect("zone3").content;
         assert!(zone3.contains(VISION_CARD_TEXT_ONLY_NOTE), "{zone3}");
         assert!(!zone3.contains(VISION_METADATA_ONLY_NOTE), "{zone3}");
+    }
+
+    /// Issue #107 review (N2): a Space project brief (`SPACE_BRIEF_SOURCE_PREFIX`) is not a
+    /// recalled vault memory, so by itself it MUST NOT suppress `[Vault check: no saved ...]`
+    /// and MUST NOT falsely trigger `VISION_METADATA_ONLY_NOTE` on a non-Vision turn.
+    #[test]
+    fn space_brief_does_not_mask_empty_vault_check_or_trigger_vision_note() {
+        let now = Utc::now();
+        let offset = FixedOffset::east_opt(0).expect("utc");
+        let space_brief_vision = RetrievedContext {
+            content: "Active Space project brief (Photo Notes): Keep replies short.".to_owned(),
+            domain: DomainTag::Vision,
+            trust: TrustTaint::TrustedUser,
+            source_ref: Some(format!("{SPACE_BRIEF_SOURCE_PREFIX}{}", Uuid::new_v4())),
+        };
+        let built = build_three_zone_prompt(BuildPromptParams {
+            model: "qwen3:8b".to_owned(),
+            system_prompt: None,
+            history: &[],
+            retrieved_memories: std::slice::from_ref(&space_brief_vision),
+            user_message: "check my email",
+            tools: &[],
+            is_local: true,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now,
+            utc_offset: offset,
+            active_goals: &[],
+            effective_domains: &BTreeSet::from([DomainTag::Email]),
+            turn_input_domains: &BTreeSet::from([DomainTag::Email]),
+            verified_cards: &[],
+            local_ambient: None,
+            has_image_attachments: false,
+            surface: TurnSurface::FullChat,
+            answer_only: false,
+        });
+        let zone3 = &built.messages.last().expect("user").content;
+        assert!(
+            zone3.contains("[Vault check: no saved email records matched this question.]"),
+            "Space brief must not hide empty vault check: {zone3}"
+        );
+        assert!(
+            !zone3.contains(VISION_METADATA_ONLY_NOTE),
+            "Space brief alone must not trigger VISION_METADATA_ONLY_NOTE on a non-Vision turn: {zone3}"
+        );
     }
 }

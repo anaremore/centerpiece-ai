@@ -398,6 +398,7 @@ impl ThreadDistiller {
             created_at: now,
             updated_at: now,
             archived_at: Some(now),
+            space_id: None,
         };
         self.threads.create_thread(&scratch_thread).await.ok()?;
         let policy = self.policy().await;
@@ -539,6 +540,7 @@ mod tests {
                 created_at: at,
                 updated_at: at,
                 archived_at: None,
+                space_id: None,
             })
             .await
             .expect("thread");

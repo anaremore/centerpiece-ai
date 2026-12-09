@@ -148,6 +148,7 @@ async fn fresh_thread(state: &AppState) -> Uuid {
         created_at: now,
         updated_at: now,
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&thread).await.expect("thread");
     thread.id

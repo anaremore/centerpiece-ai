@@ -552,6 +552,7 @@ async fn prehydration_and_morning_briefing_respect_config_and_privacy() {
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&thread).await.expect("thread");
 
@@ -610,6 +611,7 @@ async fn prehydration_and_morning_briefing_respect_config_and_privacy() {
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&tainted_thread).await.expect("tainted thread");
     let tainted_req = RouteRequest::new(
@@ -629,6 +631,7 @@ async fn prehydration_and_morning_briefing_respect_config_and_privacy() {
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         archived_at: None,
+        space_id: None,
     };
     state.store.create_thread(&locked_thread).await.expect("locked thread");
     let locked_req = RouteRequest::new(

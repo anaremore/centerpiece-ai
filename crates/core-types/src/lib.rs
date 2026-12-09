@@ -13,6 +13,7 @@ pub mod privacy;
 pub mod profile;
 pub mod raster;
 pub mod scrub;
+pub mod space;
 pub mod surface;
 
 pub use attachments::{
@@ -86,6 +87,12 @@ pub use profile::{
     ZONE3_GOALS_MAX_CHARS,
 };
 pub use scrub::{scrub_hard_pii, HardPiiScrub, RedactionKind, ScrubResult};
+pub use space::{
+    validate_pinned_source_slug, validate_pinned_sources, validate_space_brief,
+    validate_space_name, CreateSpace, Space, SpaceValidationError, UpdateSpace, MAX_SPACES,
+    MAX_SPACE_BRIEF_CHARS, MAX_SPACE_NAME_CHARS, MAX_SPACE_PINNED_SOURCES,
+    MAX_SPACE_SOURCE_SLUG_CHARS,
+};
 pub use surface::{
     AggregateOp, DateRange, EvaluatedStat, EvaluatedSurface, EvaluatedWidget, GroupBy, ParamKind,
     ParamSpec, ParamValues, QueryFilter, QueryResult, QuerySource, QuerySpec, QueryVersion,

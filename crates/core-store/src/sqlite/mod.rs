@@ -28,6 +28,7 @@ mod memory_search;
 mod raw_captures;
 mod scheduler;
 mod sessions;
+mod spaces;
 mod sync;
 mod tasks;
 mod threads;

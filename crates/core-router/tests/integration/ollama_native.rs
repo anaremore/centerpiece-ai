@@ -557,6 +557,7 @@ impl Rig {
             created_at: self.now,
             updated_at: self.now,
             archived_at: None,
+            space_id: None,
         };
         self.store.create_thread(&thread).await.expect("thread");
         thread.id

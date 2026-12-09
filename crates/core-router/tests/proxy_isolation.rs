@@ -101,6 +101,7 @@ async fn http_proxy_env_does_not_intercept_local_loopback_calls() {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("create thread");

@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use core_store::{
-    AuditFilter, AuditStore, HealthMetricFilter, InsightStore, LedgerFilter,
-    LedgerStore, MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SqliteStore, StoreResult,
-    SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    AuditFilter, AuditStore, HealthMetricFilter, InsightStore, LedgerFilter, LedgerStore,
+    MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SpaceStore, SqliteStore,
+    StoreResult, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
     AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, InsightResolutionReason,
@@ -111,16 +111,24 @@ pub struct Limit {
 }
 
 /// New threads always start without taint; only the router adds to it.
+/// Optional `space_id` (`ADR-072`) assigns the new thread to an existing taint-scoped Space.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewThread {
     title: String,
+    #[serde(default)]
+    space_id: Option<Uuid>,
 }
 
 pub async fn create_thread(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<NewThread>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if let Some(space_id) = body.space_id {
+        if state.store.get_space(space_id).await?.is_none() {
+            return Err(ApiError::not_found("space"));
+        }
+    }
     let now = Utc::now();
     let thread = ChatThread {
         id: Uuid::new_v4(),
@@ -131,6 +139,7 @@ pub async fn create_thread(
         created_at: now,
         updated_at: now,
         archived_at: None,
+        space_id: body.space_id,
     };
     state.store.create_thread(&thread).await?;
     Ok((StatusCode::CREATED, Json(thread)))

@@ -419,6 +419,7 @@ impl JobRunner {
             created_at: ctx.started_at,
             updated_at: ctx.started_at,
             archived_at: None,
+            space_id: None,
         };
         let mut request = RouteRequest::new(
             thread.id,
@@ -834,6 +835,7 @@ impl JobRunner {
             created_at: ctx.started_at,
             updated_at: ctx.started_at,
             archived_at: None,
+            space_id: None,
         };
         let mut request = RouteRequest::new(
             thread.id,
