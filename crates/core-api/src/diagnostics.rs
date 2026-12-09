@@ -360,8 +360,36 @@ pub struct DoctorInput {
 
 /// Runs all 6 read-only security and privacy checks and returns a zero-PII [`DoctorReport`].
 pub async fn run_doctor(input: &DoctorInput) -> DoctorReport {
+    let acl_input = input.acl.clone();
+    let acl_check = match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || check_vault_acl(&acl_input)),
+    )
+    .await
+    {
+        Ok(Ok(check)) => check,
+        Ok(Err(_)) => DoctorCheck {
+            id: "vault_acl".to_owned(),
+            title: "Vault & Key File Permissions".to_owned(),
+            status: DoctorStatus::Warn,
+            summary: "Filesystem ACL inspection failed to complete.".to_owned(),
+            remediation: Some(format!(
+                "Run `{DAEMON_NAME} doctor` locally to inspect <data_dir> and key file permissions."
+            )),
+        },
+        Err(_) => DoctorCheck {
+            id: "vault_acl".to_owned(),
+            title: "Vault & Key File Permissions".to_owned(),
+            status: DoctorStatus::Warn,
+            summary: "Filesystem ACL inspection timed out (>3s).".to_owned(),
+            remediation: Some(
+                "Verify <data_dir> is on a local disk with owner-only permissions and re-run diagnostics."
+                    .to_owned(),
+            ),
+        },
+    };
     let checks = vec![
-        check_vault_acl(&input.acl),
+        acl_check,
         check_vault_encryption(&input.encryption),
         check_ollama_isolation(&input.ollama).await,
         check_mcp_posture(&input.mcp_servers),
@@ -375,8 +403,9 @@ pub async fn run_doctor(input: &DoctorInput) -> DoctorReport {
 // Sanitization helpers (Zero-PII boundary)
 // ---------------------------------------------------------------------------------------------
 
-/// Returns `scheme://host[:port]` with all userinfo, path, query, and fragment stripped.
-/// Never echoes raw malformed URLs, credentials, or control characters.
+/// Returns `scheme://host[:port]` ONLY for strict loopback hosts; for any non-loopback host,
+/// returns `scheme://<remote-host>` so personal domains/IPs never leak into shareable reports.
+/// Strips all userinfo, path, query, and fragment, and never echoes raw malformed URLs.
 #[must_use]
 pub fn sanitize_endpoint_label(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -390,15 +419,15 @@ pub fn sanitize_endpoint_label(raw: &str) -> String {
     {
         return "<invalid-url>".to_owned();
     }
+    let Some(host_parsed) = parsed.host() else {
+        return "<invalid-url>".to_owned();
+    };
+    if !is_strict_loopback_host(&host_parsed) {
+        return format!("{scheme}://<remote-host>");
+    }
     let Some(host) = parsed.host_str() else {
         return "<invalid-url>".to_owned();
     };
-    if host.is_empty()
-        || host.len() > 253
-        || !host.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
-    {
-        return "<redacted-host>".to_owned();
-    }
     match parsed.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
@@ -461,14 +490,79 @@ pub struct WindowsAclFinding {
     pub principals: Vec<&'static str>,
 }
 
-/// Evaluates `icacls` output without emitting any paths or usernames.
+/// Collects lowercase principal tokens identifying the current Windows user from process
+/// environment variables (`USERNAME`, `USERDOMAIN`, `COMPUTERNAME`). Never echoed into output.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn current_windows_user_tokens() -> Vec<String> {
+    let mut tokens = Vec::new();
+    let Some(username) = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return tokens;
+    };
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        let domain = domain.trim().to_ascii_lowercase();
+        if !domain.is_empty() {
+            tokens.push(format!("{domain}\\{username}"));
+        }
+    }
+    if let Ok(computer) = std::env::var("COMPUTERNAME") {
+        let computer = computer.trim().to_ascii_lowercase();
+        if !computer.is_empty() {
+            let pair = format!("{computer}\\{username}");
+            if !tokens.contains(&pair) {
+                tokens.push(pair);
+            }
+        }
+    }
+    tokens.push(username);
+    tokens
+}
+
+fn ends_with_principal_token(before_colon_lower: &str, token: &str) -> bool {
+    if !before_colon_lower.ends_with(token) {
+        return false;
+    }
+    let idx = before_colon_lower.len() - token.len();
+    idx == 0
+        || before_colon_lower
+            .as_bytes()
+            .get(idx - 1)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'*')
+}
+
+/// Evaluates `icacls` output using a fail-closed owner/system allowlist without emitting any
+/// paths, usernames, domains, or raw SIDs.
 ///
-/// Flags non-DENY ACEs for `Everyone`, `BUILTIN\Users`, and `Authenticated Users`.
+/// Allowed non-DENY principals:
+/// - `NT AUTHORITY\SYSTEM` (`S-1-5-18`)
+/// - `BUILTIN\Administrators` (`S-1-5-32-544`)
+/// - `CREATOR OWNER` (`S-1-3-0`)
+/// - `NT AUTHORITY\SELF` (`S-1-5-10`)
+/// - Current user (matched from `current_user_tokens`, never echoed)
+///
+/// Any other non-DENY ACE granting read/write permissions is flagged:
 /// - `Everyone` with any read/write/modify/full permission -> `Fail`
-/// - `BUILTIN\Users` or `Authenticated Users` with write/modify/full -> `Fail`
-/// - `BUILTIN\Users` or `Authenticated Users` with read-only -> `Warn` (or `Fail` on secret files)
+/// - `BUILTIN\Users`, `Authenticated Users`, or any other principal with write/modify/full (or any
+///   read on a secret file) -> `Fail`
+/// - `BUILTIN\Users`, `Authenticated Users`, or any other principal with read-only on non-secret
+///   targets -> `Warn`
 #[must_use]
 pub fn evaluate_icacls_output(stdout: &str, is_secret_file: bool) -> WindowsAclFinding {
+    let owner_tokens = current_windows_user_tokens();
+    evaluate_icacls_output_with_owner(stdout, is_secret_file, &owner_tokens)
+}
+
+/// Pure, deterministic variant of [`evaluate_icacls_output`] taking explicit lowercase current-user
+/// tokens (e.g. `["workstation\\alice", "alice"]`) for cross-platform unit testing.
+#[must_use]
+pub fn evaluate_icacls_output_with_owner(
+    stdout: &str,
+    is_secret_file: bool,
+    current_user_tokens: &[String],
+) -> WindowsAclFinding {
     let mut worst = DoctorStatus::Pass;
     let mut principals: BTreeSet<&'static str> = BTreeSet::new();
 
@@ -482,37 +576,13 @@ pub fn evaluate_icacls_output(stdout: &str, is_secret_file: bool) -> WindowsAclF
         if lower.starts_with("successfully processed") {
             continue;
         }
-        // Each ACE ends with `PRINCIPAL:(PERM)(PERM)...`. Extract the substring starting at the
-        // matched well-known principal token followed by `:` so the leading file path (which could
-        // contain arbitrary folder names) is never confused with a principal.
-        let matched = [
-            ("everyone:", "Everyone", true),
-            ("s-1-1-0:", "Everyone", true),
-            ("builtin\\users:", "BUILTIN\\Users", false),
-            ("s-1-5-32-545:", "BUILTIN\\Users", false),
-            (
-                "nt authority\\authenticated users:",
-                "Authenticated Users",
-                false,
-            ),
-            ("authenticated users:", "Authenticated Users", false),
-            ("s-1-5-11:", "Authenticated Users", false),
-        ]
-        .into_iter()
-        .find_map(|(needle, canonical, is_everyone)| {
-            let idx = lower.rfind(needle)?;
-            // Ensure the principal token starts at line start or right after whitespace/asterisk.
-            let prefix_ok = idx == 0
-                || lower
-                    .as_bytes()
-                    .get(idx - 1)
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'*');
-            prefix_ok.then(|| (canonical, is_everyone, &trimmed[idx + needle.len()..]))
-        });
-
-        let Some((canonical, is_everyone, perms_part)) = matched else {
+        // Each ACE has the shape `[<path> ]<PRINCIPAL>:(PERM)(PERM)...`.
+        // Splitting at `:(` avoids confusing a Windows drive prefix (`C:\...`) with the ACE colon.
+        let Some(colon_idx) = trimmed.find(":(") else {
             continue;
         };
+        let before_colon_lower = lower[..colon_idx].trim_end();
+        let perms_part = &trimmed[colon_idx + 1..];
 
         let tokens = parse_icacls_perm_tokens(perms_part);
         if tokens.is_empty() || tokens.iter().any(|t| t == "DENY" || t == "N") {
@@ -521,7 +591,8 @@ pub fn evaluate_icacls_output(stdout: &str, is_secret_file: bool) -> WindowsAclF
         let has_write_or_full = tokens.iter().any(|t| {
             matches!(
                 t.as_str(),
-                "F" | "M" | "W" | "D" | "WD" | "AD" | "WA" | "WEA" | "GW" | "GA" | "WDAC" | "WO"
+                "F" | "M" | "W" | "D" | "DC" | "WD" | "AD" | "WA" | "WEA" | "GW" | "GA" | "WDAC"
+                    | "WO"
             )
         });
         let has_read = tokens
@@ -531,6 +602,51 @@ pub fn evaluate_icacls_output(stdout: &str, is_secret_file: bool) -> WindowsAclF
         if !has_write_or_full && !has_read {
             continue;
         }
+
+        // Check known broad principals first (explicit canonical label, zero PII).
+        let broad_match = [
+            ("everyone", "Everyone", true),
+            ("s-1-1-0", "Everyone", true),
+            ("builtin\\users", "BUILTIN\\Users", false),
+            ("s-1-5-32-545", "BUILTIN\\Users", false),
+            ("nt authority\\authenticated users", "Authenticated Users", false),
+            ("authenticated users", "Authenticated Users", false),
+            ("s-1-5-11", "Authenticated Users", false),
+        ]
+        .into_iter()
+        .find_map(|(needle, canonical, is_everyone)| {
+            ends_with_principal_token(before_colon_lower, needle).then_some((canonical, is_everyone))
+        });
+
+        let (canonical, is_everyone) = if let Some(matched) = broad_match {
+            matched
+        } else {
+            // Allowlist check: SYSTEM, Administrators, CREATOR OWNER, SELF, or the current user.
+            let is_allowed_builtin = [
+                "nt authority\\system",
+                "system",
+                "s-1-5-18",
+                "builtin\\administrators",
+                "administrators",
+                "s-1-5-32-544",
+                "creator owner",
+                "s-1-3-0",
+                "nt authority\\self",
+                "s-1-5-10",
+            ]
+            .into_iter()
+            .any(|allowed| ends_with_principal_token(before_colon_lower, allowed));
+
+            let is_current_user = current_user_tokens.iter().any(|tok| {
+                let tok_lower = tok.trim().to_ascii_lowercase();
+                !tok_lower.is_empty() && ends_with_principal_token(before_colon_lower, &tok_lower)
+            });
+
+            if is_allowed_builtin || is_current_user {
+                continue;
+            }
+            ("other principal(s)", false)
+        };
 
         principals.insert(canonical);
         let entry_status = if is_everyone || has_write_or_full || is_secret_file {
@@ -615,9 +731,23 @@ fn inspect_target_acl(target: &AclTarget<'_>) -> (DoctorStatus, Option<String>) 
 }
 
 #[cfg(windows)]
+fn resolve_icacls_path() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("System32").join("icacls.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("icacls.exe")
+}
+
+#[cfg(windows)]
 fn inspect_target_acl(target: &AclTarget<'_>) -> (DoctorStatus, Option<String>) {
-    // Invoke `icacls` directly without a shell and without unsafe code.
-    let output = std::process::Command::new("icacls").arg(target.path).output();
+    // Invoke `%SystemRoot%\System32\icacls.exe` directly without a shell and without unsafe code.
+    let icacls_bin = resolve_icacls_path();
+    let output = std::process::Command::new(icacls_bin)
+        .arg(target.path)
+        .output();
     let Ok(output) = output else {
         return (
             DoctorStatus::Warn,

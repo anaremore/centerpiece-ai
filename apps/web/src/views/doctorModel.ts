@@ -38,6 +38,9 @@ export interface DoctorBadge {
 export const REMOTE_DIAGNOSTICS_NOTE =
   "Security self-audit runs on this computer only and is unavailable over a remote session.";
 
+export const UNAVAILABLE_DIAGNOSTICS_NOTE =
+  "Security diagnostics endpoint is unavailable on this daemon. Update or restart the local daemon.";
+
 /** Diagnostics run only on loopback; paired E2EE devices never call `/diagnostics/doctor`. */
 export function canRunPrivacyDiagnostics(isRemote: boolean): boolean {
   return !isRemote;
@@ -88,8 +91,11 @@ export function showRemediation(check: DoctorCheck): boolean {
 export function doctorErrorMessage(err: unknown): string {
   if (err && typeof err === "object") {
     const status = (err as { status?: unknown }).status;
-    if (status === 403 || status === 404) {
+    if (status === 403) {
       return REMOTE_DIAGNOSTICS_NOTE;
+    }
+    if (status === 404) {
+      return UNAVAILABLE_DIAGNOSTICS_NOTE;
     }
     const msg = (err as { message?: unknown }).message;
     if (typeof msg === "string" && msg.trim().length > 0) {

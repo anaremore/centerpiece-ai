@@ -12,6 +12,7 @@ import {
   INITIAL_DOCTOR_STATE,
   overallBadge,
   REMOTE_DIAGNOSTICS_NOTE,
+  UNAVAILABLE_DIAGNOSTICS_NOTE,
   showRemediation,
 } from "./doctorModel.ts";
 
@@ -105,9 +106,12 @@ describe("fetchDoctorState and API error handling (Issue #106)", () => {
     assert.deepEqual(next.report, report);
   });
 
-  it("maps 403/404 API errors to the local-only notice and preserves prior report on re-run error", async () => {
+  it("maps 403/404 API errors distinctly and preserves prior report on re-run error", async () => {
     assert.equal(doctorErrorMessage({ status: 403, message: "Forbidden" }), REMOTE_DIAGNOSTICS_NOTE);
-    assert.equal(doctorErrorMessage({ status: 404, message: "Not found" }), REMOTE_DIAGNOSTICS_NOTE);
+    assert.equal(
+      doctorErrorMessage({ status: 404, message: "Not found" }),
+      UNAVAILABLE_DIAGNOSTICS_NOTE,
+    );
     assert.equal(doctorErrorMessage(new Error("Daemon offline")), "Daemon offline");
     assert.equal(doctorErrorMessage(null), "Could not run security self-audit.");
 

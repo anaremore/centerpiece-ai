@@ -22,10 +22,10 @@ use crate::{
     auth::RemoteDevice,
     diagnostics::{
         check_mcp_posture, check_ollama_isolation, check_privacy_mode, check_transport_security,
-        check_vault_acl, check_vault_encryption, evaluate_icacls_output, evaluate_unix_mode,
-        run_doctor, sanitize_endpoint_label, AclAuditInput, DoctorContext, DoctorInput,
-        DoctorReport, DoctorStatus, McpServerAuditInput, OllamaAuditInput, PrivacyAuditInput,
-        TransportAuditInput, VaultEncryptionState, OLLAMA_PROBE_TIMEOUT,
+        check_vault_acl, check_vault_encryption, evaluate_icacls_output_with_owner,
+        evaluate_unix_mode, run_doctor, sanitize_endpoint_label, AclAuditInput, DoctorContext,
+        DoctorInput, DoctorReport, DoctorStatus, McpServerAuditInput, OllamaAuditInput,
+        PrivacyAuditInput, TransportAuditInput, VaultEncryptionState, OLLAMA_PROBE_TIMEOUT,
     },
     AccessPolicy, AppState, DeviceService, PairingConfig,
 };
@@ -70,38 +70,42 @@ fn unix_mode_evaluator_classifies_owner_group_and_world_bits() {
 }
 
 #[test]
-fn windows_icacls_evaluator_detects_broad_principals_without_leaking_paths() {
+fn windows_icacls_evaluator_detects_broad_and_foreign_principals_without_leaking_paths() {
+    let owner = vec![
+        "desktop\\alice-secret-99".to_owned(),
+        "alice-secret-99".to_owned(),
+    ];
     let clean = r#"C:\Users\alice-secret-99\AppData\vault.db NT AUTHORITY\SYSTEM:(I)(F)
                                                    BUILTIN\Administrators:(I)(F)
                                                    DESKTOP\alice-secret-99:(I)(F)
 
 Successfully processed 1 files; Failed processing 0 files
 "#;
-    let res = evaluate_icacls_output(clean, true);
+    let res = evaluate_icacls_output_with_owner(clean, true, &owner);
     assert_eq!(res.status, DoctorStatus::Pass);
     assert!(res.principals.is_empty());
 
     let everyone_read = r#"C:\Users\alice-secret-99\vault.db Everyone:(R)
                                                       DESKTOP\alice-secret-99:(F)
 "#;
-    let res = evaluate_icacls_output(everyone_read, false);
+    let res = evaluate_icacls_output_with_owner(everyone_read, false, &owner);
     assert_eq!(res.status, DoctorStatus::Fail);
     assert_eq!(res.principals, vec!["Everyone"]);
 
     let users_read_dir = r#"C:\Users\alice-secret-99\data BUILTIN\Users:(I)(RX)
                                                    DESKTOP\alice-secret-99:(F)
 "#;
-    let res_dir = evaluate_icacls_output(users_read_dir, false);
+    let res_dir = evaluate_icacls_output_with_owner(users_read_dir, false, &owner);
     assert_eq!(res_dir.status, DoctorStatus::Warn);
     assert_eq!(res_dir.principals, vec!["BUILTIN\\Users"]);
 
     // On a secret file (`vault.db` / `master.key`), BUILTIN\Users read escalates to Fail.
-    let res_secret = evaluate_icacls_output(users_read_dir, true);
+    let res_secret = evaluate_icacls_output_with_owner(users_read_dir, true, &owner);
     assert_eq!(res_secret.status, DoctorStatus::Fail);
 
     let auth_users_write = r#"C:\Users\alice-secret-99\data NT AUTHORITY\Authenticated Users:(M)
 "#;
-    let res_write = evaluate_icacls_output(auth_users_write, false);
+    let res_write = evaluate_icacls_output_with_owner(auth_users_write, false, &owner);
     assert_eq!(res_write.status, DoctorStatus::Fail);
     assert_eq!(res_write.principals, vec!["Authenticated Users"]);
 
@@ -109,8 +113,55 @@ Successfully processed 1 files; Failed processing 0 files
     let deny_everyone = r#"C:\Users\alice-secret-99\vault.db Everyone:(DENY)(F)
                                                       DESKTOP\alice-secret-99:(F)
 "#;
-    let res_deny = evaluate_icacls_output(deny_everyone, true);
+    let res_deny = evaluate_icacls_output_with_owner(deny_everyone, true, &owner);
     assert_eq!(res_deny.status, DoctorStatus::Pass);
+
+    // B1 regression: foreign local group or bare S-1-5-21-* SID with Modify/Write MUST Fail,
+    // and read-only foreign group on a non-secret dir MUST Warn — never leaking principal names.
+    let foreign_modify = r#"C:\Users\alice-secret-99\data NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                                                   DESKTOP\alice-secret-99:(I)(OI)(CI)(F)
+                                                   BLACK\CodexSandboxUsers:(I)(OI)(CI)(M)
+                                                   S-1-5-21-111111-222222-333333-1001:(I)(OI)(CI)(M)
+"#;
+    let res_foreign_mod = evaluate_icacls_output_with_owner(foreign_modify, false, &owner);
+    assert_eq!(res_foreign_mod.status, DoctorStatus::Fail);
+    assert_eq!(res_foreign_mod.principals, vec!["other principal(s)"]);
+
+    let foreign_read = r#"C:\Users\alice-secret-99\data NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                                                 DESKTOP\alice-secret-99:(I)(OI)(CI)(F)
+                                                 BLACK\CodexSandboxUsers:(I)(OI)(CI)(RX)
+"#;
+    let res_foreign_rx = evaluate_icacls_output_with_owner(foreign_read, false, &owner);
+    assert_eq!(res_foreign_rx.status, DoctorStatus::Warn);
+    assert_eq!(res_foreign_rx.principals, vec!["other principal(s)"]);
+    assert_eq!(
+        evaluate_icacls_output_with_owner(foreign_read, true, &owner).status,
+        DoctorStatus::Fail
+    );
+}
+
+#[test]
+fn sanitize_endpoint_label_redacts_remote_hostnames_and_keeps_loopback() {
+    assert_eq!(
+        sanitize_endpoint_label("http://127.0.0.1:11434/api/tags?secret=1"),
+        "http://127.0.0.1:11434"
+    );
+    assert_eq!(
+        sanitize_endpoint_label("http://localhost:8420/path"),
+        "http://localhost:8420"
+    );
+    assert_eq!(
+        sanitize_endpoint_label("wss://jdoe-home.duckdns.org/r?t=1"),
+        "wss://<remote-host>"
+    );
+    assert_eq!(
+        sanitize_endpoint_label("https://user:pass@private.corp.example:8443/mcp"),
+        "https://<remote-host>"
+    );
+    assert_eq!(
+        sanitize_endpoint_label("http://192.168.1.50:11434"),
+        "http://<remote-host>"
+    );
 }
 
 #[test]
@@ -553,7 +604,7 @@ fn privacy_mode_detects_strict_hybrid_and_misconfigurations() {
 fn sanitize_endpoint_strips_userinfo_path_query_and_fragment() {
     assert_eq!(
         sanitize_endpoint_label("wss://user:pass@relay.example.com:8443/room/abc?tok=1#frag"),
-        "wss://relay.example.com:8443"
+        "wss://<remote-host>"
     );
     assert_eq!(
         sanitize_endpoint_label("http://127.0.0.1:11434/api/tags"),
