@@ -8,7 +8,8 @@ use core_types::lifecycle::{
 };
 use core_types::{
     ApprovalStatus, AuditEvent, CalendarEventRecord, ChatMessage, ChatThread, DevicePlatform,
-    DeviceRole, DomainTag, EmailRecord, HealthMetric, JobRun, LedgerTransaction, MemoryEntry,
+    DeviceRole, DomainTag, EmailRecord, HealthMetric, InsightResolutionReason, JobRun,
+    LedgerTransaction, MemoryEntry,
     PairedDevice, PendingApproval, ProactiveInsight, ProfileProposal, ProfileRevision,
     ProposalDecision, ProposalDraft, RawCapture, ScheduledJob, TaskItem, TaskStatus, TrustTaint,
     TrustedProposalSource, UserGoal, UserProfile,
@@ -383,8 +384,8 @@ pub struct InsightFilter {
     pub unacknowledged_only: bool,
     pub since: Option<DateTime<Utc>>,
     pub limit: Option<usize>,
-    /// Issue #69: only insights not snoozed at this time (`snoozed_until` unset or `<=` it), so a
-    /// snoozed insight comes back on its own once its snooze ends.
+    /// Issue #69 & #104: only insights active at this time — not snoozed (`snoozed_until` unset
+    /// or `<=` it) and not expired (`expires_at` unset or `>` it).
     pub active_at: Option<DateTime<Utc>>,
 }
 
@@ -789,21 +790,69 @@ pub trait LedgerStore: Send + Sync {
 pub trait InsightStore: Send + Sync {
     async fn insert_insight(&self, insight: &ProactiveInsight) -> StoreResult<()>;
     async fn list_insights(&self, filter: &InsightFilter) -> StoreResult<Vec<ProactiveInsight>>;
+    /// Issue #104 (`ADR-066`): active Pulse insights at `now` (unacknowledged, not snoozed, and
+    /// excluding rows where `expires_at IS NOT NULL AND expires_at <= now`).
+    async fn list_active_insights(
+        &self,
+        now: DateTime<Utc>,
+        limit: Option<usize>,
+    ) -> StoreResult<Vec<ProactiveInsight>> {
+        self.list_insights(&InsightFilter {
+            unacknowledged_only: true,
+            active_at: Some(now),
+            limit,
+            ..InsightFilter::default()
+        })
+        .await
+    }
     async fn acknowledge_insight(&self, id: Uuid) -> StoreResult<bool>;
-    /// Atomically acknowledges an insight if it exists.
+    /// Atomically acknowledges an insight if it exists (recording `resolution_reason = 'dismissed'`).
     ///
     /// Returns `Ok(None)` when no insight with `id` exists, `Ok(Some(true))` when it transitioned
     /// from unacknowledged to acknowledged, and `Ok(Some(false))` when it was already acknowledged.
     async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>>;
+    /// Issue #104 (`ADR-066`): resolves an active insight with an explicit `reason`.
+    /// Returns `true` if the row transitioned from active to resolved, `false` if absent or
+    /// already resolved.
+    async fn resolve_insight(
+        &self,
+        id: Uuid,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<bool>;
+    /// Issue #104 (`ADR-066`): resolves all active insights whose `expires_at <= now` with
+    /// `InsightResolutionReason::Expired`. Returns the number of rows expired.
+    async fn expire_stale_insights(&self, now: DateTime<Utc>) -> StoreResult<usize>;
+    /// Issue #104 (`ADR-066`): resolves all active insights linked to `task_id` with `reason`.
+    /// Returns the number of rows resolved.
+    async fn resolve_insights_by_task(
+        &self,
+        task_id: Uuid,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize>;
+    /// Issue #104 (`ADR-066`): resolves all active insights whose `fingerprint` equals
+    /// `fingerprint` exactly, with `reason`. Returns the number of rows resolved.
+    async fn resolve_insights_by_fingerprint(
+        &self,
+        fingerprint: &str,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize>;
+    /// Issue #104 (`ADR-066`): resolves all active insights whose `fingerprint` starts with
+    /// `prefix` (escaping LIKE wildcards `%`/`_`/`\` and enforcing case-sensitive prefix match),
+    /// with `reason`. Returns `Ok(0)` for an empty prefix.
+    async fn resolve_insights_by_dedup_prefix(
+        &self,
+        prefix: &str,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize>;
     /// Issue #72: the fingerprint (`<rule id>:<…>`, plaintext metadata) of an insight, without
     /// decrypting its text. `Ok(None)` when no insight with `id` exists.
     async fn insight_fingerprint(&self, id: Uuid) -> StoreResult<Option<String>>;
     /// Issue #69: hides an insight from `InsightFilter::active_at` listings until `until`.
     /// Returns `false` when no insight with `id` exists.
     async fn snooze_insight(&self, id: Uuid, until: DateTime<Utc>) -> StoreResult<bool>;
-    /// Issue #69: acknowledges an insight and, in the same transaction, marks its linked task (if
-    /// any, and still open or in progress) done at `now`. `Ok(None)` when no insight with `id`
-    /// exists.
+    /// Issue #69 & #104: acknowledges an insight (`resolution_reason = 'done'`) and, in the same
+    /// transaction, marks its linked task (if any, and still open or in progress) done at `now`.
+    /// `Ok(None)` when no insight with `id` exists.
     async fn complete_insight(
         &self,
         id: Uuid,

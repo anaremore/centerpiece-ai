@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use core_types::{InsightSeverity, ProactiveInsight, TaskStatus};
+use core_types::{InsightResolutionReason, InsightSeverity, ProactiveInsight, TaskStatus};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
@@ -11,6 +11,22 @@ use crate::error::{StoreError, StoreResult};
 use crate::traits::{InsightCompletion, InsightFilter, InsightStore};
 
 use super::{fmt_ts, limit_to_i64, parse_domain, parse_ts, parse_trust, parse_uuid, SqliteStore};
+
+/// Escapes SQLite `LIKE` wildcards (`\`, `%`, `_`) and appends a trailing `%` for prefix matching.
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
 
 #[async_trait]
 impl InsightStore for SqliteStore {
@@ -36,8 +52,8 @@ impl InsightStore for SqliteStore {
             )?;
             conn.execute(
                 "INSERT INTO proactive_insights
-                    (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id, expires_at, resolution_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id_str,
                     insight.fingerprint,
@@ -51,6 +67,8 @@ impl InsightStore for SqliteStore {
                     fmt_ts(insight.created_at),
                     insight.snoozed_until.map(fmt_ts),
                     insight.task_id.map(|task| task.to_string()),
+                    insight.expires_at.map(fmt_ts),
+                    insight.resolution_reason.map(|reason| reason.as_str()),
                 ],
             )?;
             Ok(())
@@ -62,7 +80,7 @@ impl InsightStore for SqliteStore {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
-                "SELECT id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id
+                "SELECT id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id, expires_at, resolution_reason
                  FROM proactive_insights",
             );
             let mut clauses: Vec<&str> = Vec::new();
@@ -81,8 +99,11 @@ impl InsightStore for SqliteStore {
             }
             if let Some(active_at) = filter.active_at {
                 // `fmt_ts` is fixed-width UTC, so the text comparison is a time comparison.
+                let now_str = fmt_ts(active_at);
                 clauses.push("(snoozed_until IS NULL OR snoozed_until <= ?)");
-                p.push(Value::Text(fmt_ts(active_at)));
+                p.push(Value::Text(now_str.clone()));
+                clauses.push("(expires_at IS NULL OR expires_at > ?)");
+                p.push(Value::Text(now_str));
             }
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
@@ -110,6 +131,8 @@ impl InsightStore for SqliteStore {
                 let created_at_str: String = row.get(9)?;
                 let snoozed_until: Option<String> = row.get(10)?;
                 let task_id: Option<String> = row.get(11)?;
+                let expires_at: Option<String> = row.get(12)?;
+                let resolution_reason: Option<String> = row.get(13)?;
 
                 let title = cipher.decrypt_str(
                     &format!("proactive_insights:title:{id_str}:{domain_str}:{trust_str}"),
@@ -133,6 +156,12 @@ impl InsightStore for SqliteStore {
                     created_at: parse_ts(&created_at_str)?,
                     snoozed_until: snoozed_until.as_deref().map(parse_ts).transpose()?,
                     task_id: task_id.as_deref().map(parse_uuid).transpose()?,
+                    expires_at: expires_at.as_deref().map(parse_ts).transpose()?,
+                    resolution_reason: resolution_reason
+                        .as_deref()
+                        .map(InsightResolutionReason::from_str)
+                        .transpose()
+                        .map_err(|err| StoreError::InvalidData(err.to_string()))?,
                 });
             }
             Ok(out)
@@ -141,21 +170,16 @@ impl InsightStore for SqliteStore {
     }
 
     async fn acknowledge_insight(&self, id: Uuid) -> StoreResult<bool> {
-        self.with_writer(move |conn, _| {
-            let changed = conn.execute(
-                "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",
-                params![id.to_string()],
-            )?;
-            Ok(changed > 0)
-        })
-        .await
+        self.resolve_insight(id, InsightResolutionReason::Dismissed).await
     }
 
     async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>> {
         self.with_writer(move |conn, _| {
             let changed = conn.execute(
-                "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",
-                params![id.to_string()],
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE id = ?2 AND acknowledged = 0",
+                params![InsightResolutionReason::Dismissed.as_str(), id.to_string()],
             )?;
             if changed > 0 {
                 return Ok(Some(true));
@@ -169,6 +193,98 @@ impl InsightStore for SqliteStore {
                 .optional()?
                 .is_some();
             Ok(if exists { Some(false) } else { None })
+        })
+        .await
+    }
+
+    async fn resolve_insight(
+        &self,
+        id: Uuid,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE id = ?2 AND acknowledged = 0",
+                params![reason.as_str(), id.to_string()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn expire_stale_insights(&self, now: DateTime<Utc>) -> StoreResult<usize> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE acknowledged = 0 AND expires_at IS NOT NULL AND expires_at <= ?2",
+                params![InsightResolutionReason::Expired.as_str(), fmt_ts(now)],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    async fn resolve_insights_by_task(
+        &self,
+        task_id: Uuid,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE acknowledged = 0 AND task_id = ?2",
+                params![reason.as_str(), task_id.to_string()],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    async fn resolve_insights_by_fingerprint(
+        &self,
+        fingerprint: &str,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize> {
+        if fingerprint.is_empty() {
+            return Ok(0);
+        }
+        let fingerprint = fingerprint.to_owned();
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE acknowledged = 0 AND fingerprint = ?2",
+                params![reason.as_str(), &fingerprint],
+            )?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    async fn resolve_insights_by_dedup_prefix(
+        &self,
+        prefix: &str,
+        reason: InsightResolutionReason,
+    ) -> StoreResult<usize> {
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let prefix = prefix.to_owned();
+        let like_pattern = escape_like_prefix(&prefix);
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights
+                 SET acknowledged = 1, resolution_reason = ?1
+                 WHERE acknowledged = 0
+                   AND fingerprint LIKE ?2 ESCAPE '\\'
+                   AND substr(fingerprint, 1, length(?3)) = ?3",
+                params![reason.as_str(), &like_pattern, &prefix],
+            )?;
+            Ok(changed)
         })
         .await
     }
@@ -217,8 +333,8 @@ impl InsightStore for SqliteStore {
             let task_id = task_id.as_deref().map(parse_uuid).transpose()?;
             if acknowledged == 0 {
                 tx.execute(
-                    "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1",
-                    params![id.to_string()],
+                    "UPDATE proactive_insights SET acknowledged = 1, resolution_reason = ?1 WHERE id = ?2",
+                    params![InsightResolutionReason::Done.as_str(), id.to_string()],
                 )?;
             }
             // Only the status changes: it is not part of any sealed column's AAD.

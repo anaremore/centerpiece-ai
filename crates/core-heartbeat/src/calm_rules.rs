@@ -163,6 +163,7 @@ impl HeartbeatRule for BusyDayShortNightRule {
             severity: InsightSeverity::Info,
             cooldown_override: None,
             task_id: None,
+            expires_at: Some(ctx.now + Duration::hours(18)),
         }])
     }
 }
@@ -377,6 +378,7 @@ impl HeartbeatRule for RecurringChargeChangedRule {
                 severity: InsightSeverity::Info,
                 cooldown_override: None,
                 task_id: None,
+                expires_at: None,
             });
         }
         Ok(candidates)
@@ -478,6 +480,20 @@ impl MeetingPrepRule {
         let digest = Sha256::digest(format!("{event_key}\0{}", start.to_rfc3339()).as_bytes());
         let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
         format!("meeting_prep:{hex}")
+    }
+
+    /// Issue #104 (`ADR-066`): the namespaced `ProactiveInsight::fingerprint`
+    /// (`builtin.meeting_prep:meeting_prep:<hex>`) for a Google Calendar occurrence
+    /// `(calendar_id, event_id, start)`. Used to auto-resolve a stale pre-reschedule meeting prep
+    /// card after `calendar__update_event` executes, without storing plaintext event IDs or titles.
+    #[must_use]
+    pub fn namespaced_fingerprint_for_google_event(
+        calendar_id: &str,
+        event_id: &str,
+        start: DateTime<Utc>,
+    ) -> String {
+        let key = format!("g:{calendar_id}:{event_id}");
+        format!("{MEETING_PREP_RULE_ID}:{}", Self::fingerprint(&key, start))
     }
 }
 
@@ -605,6 +621,10 @@ impl HeartbeatRule for MeetingPrepRule {
             }
             let found = found.join(" and ");
             let at = ctx.zone.time_of(start).format("%H:%M");
+            let expires_at = event
+                .end_utc
+                .filter(|&end| end > start)
+                .unwrap_or_else(|| start + Duration::minutes(60));
             candidates.push(RuleCandidate {
                 fingerprint: Self::fingerprint(&event.key, start),
                 title: format!("Meeting prep for {at}: {found}"),
@@ -624,6 +644,7 @@ impl HeartbeatRule for MeetingPrepRule {
                 severity: InsightSeverity::Info,
                 cooldown_override: None,
                 task_id: None,
+                expires_at: Some(expires_at),
             });
         }
         Ok(candidates)
@@ -795,6 +816,7 @@ impl HeartbeatRule for WeeklyStaleTasksRule {
                 ([only], true) => Some(only.id),
                 _ => None,
             },
+            expires_at: Some(ctx.now + Duration::days(7)),
         }])
     }
 }

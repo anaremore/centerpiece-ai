@@ -39,9 +39,11 @@ use core_mcp::{
 };
 use core_router::{sanitize_context_data, ToolDefinition};
 use core_store::{
-    CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore, SqliteStore,
+    CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore, InsightStore, SqliteStore,
 };
-use core_types::{CalendarEventStatus, DomainTag, TaintedContext, TrustTaint};
+use core_types::{
+    CalendarEventStatus, DomainTag, InsightResolutionReason, TaintedContext, TrustTaint,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -1759,6 +1761,23 @@ impl CalendarQueryTools {
         // Immediate local encrypted store write-back so follow-up calendar queries see the update.
         if let Err(err) = self.store.upsert_calendar_events(std::slice::from_ref(&record)).await {
             tracing::warn!(error = %err, "failed to write updated calendar event back to local store");
+        }
+        // Issue #104 (`ADR-066`): if this event had an active pre-update MeetingPrep insight,
+        // resolve it cleanly with `ApprovalExecuted` (0 LLM tokens, never trips #72 fatigue).
+        let prep_fp = core_heartbeat::MeetingPrepRule::namespaced_fingerprint_for_google_event(
+            &existing.calendar_id,
+            &existing.external_id,
+            existing.starts_at,
+        );
+        if let Err(err) = self
+            .store
+            .resolve_insights_by_fingerprint(&prep_fp, InsightResolutionReason::ApprovalExecuted)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                "could not resolve stale meeting prep insight after calendar__update_event"
+            );
         }
         let title = sanitize_field(&record.title, MAX_FIELD_CHARS);
         Ok((

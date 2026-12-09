@@ -91,6 +91,8 @@ fn insight(task_id: Option<Uuid>) -> ProactiveInsight {
         created_at: Utc::now(),
         snoozed_until: None,
         task_id,
+        expires_at: None,
+        resolution_reason: None,
     }
 }
 
@@ -246,4 +248,167 @@ async fn mark_done_without_a_linked_task_only_acknowledges() {
     let (status, _) =
         call(&state, Caller::Local, Method::POST, &format!("/api/v1/insights/{}/done", Uuid::new_v4()), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Issue #104 (`ADR-066`): completing, cancelling, or deleting a task via REST auto-resolves its
+/// linked active Pulse insights with `Done` (without touching unrelated tasks' insights),
+/// `POST /insights/:id/done` sets `Done`, `POST /insights/:id/acknowledge` sets `Dismissed`, and
+/// `GET /pulse` hides expired insights immediately.
+#[tokio::test]
+async fn rest_task_resolution_and_pulse_expiry_lifecycles() {
+    use core_store::InsightFilter;
+    use core_types::InsightResolutionReason;
+
+    let state = state().await;
+    let t_done = task();
+    let t_cancel = task();
+    let t_delete = task();
+    let t_keep = task();
+    for t in [&t_done, &t_cancel, &t_delete, &t_keep] {
+        state.store.upsert_task(t).await.expect("task");
+    }
+
+    let i_done = insight(Some(t_done.id));
+    let i_cancel = insight(Some(t_cancel.id));
+    let i_delete = insight(Some(t_delete.id));
+    let i_keep = insight(Some(t_keep.id));
+    let mut i_expired = insight(None);
+    i_expired.expires_at = Some(Utc::now() - Duration::seconds(5));
+    let i_dismiss = insight(None);
+    let i_mark_done = insight(None);
+    for item in [
+        &i_done,
+        &i_cancel,
+        &i_delete,
+        &i_keep,
+        &i_expired,
+        &i_dismiss,
+        &i_mark_done,
+    ] {
+        state.store.insert_insight(item).await.expect("insert");
+    }
+
+    // Expired insight is hidden from `GET /pulse` immediately.
+    let initial_pulse = pulse_ids(&state, Caller::Local).await;
+    assert!(
+        !initial_pulse.contains(&i_expired.id.to_string()),
+        "expired insight must not appear in Pulse: {initial_pulse:?}"
+    );
+    assert!(initial_pulse.contains(&i_done.id.to_string()));
+
+    // `PATCH /tasks/:id` -> done resolves `i_done`.
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::PATCH,
+        &format!("/api/v1/tasks/{}", t_done.id),
+        Some(json!({ "status": "done" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // `PATCH /tasks/:id` -> cancelled resolves `i_cancel`.
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::PATCH,
+        &format!("/api/v1/tasks/{}", t_cancel.id),
+        Some(json!({ "status": "cancelled" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // `DELETE /tasks/:id` resolves `i_delete`.
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::DELETE,
+        &format!("/api/v1/tasks/{}", t_delete.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Explicit dismiss -> `Dismissed`, Mark done -> `Done`.
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::POST,
+        &format!("/api/v1/insights/{}/acknowledge", i_dismiss.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::POST,
+        &format!("/api/v1/insights/{}/done", i_mark_done.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Only `i_keep` remains active in Pulse.
+    assert_eq!(pulse_ids(&state, Caller::Local).await, vec![i_keep.id.to_string()]);
+
+    let all = state
+        .store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("list all");
+    let reason_of = |id: Uuid| all.iter().find(|i| i.id == id).expect("row").resolution_reason;
+    assert_eq!(reason_of(i_done.id), Some(InsightResolutionReason::Done));
+    assert_eq!(reason_of(i_cancel.id), Some(InsightResolutionReason::Done));
+    assert_eq!(reason_of(i_delete.id), Some(InsightResolutionReason::Done));
+    assert_eq!(reason_of(i_mark_done.id), Some(InsightResolutionReason::Done));
+    assert_eq!(reason_of(i_dismiss.id), Some(InsightResolutionReason::Dismissed));
+    assert_eq!(reason_of(i_keep.id), None);
+}
+
+/// Issue #104 (`ADR-066`): scheduled `MorningBriefing` announcements expire after 24h and
+/// `WeeklyReview` announcements expire after 7d.
+#[tokio::test]
+async fn briefing_announcements_set_expected_expires_at() {
+    use core_types::{JobAction, JobStatus, MisfirePolicy, ScheduledJob, TriggerSpec};
+
+    let state = state().await;
+    let now = Utc::now();
+    let job = |action: JobAction| ScheduledJob {
+        id: Uuid::new_v4(),
+        name: "Briefing".to_owned(),
+        trigger: TriggerSpec::Interval { every_secs: 3600 },
+        action,
+        misfire_policy: MisfirePolicy::CoalesceOnce,
+        allow_cloud: false,
+        mutating_actions_require_approval: true,
+        status: JobStatus::default(),
+        created_at: now,
+        updated_at: now,
+        created_trust: TrustTaint::TrustedUser,
+        origin_domains: std::collections::BTreeSet::new(),
+        origin_local_only: false,
+    };
+
+    let morning = crate::jobs::announce_briefing(
+        state.store.as_ref(),
+        None,
+        &job(JobAction::MorningBriefing),
+        now,
+    )
+    .await
+    .expect("morning")
+    .expect("emitted");
+    assert_eq!(morning.expires_at, Some(now + Duration::hours(24)));
+
+    let weekly = crate::jobs::announce_briefing(
+        state.store.as_ref(),
+        None,
+        &job(JobAction::WeeklyReview),
+        now,
+    )
+    .await
+    .expect("weekly")
+    .expect("emitted");
+    assert_eq!(weekly.expires_at, Some(now + Duration::days(7)));
 }

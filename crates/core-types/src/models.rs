@@ -620,6 +620,71 @@ impl FromStr for InsightSeverity {
     }
 }
 
+/// Why a [`ProactiveInsight`] was resolved/acknowledged (Issue #104, ADR-066).
+///
+/// Only [`Self::Dismissed`] feeds the Issue #72 notification fatigue guard. Time-based expiry
+/// (`Expired`) and deterministic auto-resolution (`Done`, `ResolvedInChat`, `OauthHealed`,
+/// `ApprovalExecuted`) never increment or trip the dismissal streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsightResolutionReason {
+    /// Explicit user dismissal in Pulse (`POST /insights/:id/acknowledge`).
+    Dismissed,
+    /// User tapped "Mark done" (`POST /insights/:id/done`) or completed/deleted the task via REST.
+    Done,
+    /// Automatically resolved after passing [`ProactiveInsight::expires_at`].
+    Expired,
+    /// Automatically resolved because the user handled the underlying item in chat (e.g.
+    /// `personal__update_task`).
+    ResolvedInChat,
+    /// Automatically resolved because Google or Spotify OAuth was re-authorized back to `Active`.
+    OauthHealed,
+    /// Automatically resolved because a Move #2 approval action executed (e.g. rescheduling a
+    /// meeting via `calendar__update_event`).
+    ApprovalExecuted,
+}
+
+impl InsightResolutionReason {
+    /// Canonical SQLite / wire string.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dismissed => "dismissed",
+            Self::Done => "done",
+            Self::Expired => "expired",
+            Self::ResolvedInChat => "resolved_in_chat",
+            Self::OauthHealed => "oauth_healed",
+            Self::ApprovalExecuted => "approval_executed",
+        }
+    }
+}
+
+impl fmt::Display for InsightResolutionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown insight resolution reason: {0}")]
+pub struct ParseInsightResolutionReasonError(pub String);
+
+impl FromStr for InsightResolutionReason {
+    type Err = ParseInsightResolutionReasonError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "dismissed" => Ok(Self::Dismissed),
+            "done" => Ok(Self::Done),
+            "expired" => Ok(Self::Expired),
+            "resolved_in_chat" => Ok(Self::ResolvedInChat),
+            "oauth_healed" => Ok(Self::OauthHealed),
+            "approval_executed" => Ok(Self::ApprovalExecuted),
+            other => Err(ParseInsightResolutionReasonError(other.to_owned())),
+        }
+    }
+}
+
 /// Proactive insight emitted by the deterministic heartbeat engine.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProactiveInsight {
@@ -642,6 +707,14 @@ pub struct ProactiveInsight {
     /// `POST /insights/:id/done` completes along with the insight. `None` for every other insight.
     #[serde(default)]
     pub task_id: Option<Uuid>,
+    /// Issue #104 (`ADR-066`): when this time-bound insight expires and leaves Pulse automatically.
+    /// `None` for event-driven or user-resolved insights.
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Issue #104 (`ADR-066`): why this insight was resolved/acknowledged (`None` while active or
+    /// for pre-V21 acknowledged rows). Only `Dismissed` feeds the `#72` fatigue guard.
+    #[serde(default)]
+    pub resolution_reason: Option<InsightResolutionReason>,
 }
 
 impl fmt::Debug for ProactiveInsight {
@@ -659,6 +732,8 @@ impl fmt::Debug for ProactiveInsight {
             .field("created_at", &self.created_at)
             .field("snoozed_until", &self.snoozed_until)
             .field("task_id", &self.task_id)
+            .field("expires_at", &self.expires_at)
+            .field("resolution_reason", &self.resolution_reason)
             .finish()
     }
 }
@@ -1381,6 +1456,8 @@ mod tests {
             created_at: now,
             snoozed_until: None,
             task_id: None,
+            expires_at: None,
+            resolution_reason: None,
         };
         assert!(!format!("{ins:?}").contains(sentinel));
 
@@ -1588,5 +1665,39 @@ mod tests {
         let legacy_run: JobRun = serde_json::from_str(&legacy_run_json).expect("legacy run");
         assert_eq!(legacy_run.delivery_outcome, None);
         assert!(legacy_run.approval_ids.is_empty());
+    }
+
+    #[test]
+    fn insight_resolution_reason_round_trips_and_legacy_insight_json_defaults() {
+        for (variant, wire) in [
+            (InsightResolutionReason::Dismissed, "dismissed"),
+            (InsightResolutionReason::Done, "done"),
+            (InsightResolutionReason::Expired, "expired"),
+            (InsightResolutionReason::ResolvedInChat, "resolved_in_chat"),
+            (InsightResolutionReason::OauthHealed, "oauth_healed"),
+            (InsightResolutionReason::ApprovalExecuted, "approval_executed"),
+        ] {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(variant.to_string(), wire);
+            assert_eq!(
+                wire.parse::<InsightResolutionReason>().expect("parse"),
+                variant
+            );
+            let encoded = serde_json::to_string(&variant).expect("serialize");
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: InsightResolutionReason =
+                serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded, variant);
+        }
+        assert!("bogus".parse::<InsightResolutionReason>().is_err());
+
+        let now = Utc::now().to_rfc3339();
+        let legacy_json = format!(
+            r#"{{"id":"{}","fingerprint":"fp:1","title":"t","body":"b","redacted_summary":"r","domain":"tasks","trust":"trusted_user","severity":"info","acknowledged":false,"created_at":"{now}"}}"#,
+            Uuid::new_v4()
+        );
+        let legacy: ProactiveInsight = serde_json::from_str(&legacy_json).expect("legacy insight");
+        assert_eq!(legacy.expires_at, None);
+        assert_eq!(legacy.resolution_reason, None);
     }
 }

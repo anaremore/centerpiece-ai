@@ -643,6 +643,8 @@ async fn dogfood_read_and_insight_acknowledge_endpoints_work_and_enforce_bounds(
             created_at: now,
             snoozed_until: None,
             task_id: None,
+            expires_at: None,
+            resolution_reason: None,
         })
         .await
         .expect("insert insight");

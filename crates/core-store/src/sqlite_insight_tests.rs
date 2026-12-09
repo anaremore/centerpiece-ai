@@ -29,6 +29,8 @@ fn insight(task_id: Option<Uuid>, created_at: DateTime<Utc>) -> ProactiveInsight
         created_at,
         snoozed_until: None,
         task_id,
+        expires_at: None,
+        resolution_reason: None,
     }
 }
 
@@ -185,4 +187,178 @@ async fn insight_fingerprint_reads_the_namespaced_rule() {
         Some(stored.fingerprint.clone())
     );
     assert_eq!(store.insight_fingerprint(Uuid::new_v4()).await.expect("read"), None);
+}
+
+/// Issue #104 (`ADR-066`): `list_active_insights` hides expired insights immediately (at or past
+/// `expires_at`), and `expire_stale_insights(now)` resolves them with `Expired` without touching
+/// future-expiring, non-expiring, or already-resolved insights.
+#[tokio::test]
+async fn expired_insights_are_hidden_immediately_and_swept_with_expired_reason() {
+    use core_types::InsightResolutionReason;
+
+    let store = store();
+    let now = Utc::now();
+
+    let mut expired_past = insight(None, now - Duration::hours(2));
+    expired_past.expires_at = Some(now - Duration::seconds(1));
+
+    let mut expired_exact = insight(None, now - Duration::hours(1));
+    expired_exact.expires_at = Some(now);
+
+    let mut future = insight(None, now - Duration::minutes(30));
+    future.expires_at = Some(now + Duration::minutes(30));
+
+    let permanent = insight(None, now - Duration::minutes(10));
+
+    let mut already_done = insight(None, now - Duration::hours(3));
+    already_done.expires_at = Some(now - Duration::hours(1));
+    already_done.acknowledged = true;
+    already_done.resolution_reason = Some(InsightResolutionReason::Done);
+
+    for item in [&expired_past, &expired_exact, &future, &permanent, &already_done] {
+        store.insert_insight(item).await.expect("insert");
+    }
+
+    // `list_active_insights` hides both expired rows BEFORE any sweep runs.
+    let active_now = store
+        .list_active_insights(now, None)
+        .await
+        .expect("list active");
+    let active_ids: Vec<Uuid> = active_now.iter().map(|i| i.id).collect();
+    assert_eq!(active_ids, vec![permanent.id, future.id]);
+
+    // Sweep marks only active expired rows as `Expired`.
+    let swept = store.expire_stale_insights(now).await.expect("expire");
+    assert_eq!(swept, 2);
+    assert_eq!(
+        store.expire_stale_insights(now).await.expect("second sweep"),
+        0
+    );
+
+    let all = store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("list all");
+    let by_id = |id: Uuid| all.iter().find(|i| i.id == id).expect("row");
+
+    for id in [expired_past.id, expired_exact.id] {
+        let row = by_id(id);
+        assert!(row.acknowledged);
+        assert_eq!(row.resolution_reason, Some(InsightResolutionReason::Expired));
+    }
+    for id in [future.id, permanent.id] {
+        let row = by_id(id);
+        assert!(!row.acknowledged);
+        assert_eq!(row.resolution_reason, None);
+    }
+    assert_eq!(
+        by_id(already_done.id).resolution_reason,
+        Some(InsightResolutionReason::Done),
+        "already-resolved row must keep its original resolution_reason"
+    );
+}
+
+/// Issue #104 (`ADR-066`): `resolve_insights_by_task`, `resolve_insights_by_fingerprint`, and
+/// `resolve_insights_by_dedup_prefix` (escaping LIKE wildcards `%`/`_`/`\` and enforcing
+/// case-sensitive prefix matching), plus `acknowledge_insight` -> `Dismissed` and
+/// `complete_insight` -> `Done`.
+#[tokio::test]
+async fn resolve_helpers_record_exact_reasons_and_escape_like_wildcards() {
+    use core_types::InsightResolutionReason;
+
+    let store = store();
+    let now = Utc::now();
+
+    // 1. `resolve_insights_by_task` resolves only active insights for that task.
+    let task_a = Uuid::new_v4();
+    let task_b = Uuid::new_v4();
+    let a1 = insight(Some(task_a), now - Duration::minutes(5));
+    let a2 = insight(Some(task_a), now - Duration::minutes(4));
+    let b1 = insight(Some(task_b), now - Duration::minutes(3));
+    for item in [&a1, &a2, &b1] {
+        store.insert_insight(item).await.expect("insert");
+    }
+    let resolved = store
+        .resolve_insights_by_task(task_a, InsightResolutionReason::ResolvedInChat)
+        .await
+        .expect("resolve task");
+    assert_eq!(resolved, 2);
+    assert_eq!(
+        store
+            .resolve_insights_by_task(task_a, InsightResolutionReason::Done)
+            .await
+            .expect("repeat"),
+        0
+    );
+
+    // 2. `resolve_insights_by_dedup_prefix` escapes `%`, `_`, `\` and is case-sensitive.
+    let mut wildcard_hit = insight(None, now - Duration::minutes(2));
+    wildcard_hit.fingerprint = "acct_100%\\a:card".to_owned();
+    let mut wildcard_underscore_miss = insight(None, now - Duration::minutes(2));
+    wildcard_underscore_miss.fingerprint = "acctX100%\\a:card".to_owned();
+    let mut wildcard_percent_miss = insight(None, now - Duration::minutes(2));
+    wildcard_percent_miss.fingerprint = "acct_100ZZ\\a:card".to_owned();
+    let mut case_miss = insight(None, now - Duration::minutes(2));
+    case_miss.fingerprint = "ACCT_100%\\a:card".to_owned();
+    for item in [
+        &wildcard_hit,
+        &wildcard_underscore_miss,
+        &wildcard_percent_miss,
+        &case_miss,
+    ] {
+        store.insert_insight(item).await.expect("insert");
+    }
+
+    // Empty prefix is a no-op (never wipes all insights).
+    assert_eq!(
+        store
+            .resolve_insights_by_dedup_prefix("", InsightResolutionReason::OauthHealed)
+            .await
+            .expect("empty prefix"),
+        0
+    );
+    let prefix_resolved = store
+        .resolve_insights_by_dedup_prefix("acct_100%\\a:", InsightResolutionReason::OauthHealed)
+        .await
+        .expect("wildcard prefix");
+    assert_eq!(prefix_resolved, 1);
+
+    // 3. `acknowledge_insight` -> `Dismissed`, `complete_insight` -> `Done`.
+    let dismissed = insight(None, now - Duration::minutes(1));
+    let completed = insight(None, now);
+    store.insert_insight(&dismissed).await.expect("insert");
+    store.insert_insight(&completed).await.expect("insert");
+    assert!(store.acknowledge_insight(dismissed.id).await.expect("ack"));
+    store.complete_insight(completed.id, now).await.expect("done");
+
+    let all = store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("list all");
+    let by_id = |id: Uuid| all.iter().find(|i| i.id == id).expect("row");
+
+    assert_eq!(
+        by_id(a1.id).resolution_reason,
+        Some(InsightResolutionReason::ResolvedInChat)
+    );
+    assert_eq!(
+        by_id(a2.id).resolution_reason,
+        Some(InsightResolutionReason::ResolvedInChat)
+    );
+    assert!(!by_id(b1.id).acknowledged);
+    assert_eq!(
+        by_id(wildcard_hit.id).resolution_reason,
+        Some(InsightResolutionReason::OauthHealed)
+    );
+    assert!(!by_id(wildcard_underscore_miss.id).acknowledged);
+    assert!(!by_id(wildcard_percent_miss.id).acknowledged);
+    assert!(!by_id(case_miss.id).acknowledged);
+    assert_eq!(
+        by_id(dismissed.id).resolution_reason,
+        Some(InsightResolutionReason::Dismissed)
+    );
+    assert_eq!(
+        by_id(completed.id).resolution_reason,
+        Some(InsightResolutionReason::Done)
+    );
 }

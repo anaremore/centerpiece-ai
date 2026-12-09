@@ -34,7 +34,8 @@ use core_connectors::spotify_oauth::{
     SpotifyScope, SpotifyTokenProvider, SpotifyVaultPart, SPOTIFY_CALLBACK_PATH,
 };
 use core_connectors::SpotifyWebApi;
-use core_store::{AuditStore, SecretVaultStore, SqliteStore};
+use core_store::{AuditStore, InsightStore, SecretVaultStore, SqliteStore};
+use core_types::InsightResolutionReason;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -327,6 +328,25 @@ async fn finish(
     }
     // Issue #26b: listening history and the `spotify` tools follow the account at once.
     if page == CallbackPage::Connected {
+        // Issue #104 (`ADR-066`): clear any stale reconnect card for this exact Spotify account
+        // (`spotify_reauth:{slug}` or colon-scoped suffix) without touching other accounts or
+        // tripping the `#72` fatigue guard.
+        let exact = format!("spotify_reauth:{slug}");
+        let prefix = format!("spotify_reauth:{slug}:");
+        if let Err(err) = state
+            .store
+            .resolve_insights_by_fingerprint(&exact, InsightResolutionReason::OauthHealed)
+            .await
+        {
+            warn!(%slug, error = %err, "could not resolve Spotify reconnect insight");
+        }
+        if let Err(err) = state
+            .store
+            .resolve_insights_by_dedup_prefix(&prefix, InsightResolutionReason::OauthHealed)
+            .await
+        {
+            warn!(%slug, error = %err, "could not resolve Spotify reconnect prefix insights");
+        }
         crate::spotify_player::sync_spotify_live(state, &slug, true).await;
     }
     page

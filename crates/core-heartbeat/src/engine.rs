@@ -25,6 +25,8 @@ pub struct HeartbeatTickReport {
     pub rules_evaluated: usize,
     pub rules_skipped: usize,
     pub emitted_insights: Vec<ProactiveInsight>,
+    /// Issue #104 (`ADR-066`): number of stale time-bound insights marked `Expired` on this tick.
+    pub expired_insights: usize,
     pub deduplicated_fingerprints: Vec<String>,
     /// Per-rule evaluation or persistence errors `(rule_id, error_message)`.
     /// One failing rule never aborts remaining rules in the same tick.
@@ -177,6 +179,16 @@ impl HeartbeatEngine {
         let mut push_reports = Vec::new();
         let mut push_errors = Vec::new();
 
+        // Issue #104 (`ADR-066`): deterministically expire time-bound insights past `expires_at`
+        // (0 LLM tokens, never touches the #72 dismissal fatigue guard).
+        let expired_insights = match self.insights.expire_stale_insights(now).await {
+            Ok(count) => count,
+            Err(err) => {
+                rule_errors.push(("lifecycle.expire_stale".to_owned(), err.to_string()));
+                0
+            }
+        };
+
         for rule in self.registry.rules() {
             let spec = rule.spec();
             if !spec.enabled {
@@ -244,6 +256,8 @@ impl HeartbeatEngine {
                     created_at: now,
                     snoozed_until: None,
                     task_id: candidate.task_id,
+                    expires_at: candidate.expires_at,
+                    resolution_reason: None,
                 };
 
                 if let Err(err) = self.insights.insert_insight(&insight).await {
@@ -270,6 +284,7 @@ impl HeartbeatEngine {
             rules_evaluated,
             rules_skipped,
             emitted_insights,
+            expired_insights,
             deduplicated_fingerprints,
             rule_errors,
             push_reports,

@@ -47,10 +47,12 @@ use core_mcp::{
 };
 use core_heartbeat::SchedulerEngine;
 use core_router::{sanitize_context_data, ToolDefinition};
-use core_store::{MemoryStore, SqliteStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore};
+use core_store::{
+    InsightStore, MemoryStore, SqliteStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
+};
 use core_types::{
-    ChatRole, ChatThread, DomainTag, JobAction, MemoryEntry, ScheduledJob, TaintedContext,
-    TaskItem, TaskStatus, TriggerSpec, TrustTaint,
+    ChatRole, ChatThread, DomainTag, InsightResolutionReason, JobAction, MemoryEntry, ScheduledJob,
+    TaintedContext, TaskItem, TaskStatus, TriggerSpec, TrustTaint,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -1060,6 +1062,20 @@ impl PersonalLocalTools {
             .upsert_task(&task)
             .await
             .map_err(|err| store_error(&err))?;
+        // Issue #104 (`ADR-066`): completing/cancelling a task in chat auto-resolves its active
+        // Pulse insights with `ResolvedInChat` (0 LLM tokens, never trips #72 fatigue).
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            if let Err(err) = self
+                .store
+                .resolve_insights_by_task(task.id, InsightResolutionReason::ResolvedInChat)
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "could not auto-resolve task insights after personal__update_task"
+                );
+            }
+        }
         self.nudge_embeddings();
         Ok(if said.is_empty() {
             format!("{name} already looked like that; nothing changed.")

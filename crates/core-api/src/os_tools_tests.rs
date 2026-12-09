@@ -1239,3 +1239,77 @@ async fn search_conversations_returns_other_threads_excludes_current_strips_brea
     assert!(follow.input_domains.contains(&DomainTag::Health));
     assert_eq!(follow.input_trust, TrustTaint::UntrustedExternal);
 }
+
+/// Issue #104 (`ADR-066`): completing a task in chat via `personal__update_task` auto-resolves its
+/// active Pulse insight with `InsightResolutionReason::ResolvedInChat` without touching another
+/// task's insight.
+#[tokio::test]
+async fn personal_update_task_completion_auto_resolves_linked_insight_as_resolved_in_chat() {
+    use core_store::{InsightFilter, InsightStore};
+    use core_types::{InsightResolutionReason, InsightSeverity, ProactiveInsight};
+
+    let rig = rig().await;
+    let now = Utc::now();
+    let target_task = TaskItem {
+        id: Uuid::new_v4(),
+        title: "Pay water bill".to_owned(),
+        notes: None,
+        status: TaskStatus::Open,
+        priority: 1,
+        due_at: Some(now - Duration::hours(2)),
+        domain: DomainTag::Tasks,
+        trust: TrustTaint::TrustedUser,
+        source_ref: None,
+        created_at: now - Duration::days(1),
+        updated_at: now - Duration::days(1),
+    };
+    let other_task = TaskItem {
+        id: Uuid::new_v4(),
+        title: "Renew passport".to_owned(),
+        ..target_task.clone()
+    };
+    rig.store.upsert_task(&target_task).await.expect("target task");
+    rig.store.upsert_task(&other_task).await.expect("other task");
+
+    let target_insight = ProactiveInsight {
+        id: Uuid::new_v4(),
+        fingerprint: format!("builtin.overdue_tasks:overdue_tasks:tasks:{}", target_task.id),
+        title: "1 overdue task".to_owned(),
+        body: "Pay water bill".to_owned(),
+        redacted_summary: "You have overdue tasks".to_owned(),
+        domain: DomainTag::Tasks,
+        trust: TrustTaint::TrustedUser,
+        severity: InsightSeverity::Info,
+        acknowledged: false,
+        created_at: now,
+        snoozed_until: None,
+        task_id: Some(target_task.id),
+        expires_at: None,
+        resolution_reason: None,
+    };
+    let other_insight = ProactiveInsight {
+        id: Uuid::new_v4(),
+        fingerprint: format!("builtin.overdue_tasks:overdue_tasks:tasks:{}", other_task.id),
+        task_id: Some(other_task.id),
+        ..target_insight.clone()
+    };
+    rig.store.insert_insight(&target_insight).await.expect("insert target");
+    rig.store.insert_insight(&other_insight).await.expect("insert other");
+
+    ok(&rig, UPDATE_TASK, json!({ "task": "Pay water bill", "completed": true })).await;
+
+    let all = rig
+        .store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("list");
+    let resolved = all.iter().find(|i| i.id == target_insight.id).expect("target");
+    let untouched = all.iter().find(|i| i.id == other_insight.id).expect("other");
+    assert!(resolved.acknowledged);
+    assert_eq!(
+        resolved.resolution_reason,
+        Some(InsightResolutionReason::ResolvedInChat)
+    );
+    assert!(!untouched.acknowledged);
+    assert_eq!(untouched.resolution_reason, None);
+}

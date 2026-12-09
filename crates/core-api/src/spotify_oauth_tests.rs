@@ -444,3 +444,54 @@ async fn spotify_routes_are_loopback_only() {
     let response = local.oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+/// Issue #104 (`ADR-066`): completing Spotify OAuth `finish()` for slug `"spotify"` auto-resolves
+/// `"spotify_reauth:spotify"` with `OauthHealed` while leaving `"spotify_reauth:spotify-2"` active.
+#[tokio::test]
+async fn oauth_finish_auto_resolves_only_reconnected_accounts_reauth_insight() {
+    use core_store::InsightFilter;
+    use core_types::{DomainTag, InsightSeverity, ProactiveInsight, TrustTaint};
+
+    let (state, _fake, store) = setup().await;
+    let now = Utc::now();
+    let make_reauth = |slug: &str| ProactiveInsight {
+        id: uuid::Uuid::new_v4(),
+        fingerprint: format!("spotify_reauth:{slug}"),
+        title: "Reconnect your Spotify account".to_owned(),
+        body: format!("Account {slug} needs reconnect"),
+        redacted_summary: "A connected account needs to be reconnected.".to_owned(),
+        domain: DomainTag::Media,
+        trust: TrustTaint::TrustedUser,
+        severity: InsightSeverity::Warning,
+        acknowledged: false,
+        created_at: now,
+        snoozed_until: None,
+        task_id: None,
+        expires_at: None,
+        resolution_reason: None,
+    };
+    let target = make_reauth("spotify");
+    let other = make_reauth("spotify-2");
+    store.insert_insight(&target).await.expect("insert target");
+    store.insert_insight(&other).await.expect("insert other");
+
+    let app = crate::app(state);
+    let (status, text) = start(&app, json!({ "client_id": CLIENT_ID, "slug": "spotify" })).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let oauth_state = query_of(&text)["state"].clone();
+    let (cb_status, _) = callback(&app, &format!("code=AQ-heal&state={oauth_state}")).await;
+    assert_eq!(cb_status, StatusCode::OK);
+
+    let all = store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("list");
+    let by_id = |id: uuid::Uuid| all.iter().find(|i| i.id == id).expect("row");
+    assert!(by_id(target.id).acknowledged);
+    assert_eq!(
+        by_id(target.id).resolution_reason,
+        Some(InsightResolutionReason::OauthHealed)
+    );
+    assert!(!by_id(other.id).acknowledged);
+    assert_eq!(by_id(other.id).resolution_reason, None);
+}

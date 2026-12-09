@@ -414,6 +414,8 @@ async fn non_loopback_ntfy_receives_only_redacted_summary_for_health_and_finance
         created_at: now,
         snoozed_until: None,
         task_id: None,
+        expires_at: None,
+        resolution_reason: None,
     };
     let pub_report = dispatcher
         .dispatch(&public_insight)
@@ -503,6 +505,8 @@ async fn ntfy_307_redirect_is_never_followed() {
         created_at: now,
         snoozed_until: None,
         task_id: None,
+        expires_at: None,
+        resolution_reason: None,
     };
 
     let err = dispatcher
@@ -926,6 +930,7 @@ impl HeartbeatRule for ExtremeCooldownRule {
             severity: InsightSeverity::Info,
             cooldown_override: Some(Duration::MAX),
             task_id: None,
+            expires_at: None,
         }])
     }
 }
@@ -1175,6 +1180,8 @@ async fn loopback_ntfy_redacts_by_default_unless_trusted_local_sink_opted_in() {
         created_at: now,
         snoozed_until: None,
         task_id: None,
+        expires_at: None,
+        resolution_reason: None,
     };
 
     // Default loopback config (trusted_local_sink = false) MUST redact!
@@ -1238,6 +1245,7 @@ impl HeartbeatRule for CollidingFingerprintRule {
             severity: InsightSeverity::Info,
             cooldown_override: None,
             task_id: None,
+            expires_at: None,
         }])
     }
 }
@@ -1609,4 +1617,92 @@ async fn thread_distillation_uses_the_local_background_slot_and_falls_back_fast(
             .expect("threads");
         assert_eq!(all.iter().map(|t| t.id).collect::<Vec<_>>(), [thread_id]);
     }
+}
+
+/// Issue #104 (`ADR-066`): `HeartbeatEngine::tick()` sets `expires_at` on time-bound insights and
+/// deterministically sweeps expired insights with `resolution_reason = Expired` on subsequent ticks
+/// (0 LLM tokens), while leaving non-expiring insights active.
+#[tokio::test]
+async fn heartbeat_tick_expires_stale_time_bound_insights_without_llm() {
+    use core_types::InsightResolutionReason;
+
+    let (_dir, store) = open_temp_store();
+    let t0 = Utc::now();
+    let clock = Arc::new(MutableClock::new(t0));
+
+    // Seed low sleep (time-bound, expires at t0 + 18h) and one overdue task (no expiry).
+    store
+        .insert_health_metric(&HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: "sleep_hours".to_owned(),
+            value: 4.5,
+            unit: "hours".to_owned(),
+            source: "manual".to_owned(),
+            recorded_at: t0 - Duration::hours(2),
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("sleep");
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: "Renew driver license".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: Some(t0 - Duration::hours(3)),
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: t0 - Duration::days(1),
+            updated_at: t0 - Duration::days(1),
+        })
+        .await
+        .expect("task");
+
+    let mut reg = RuleRegistry::new();
+    reg.register(Arc::new(LowSleepRecoveryRule::default()))
+        .expect("sleep rule");
+    reg.register(Arc::new(OverdueTasksRule::default()))
+        .expect("overdue rule");
+    let engine = HeartbeatEngine::with_store_and_clock(store.clone(), reg, None, clock.clone());
+
+    let tick1 = engine.tick().await.expect("tick 1");
+    assert_eq!(tick1.expired_insights, 0);
+    assert_eq!(tick1.emitted_insights.len(), 2);
+    let sleep_insight = tick1
+        .emitted_insights
+        .iter()
+        .find(|i| i.fingerprint.starts_with("builtin.low_sleep_recovery:"))
+        .expect("sleep insight");
+    let overdue_insight = tick1
+        .emitted_insights
+        .iter()
+        .find(|i| i.fingerprint.starts_with("builtin.overdue_tasks:"))
+        .expect("overdue insight");
+    assert_eq!(sleep_insight.expires_at, Some(t0 + Duration::hours(18)));
+    assert_eq!(overdue_insight.expires_at, None);
+
+    // Advance past 18h: tick 2 sweeps the sleep insight as `Expired` and leaves overdue active.
+    clock.advance(Duration::hours(18) + Duration::seconds(1));
+    let tick2 = engine.tick().await.expect("tick 2");
+    assert_eq!(tick2.expired_insights, 1);
+
+    let all = store
+        .list_insights(&InsightFilter::default())
+        .await
+        .expect("all");
+    let sleep_after = all.iter().find(|i| i.id == sleep_insight.id).expect("sleep");
+    let overdue_after = all
+        .iter()
+        .find(|i| i.id == overdue_insight.id)
+        .expect("overdue");
+    assert!(sleep_after.acknowledged);
+    assert_eq!(
+        sleep_after.resolution_reason,
+        Some(InsightResolutionReason::Expired)
+    );
+    assert!(!overdue_after.acknowledged);
+    assert_eq!(overdue_after.resolution_reason, None);
 }

@@ -369,6 +369,8 @@ impl JobRunner {
             created_at: ctx.started_at,
             snoozed_until: None,
             task_id,
+            expires_at: None,
+            resolution_reason: None,
         };
         self.store.insert_insight(&insight).await?;
         let prefs_disabled = matches!(
@@ -598,6 +600,8 @@ impl JobRunner {
             created_at: ctx.started_at,
             snoozed_until: None,
             task_id: None,
+            expires_at: None,
+            resolution_reason: None,
         };
         self.store.insert_insight(&insight).await?;
         self.push_metadata_only(&insight, SCHEDULED_APPROVAL_TITLE, SCHEDULED_APPROVAL_BODY)
@@ -1051,6 +1055,16 @@ pub(crate) async fn announce_briefing(
     {
         return Ok(None);
     }
+    let expires_at = match &job.action {
+        JobAction::MorningBriefing
+        | JobAction::CustomPrompt { .. }
+        | JobAction::RunPrompt { .. } => Some(now + Duration::hours(24)),
+        JobAction::WeeklyReview => Some(now + Duration::days(7)),
+        JobAction::HeartbeatSweep
+        | JobAction::ConsolidateMemories
+        | JobAction::Notify { .. }
+        | JobAction::InvokeTool { .. } => None,
+    };
     let title = format!("Your {kind} is ready");
     let insight = ProactiveInsight {
         id: Uuid::new_v4(),
@@ -1065,6 +1079,8 @@ pub(crate) async fn announce_briefing(
         created_at: now,
         snoozed_until: None,
         task_id: None,
+        expires_at,
+        resolution_reason: None,
     };
     insights.insert_insight(&insight).await?;
     if let Some(push) = push {

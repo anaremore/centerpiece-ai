@@ -3,13 +3,13 @@ use std::collections::BTreeSet;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use core_store::{
-    AuditFilter, AuditStore, HealthMetricFilter, InsightFilter, InsightStore, LedgerFilter,
+    AuditFilter, AuditStore, HealthMetricFilter, InsightStore, LedgerFilter,
     LedgerStore, MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SqliteStore, StoreResult,
     SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
-    AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset,
-    TaskItem, TaskStatus, TrustTaint,
+    AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, InsightResolutionReason,
+    MemoryEntry, PrivacyPolicy, PrivacyPreset, TaskItem, TaskStatus, TrustTaint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -80,15 +80,11 @@ pub async fn brand() -> impl IntoResponse {
 
 pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let now = Utc::now();
+    // Issue #69 & #104: hides snoozed insights until their snooze ends and expired insights past
+    // `expires_at` immediately, without touching the `#72` fatigue guard.
     let insights = state
         .store
-        .list_insights(&InsightFilter {
-            unacknowledged_only: true,
-            limit: Some(DEFAULT_LIMIT),
-            // Issue #69: a snoozed insight is hidden until its snooze ends, then back by itself.
-            active_at: Some(now),
-            ..InsightFilter::default()
-        })
+        .list_active_insights(now, Some(DEFAULT_LIMIT))
         .await?;
     // Issue #72: each insight's `notify_at` (when the tray and phones may notify, `null`: never),
     // without the insights of rules turned off, and the rules the fatigue guard demoted.
@@ -237,6 +233,14 @@ pub async fn set_task_status(
     task.status = body.status;
     task.updated_at = Utc::now();
     state.store.upsert_task(&task).await?;
+    // Issue #104 (`ADR-066`): completing or cancelling a task auto-resolves its active Pulse
+    // insights with `Done` (0 LLM tokens, never trips #72 fatigue).
+    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        state
+            .store
+            .resolve_insights_by_task(task.id, InsightResolutionReason::Done)
+            .await?;
+    }
     // Issue #99: a task that is no longer open leaves the vault entity index.
     state.invalidate_entities();
     Ok(Json(task))
@@ -311,6 +315,14 @@ pub async fn update_task(
         // The trust stays as stored: an edit never makes an imported task look typed by the user.
         task.updated_at = Utc::now();
         state.store.upsert_task(&task).await?;
+        // Issue #104 (`ADR-066`): completing or cancelling a task auto-resolves its active Pulse
+        // insights with `Done` (0 LLM tokens, never trips #72 fatigue).
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            state
+                .store
+                .resolve_insights_by_task(task.id, InsightResolutionReason::Done)
+                .await?;
+        }
         state.invalidate_entities();
         // Issue #100: an edited title or notes dropped the sealed embedding (in the store); the
         // background embedder makes a new one.
@@ -336,6 +348,11 @@ pub async fn delete_task(
         if !state.store.delete_task(id).await? {
             return Err(ApiError::not_found("task"));
         }
+        // Issue #104 (`ADR-066`): deleting a task auto-resolves its active Pulse insights.
+        state
+            .store
+            .resolve_insights_by_task(id, InsightResolutionReason::Done)
+            .await?;
         // Issue #99 review: its title leaves RAM now, not when the index expires.
         state.invalidate_entities();
         let mut event = audit_event(actor, "task_deleted", "deleted", json!({ "task_id": id }));
