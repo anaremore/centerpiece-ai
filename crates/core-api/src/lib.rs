@@ -60,6 +60,7 @@ pub mod test_support;
 mod tools;
 mod usage;
 mod voice_install;
+mod weather;
 mod web_images;
 mod web_search;
 
@@ -158,6 +159,12 @@ pub use web_images::{
     ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,
     BRAVE_VAULT_KEY, WEB_SERVER_ID,
 };
+pub use weather::{
+    asks_for_weather, forecast_url, geocode_url, parse_forecast, parse_geocode,
+    sanitize_city_query, start_weather_tools, wmo_condition, GeocodeCandidate, HttpsWeatherNet,
+    WeatherNet, WeatherService, GET_FORECAST, MAX_GEOCODE_RESULTS, MAX_WEATHER_BODY_BYTES,
+    WEATHER_SERVER_ID, WEATHER_TIMEOUT,
+};
 pub use web_search::{
     parse_searxng_url, HttpsWebSearchNet, PinnedSearxngResolver, ReservedPorts, SearchSource,
     SearxngTarget, SearxngUrlError, WebSearch, WebSearchNet, MAX_SEARCH_BODY_BYTES,
@@ -248,6 +255,8 @@ pub struct AppState {
     spotify: Arc<SpotifyOAuth>,
     /// Web image search and its RAM-only image cache (Issue #39a).
     web_images: Arc<web_images::WebImages>,
+    /// Zero-key Open-Meteo weather client and built-in `weather` tool state (Issue #109).
+    weather: Arc<weather::WeatherService>,
     /// Loopback-only local embeddings for semantic memory recall (Issue #41).
     memory_embeddings: Arc<MemoryEmbeddings>,
     /// Paired ESPHome voice satellites and their supervisors (Issue #92).
@@ -324,6 +333,7 @@ impl AppState {
             Arc::new(core_connectors::HttpsGoogleTransport),
         ));
         let hue = Arc::new(hue::HueManager::new(hue::HueNet::default()));
+        let weather = Arc::new(weather::WeatherService::production());
         let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
             store: &store,
             router: &router,
@@ -333,6 +343,7 @@ impl AppState {
             google: &google,
             hue: &hue,
             spotify: &spotify,
+            weather: &weather,
             push: None,
         });
         let passkeys = match passkey::PasskeyService::new(&access) {
@@ -374,6 +385,7 @@ impl AppState {
             hue,
             spotify,
             web_images: Arc::new(web_images::WebImages::production()),
+            weather,
             memory_embeddings,
             satellites: Arc::default(),
             quota_probe: None,
@@ -481,6 +493,20 @@ impl AppState {
         &self.web_images
     }
 
+    /// Issue #109: reaches Open-Meteo through `net` instead of the internet. For tests; call
+    /// before [`start_weather_tools`].
+    #[must_use]
+    pub fn with_weather_net(mut self, net: Arc<dyn WeatherNet>) -> Self {
+        self.weather = Arc::new(weather::WeatherService::new(net));
+        self.rebuild_jobs();
+        self
+    }
+
+    /// Zero-key Open-Meteo weather client (Issue #109).
+    pub fn weather(&self) -> &WeatherService {
+        &self.weather
+    }
+
     /// Reaches Hue bridges through `net` instead of the production defaults. For tests, with
     /// [`HueNet::for_tests`]; call it before any bridge starts. Not compiled into production.
     #[cfg(test)]
@@ -541,6 +567,7 @@ impl AppState {
             google: &self.google,
             hue: &self.hue,
             spotify: &self.spotify,
+            weather: &self.weather,
             push: self.push.clone(),
         });
         self.heartbeat = heartbeat;
@@ -830,6 +857,8 @@ struct JobParts<'a> {
     /// For a briefing's `smart_home` and `media` cards (Issue #31).
     hue: &'a Arc<hue::HueManager>,
     spotify: &'a Arc<SpotifyOAuth>,
+    /// For a morning briefing's optional `weather` card (Issue #109).
+    weather: &'a Arc<weather::WeatherService>,
     push: Option<Arc<PushDispatcher>>,
 }
 
@@ -853,6 +882,7 @@ fn heartbeat_and_scheduler(
         google: Arc::clone(parts.google),
         hue: Arc::clone(parts.hue),
         spotify: Arc::clone(parts.spotify),
+        weather: Arc::clone(parts.weather),
         push: parts.push,
         running: Arc::default(),
     });
@@ -1061,7 +1091,12 @@ pub fn app(state: AppState) -> Router {
         .route("/setup/status", get(setup::status))
         .route("/setup/discovery", get(discovery::discovery))
         .route("/setup/complete", post(setup::complete))
-        .route("/setup/settings", put(setup::put_settings))
+        .route(
+            "/setup/settings",
+            get(setup::get_settings).put(setup::put_settings),
+        )
+        // Issue #109: loopback-only city lookup helper for opt-in Open-Meteo weather location.
+        .route("/weather/geocode", get(weather::geocode))
         .route(
             "/setup/ollama/pull",
             get(setup::pull_status).post(setup::pull),
@@ -1277,7 +1312,9 @@ mod tests {
             (Method::GET, "/api/v1/setup/status"),
             (Method::GET, "/api/v1/setup/discovery"),
             (Method::POST, "/api/v1/setup/complete"),
+            (Method::GET, "/api/v1/setup/settings"),
             (Method::PUT, "/api/v1/setup/settings"),
+            (Method::GET, "/api/v1/weather/geocode?q=Austin"),
             (Method::GET, "/api/v1/setup/ollama/pull"),
             (Method::POST, "/api/v1/setup/ollama/pull"),
             (Method::POST, "/api/v1/connectors/simplefin/claim"),

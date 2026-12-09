@@ -13,6 +13,7 @@ import {
   localDay,
   nowPlaying,
   shortDate,
+  weatherDays,
   webImageItems,
   webLinks,
   webSearchHits,
@@ -149,6 +150,25 @@ function cardBody(card: ResponseCard): { title: string; lines: string[] } {
         title: join(" · ", "Web sources", card.query ? `"${flat(card.query)}"` : ""),
         lines: webSearchHits(card).map((hit, index) => `[${index + 1}] ${flat(hit.title)} (${hit.url})`),
       };
+    case "weather": {
+      const now = join(
+        " · ",
+        join(" ", card.current_temp, card.condition),
+        flat(card.feels_like) ? `feels like ${flat(card.feels_like)}` : "",
+        flat(card.high) || flat(card.low)
+          ? `H ${flat(card.high) || "—"} / L ${flat(card.low) || "—"}`
+          : "",
+      );
+      return {
+        title: join(" · ", "Weather", card.location),
+        lines: [
+          now,
+          ...weatherDays(card).map((day) =>
+            join(" · ", shortDate(day.date) || day.date, day.condition, `${day.high} / ${day.low}`),
+          ),
+        ],
+      };
+    }
     default:
       return { title: "", lines: [] };
   }

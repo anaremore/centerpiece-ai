@@ -98,6 +98,8 @@ pub struct JobRunner {
     pub hue: Arc<HueManager>,
     /// Spotify, for a briefing's `media` card (Issue #31).
     pub spotify: Arc<SpotifyOAuth>,
+    /// Open-Meteo weather client, for morning briefings when configured (Issue #109).
+    pub weather: Arc<crate::weather::WeatherService>,
     /// Announces a finished briefing, redacted by the privacy gate (Issue #31). `None` without
     /// push.
     pub push: Option<Arc<PushDispatcher>>,
@@ -205,9 +207,31 @@ impl JobRunner {
             JobAction::MorningBriefing => {
                 let mut context = self.recent_insights(now - Duration::days(1)).await?;
                 context.extend(self.open_tasks().await?);
-                let prompt = "Write my morning briefing from the tasks and insights provided: \
-                              what needs attention today, most important first. Be brief.";
-                return self.brief(job, ctx, prompt, context).await;
+                let policy = self.router.policy().await;
+                let weather_card = crate::weather::hydrate_morning_briefing_card(
+                    &self.weather,
+                    &self.store,
+                    &policy,
+                )
+                .await;
+                if context.is_empty() && weather_card.is_none() {
+                    return Ok(Executed::summary("Nothing to report"));
+                }
+                let prompt = if weather_card.is_some() {
+                    "Write my morning briefing from the tasks, insights and weather provided: \
+                     what needs attention today, most important first. Be brief."
+                } else {
+                    "Write my morning briefing from the tasks and insights provided: \
+                     what needs attention today, most important first. Be brief."
+                };
+                let mut request = self
+                    .request(job, ctx, prompt, &[DomainTag::Tasks], context)
+                    .await?;
+                if let Some(card) = weather_card {
+                    request.verified_cards =
+                        crate::web_images::with_web_card(&request.verified_cards, card);
+                }
+                return self.run(request).await;
             }
             JobAction::WeeklyReview => {
                 let since = now - Duration::days(7);
@@ -360,6 +384,21 @@ impl JobRunner {
         );
         request.retrieved_memories = context;
         request.verified_cards = self.briefing_cards(prompt, &domains).await?;
+        // Issue #109: scheduled local reports asking for weather also get the configured
+        // weather card when `DomainTag::Public` is `CloudAllowed` (only static coords leave;
+        // the model prompt itself still runs strictly ForceLocal).
+        if crate::weather::asks_for_weather(prompt)
+            && request.verified_cards.len() < core_types::MAX_TURN_CARDS
+        {
+            let policy = self.router.policy().await;
+            if let Some(card) =
+                crate::weather::hydrate_morning_briefing_card(&self.weather, &self.store, &policy)
+                    .await
+            {
+                request.verified_cards =
+                    crate::web_images::with_web_card(&request.verified_cards, card);
+            }
+        }
         self.store.create_thread(&thread).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;

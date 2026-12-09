@@ -463,6 +463,7 @@ describe("mineral / archival inks (Issue #93)", () => {
     assert.equal(kindInk("email"), "indigo");
     assert.equal(kindInk("web_images"), "indigo");
     assert.equal(kindInk("web_search"), "indigo");
+    assert.equal(kindInk("weather"), "ochre");
     assert.equal(kindInk("toString"), "neutral", "no prototype keys");
     assert.equal(kindInk("general"), "neutral");
     assert.equal(DOMAIN_INK.public, "neutral");

@@ -22,7 +22,10 @@ function card(
   body: ResponseCard,
   sync: DomainSyncState = { state: "local_only_store" },
 ): HydratedCard {
-  const domain = body.kind === "web_images" || body.kind === "web_search" ? "public" : body.kind;
+  const domain =
+    body.kind === "web_images" || body.kind === "web_search" || body.kind === "weather"
+      ? "public"
+      : body.kind;
   return { domain, trust: "trusted_user", sync, card: body } as HydratedCard;
 }
 
@@ -223,6 +226,25 @@ describe("formatMessageForCopy", () => {
     assert.ok(text.split("\n").includes('**Web sources · "heat pumps"**'), text);
     assert.ok(text.split("\n").includes("- [1] Heat pump (https://en.wikipedia.org/wiki/Heat_pump)"), text);
     assert.doesNotMatch(text, /192\.168|javascript:|Router|Script/u);
+  });
+
+  it("summarizes weather cards as plain text lines (Issue #109)", () => {
+    const weather = card(
+      {
+        kind: "weather",
+        location: "Austin, Texas",
+        current_temp: "72°F",
+        feels_like: "71°F",
+        condition: "Partly cloudy",
+        high: "75°F",
+        low: "58°F",
+        daily: [{ date: "2026-12-09", condition: "Partly cloudy", high: "75°F", low: "58°F" }],
+      },
+      { state: "live_web" },
+    );
+    const text = formatMessageForCopy("Mild afternoon.", [weather]);
+    assert.ok(text.split("\n").includes("**Weather · Austin, Texas**"), text);
+    assert.ok(text.split("\n").includes("- 72°F Partly cloudy · feels like 71°F · H 75°F / L 58°F"), text);
   });
 
   it("ignores NotConnected and ReauthRequired placeholder cards", () => {

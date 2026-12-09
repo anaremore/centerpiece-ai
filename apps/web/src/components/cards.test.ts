@@ -50,7 +50,10 @@ function card(
   sync: DomainSyncState = { state: "local_only_store" },
   trust: HydratedCard["trust"] = "trusted_user",
 ): HydratedCard {
-  const domain = body.kind === "web_images" || body.kind === "web_search" ? "public" : body.kind;
+  const domain =
+    body.kind === "web_images" || body.kind === "web_search" || body.kind === "weather"
+      ? "public"
+      : body.kind;
   return { domain, trust, sync, card: body };
 }
 
@@ -781,5 +784,47 @@ describe("web search cards (card.v1 `web_search`, Issue #97)", () => {
     // Mineral Indigo: the number well and the domain line.
     assert.match(tsx, /bg-ink-indigo\/12/u);
     assert.match(tsx, /text-ink-indigo/u);
+  });
+});
+
+describe("weather cards (card.v1 `weather`, Issue #109)", () => {
+  const weather: HydratedCard = {
+    domain: "public",
+    trust: "untrusted_external",
+    sync: { state: "live_web" },
+    card: {
+      kind: "weather",
+      location: "Austin, Texas",
+      current_temp: "72°F",
+      feels_like: "71°F",
+      condition: "Partly cloudy",
+      high: "75°F",
+      low: "58°F",
+      daily: [
+        { date: "2026-12-09", condition: "Partly cloudy", high: "75°F", low: "58°F" },
+        { date: "2026-12-10", condition: "<script>Rain</script>", high: "68°F", low: "52°F" },
+        { date: "2026-12-11", condition: "Clear", high: "70°F", low: "50°F" },
+        { date: "2026-12-12", condition: "Overcast", high: "65°F", low: "48°F" },
+        { date: "2026-12-13", condition: "Snow", high: "42°F", low: "30°F" },
+        { date: "2026-12-14", condition: "Extra day truncated", high: "55°F", low: "40°F" },
+      ],
+    },
+  };
+
+  it("draws only well-formed weather cards and caps daily rows at 5", async () => {
+    const { weatherDays } = await import("./cardModel.ts");
+    assert.equal(knownKind(weather), "weather");
+    assert.equal(knownKind({ ...weather, card: { kind: "weather", daily: [] } }), null);
+    assert.equal(drawableCards([weather]).length, 1);
+    const days = weatherDays(weather.card as { daily?: unknown });
+    assert.equal(days.length, 5);
+    assert.equal(days[1]?.condition, "scriptRain/script");
+    assert.equal(itemCount(weather.card), 6);
+  });
+
+  it("renders weather fields as plain React text nodes with zero HTML or brand hardcoding", () => {
+    const tsx = source("./WeatherCard.tsx");
+    assert.match(source("./cards.tsx"), /case "weather":\s*return <WeatherBody card=\{card\} compact=\{compact\} \/>;/u);
+    assert.doesNotMatch(tsx, /dangerouslySetInnerHTML|innerHTML|<img|href=|centerpiece/iu);
   });
 });

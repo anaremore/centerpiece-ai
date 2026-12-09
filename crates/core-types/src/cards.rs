@@ -63,6 +63,8 @@ pub const MAX_WEB_SEARCH_SNIPPET_CHARS: usize = 280;
 /// The search backends a `web_search` card may name as its source (Issue #97b: the owner's Brave
 /// Search key or a self-hosted SearXNG; nothing else).
 pub const WEB_SEARCH_SOURCE_LABELS: [&str; 2] = ["Brave Search", "SearXNG"];
+/// Issue #109: most daily forecast items a `weather` card lists.
+pub const MAX_WEATHER_DAYS: usize = 5;
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
 pub const CARD_DOMAINS: [DomainTag; 7] = [
@@ -263,6 +265,17 @@ pub enum ResponseCard {
         source_label: String,
         results: Vec<WebSearchHit>,
     },
+    /// Issue #109: current conditions and up to 5-day daily forecast from Open-Meteo (`public`,
+    /// `UntrustedExternal`). Plain text only: no URLs, no coordinates.
+    Weather {
+        location: String,
+        current_temp: String,
+        feels_like: String,
+        condition: String,
+        high: String,
+        low: String,
+        daily: Vec<WeatherDayItem>,
+    },
 }
 
 impl ResponseCard {
@@ -279,6 +292,7 @@ impl ResponseCard {
             Self::Media { .. } => "media",
             Self::WebImages { .. } => "web_images",
             Self::WebSearch { .. } => "web_search",
+            Self::Weather { .. } => "weather",
         }
     }
 
@@ -293,7 +307,9 @@ impl ResponseCard {
             Self::Health { .. } => DomainTag::Health,
             Self::SmartHome { .. } => DomainTag::SmartHome,
             Self::Media { .. } => DomainTag::Media,
-            Self::WebImages { .. } | Self::WebSearch { .. } => DomainTag::Public,
+            Self::WebImages { .. } | Self::WebSearch { .. } | Self::Weather { .. } => {
+                DomainTag::Public
+            }
         }
     }
 
@@ -329,6 +345,12 @@ impl ResponseCard {
             } => now_playing.is_none() && devices.is_empty() && recent.is_empty(),
             Self::WebImages { items, links, .. } => items.is_empty() && links.is_empty(),
             Self::WebSearch { results, .. } => results.is_empty(),
+            Self::Weather {
+                current_temp,
+                condition,
+                daily,
+                ..
+            } => current_temp.is_empty() && condition.is_empty() && daily.is_empty(),
         }
     }
 
@@ -515,6 +537,29 @@ impl ResponseCard {
                 results.retain_mut(WebSearchHit::enforce_bounds);
                 results.truncate(MAX_WEB_SEARCH_RESULTS);
             }
+            Self::Weather {
+                location,
+                current_temp,
+                feels_like,
+                condition,
+                high,
+                low,
+                daily,
+            } => {
+                clean_untrusted_text(location, crate::config::MAX_WEATHER_LABEL_CHARS);
+                clean_untrusted_text(current_temp, MAX_CARD_FIELD_CHARS);
+                clean_untrusted_text(feels_like, MAX_CARD_FIELD_CHARS);
+                clean_untrusted_text(condition, MAX_CARD_FIELD_CHARS);
+                clean_untrusted_text(high, MAX_CARD_FIELD_CHARS);
+                clean_untrusted_text(low, MAX_CARD_FIELD_CHARS);
+                daily.truncate(MAX_WEATHER_DAYS);
+                for day in daily {
+                    clean_untrusted_text(&mut day.date, MAX_CARD_FIELD_CHARS);
+                    clean_untrusted_text(&mut day.condition, MAX_CARD_FIELD_CHARS);
+                    clean_untrusted_text(&mut day.high, MAX_CARD_FIELD_CHARS);
+                    clean_untrusted_text(&mut day.low, MAX_CARD_FIELD_CHARS);
+                }
+            }
         }
     }
 }
@@ -593,6 +638,9 @@ impl fmt::Debug for ResponseCard {
             Self::WebSearch { results, .. } => s
                 .field("query", &"[REDACTED]")
                 .field("results_len", &results.len()),
+            Self::Weather { daily, .. } => s
+                .field("location", &"[REDACTED]")
+                .field("daily_len", &daily.len()),
         };
         s.finish()
     }
@@ -824,6 +872,16 @@ pub struct WebSearchHit {
     pub snippet: String,
 }
 
+/// One day of a `weather` card's forecast (Issue #109). Plain text only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeatherDayItem {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    pub condition: String,
+    pub high: String,
+    pub low: String,
+}
+
 impl WebSearchHit {
     /// Whether the hit is valid; cleans and bounds its text on the way.
     fn enforce_bounds(&mut self) -> bool {
@@ -967,7 +1025,8 @@ redacted_debug!(
     MediaDeviceItem,
     WebImageItem,
     WebLinkItem,
-    WebSearchHit
+    WebSearchHit,
+    WeatherDayItem
 );
 
 impl HydratedCard {
@@ -1604,5 +1663,62 @@ mod tests {
             coverage_note.as_deref().expect("note").chars().count(),
             MAX_CARD_FIELD_CHARS
         );
+    }
+
+    /// Issue #109: `weather` cards enforce bounds (5-day cap, untrusted text cleaning), keep
+    /// `card.v1` JSON round-trip compatibility, and redact location/values in `Debug`.
+    #[test]
+    fn weather_card_bounds_round_trip_and_redacted_debug() {
+        let mut daily: Vec<WeatherDayItem> = (1..=8)
+            .map(|day| WeatherDayItem {
+                date: format!("2026-12-0{day}"),
+                condition: format!("<script>Rain {day}</script>"),
+                high: "75°F".to_owned(),
+                low: "58°F".to_owned(),
+            })
+            .collect();
+        daily[0].date.push_str("\u{202E}\n");
+        let mut card = ResponseCard::Weather {
+            location: format!("  Secret<City> {}  ", "x".repeat(120)),
+            current_temp: "72°F\r\n".to_owned(),
+            feels_like: "71°F".to_owned(),
+            condition: "<b>Partly cloudy</b>".to_owned(),
+            high: "75°F".to_owned(),
+            low: "58°F".to_owned(),
+            daily,
+        };
+        let printed = format!("{card:?}");
+        for secret in ["Secret", "City", "72°F", "Partly cloudy"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(printed.contains("daily_len: 8"), "{printed}");
+
+        card.enforce_bounds();
+        assert_eq!(card.kind(), "weather");
+        assert_eq!(card.domain(), DomainTag::Public);
+        assert!(!card.is_empty());
+
+        let ResponseCard::Weather {
+            location,
+            current_temp,
+            condition,
+            daily,
+            ..
+        } = &card
+        else {
+            panic!("weather");
+        };
+        assert_eq!(location.chars().count(), crate::config::MAX_WEATHER_LABEL_CHARS);
+        assert!(!location.contains('<') && !location.contains('>'));
+        assert_eq!(current_temp, "72°F");
+        assert!(!condition.contains('<') && !condition.contains('>'));
+        assert_eq!(daily.len(), MAX_WEATHER_DAYS);
+        assert_eq!(daily[0].date, "2026-12-01");
+        assert!(!daily[0].condition.contains('<'));
+
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["kind"], "weather");
+        let back: ResponseCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
     }
 }

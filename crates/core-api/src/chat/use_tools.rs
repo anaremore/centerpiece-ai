@@ -72,6 +72,7 @@ pub(super) fn running_tool_label(server: &str, tool: &str) -> String {
         (crate::web_images::WEB_SERVER_ID, crate::web_search::SEARCH_WEB) => {
             core_router::WEB_SEARCH_STATUS_LABEL.to_owned()
         }
+        (crate::weather::WEATHER_SERVER_ID, _) => "Checking the weather…".to_owned(),
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::CREATE_TASK) => "Saving task…".to_owned(),
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::UPDATE_TASK) => "Updating task…".to_owned(),
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::REMEMBER_NOTE) => "Saving note…".to_owned(),
@@ -166,6 +167,23 @@ pub(super) async fn use_tools(
             );
             continue;
         }
+        // Issue #109: `weather__get_forecast` runs only when `Public` is `CloudAllowed` and
+        // everything the model saw is strictly `public`.
+        if crate::weather::is_weather_tool(&call)
+            && state.weather.is_registered()
+            && !crate::weather::call_allowed(
+                &policy,
+                decision,
+                request.priority == core_router::LocalPriority::Background,
+            )
+        {
+            notes.push(
+                "Weather lookup was not used: it is only allowed on public questions when Public \
+                 is allowed in Settings → Privacy."
+                    .to_owned(),
+            );
+            continue;
+        }
         let gate = GateContext {
             policy: &policy,
             consent: None,
@@ -239,8 +257,10 @@ pub(super) async fn use_tools(
     // Issue #97 (`ADR-059`): the sources `web__search` found are shown as a `web_search` card,
     // `UntrustedExternal`, which the answer and its stored reply then carry.
     let search_card = crate::web_search::card_from_results(&state.web_images, &results);
+    // Issue #109: the forecast `weather__get_forecast` fetched is shown as a `weather` card.
+    let weather_card = crate::weather::card_from_results(&state.weather, &results);
     let mut next = tools::follow_up(&state.mcp, request, decision.prompt_time, results);
-    for card in [web_card, search_card].into_iter().flatten() {
+    for card in [web_card, search_card, weather_card].into_iter().flatten() {
         let cards = crate::web_images::with_web_card(&next.verified_cards, card);
         let _ = events.send(cards_event(&cards)).await;
         next.verified_cards = cards;

@@ -26,7 +26,7 @@ use core_router::{
 };
 use core_audio::{LocalHttpTtsConfig, LocalHttpTtsEngine};
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult};
-use core_types::{PrivacyPolicy, PrivacyPreset};
+use core_types::{PrivacyPolicy, PrivacyPreset, WeatherLocation};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,7 +100,7 @@ impl From<CliProvider> for SubscriptionCliProvider {
 }
 
 /// Layer 2: what the user chose in the web app. `None` leaves a setting to the layers below.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VaultSettings {
     /// The setup wizard was finished or skipped.
@@ -122,6 +122,10 @@ pub struct VaultSettings {
     /// before it is saved and again at every start.
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// Opt-in weather location for zero-key Open-Meteo forecasts (Issue #109). Never auto-GPS or
+    /// IP-geolocated; only set explicitly in Settings.
+    #[serde(default)]
+    pub weather_location: Option<WeatherLocation>,
 }
 
 impl VaultSettings {
@@ -371,6 +375,16 @@ fn active_preset(policy: &PrivacyPolicy) -> &'static str {
     .map_or("custom", PrivacyPreset::as_str)
 }
 
+/// Distinguishes a JSON field being omitted (`None`) from being explicitly `null` (`Some(None)`)
+/// or set to a value (`Some(Some(value))`).
+fn deserialize_optional_field<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// What the wizard or the settings page sends. Fields left out stay as they are.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +402,9 @@ pub struct SettingsRequest {
     voice_managed_enabled: Option<bool>,
     /// The relay for pairing (Issue #42). An empty string removes it.
     relay_url: Option<String>,
+    /// Opt-in weather location (Issue #109). `null` clears it; omitted leaves it unchanged.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    weather_location: Option<Option<WeatherLocation>>,
 }
 
 impl SettingsRequest {
@@ -415,6 +432,7 @@ impl SettingsRequest {
             ("audio_tts_base_url", self.audio_tts_base_url.is_some()),
             ("voice_managed_enabled", self.voice_managed_enabled.is_some()),
             ("relay_url", self.relay_url.is_some()),
+            ("weather_location", self.weather_location.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, sent)| sent.then_some(name))
@@ -561,6 +579,15 @@ fn merged(
             return Err(ApiError::invalid("relay_url is too long"));
         }
         next.relay_url = (!url.is_empty()).then_some(url);
+    }
+    if let Some(location) = &request.weather_location {
+        next.weather_location = match location {
+            None => None,
+            Some(loc) => Some(
+                loc.validated()
+                    .map_err(|err| ApiError::invalid(err.to_string()))?,
+            ),
+        };
     }
     Ok(next)
 }
@@ -744,6 +771,12 @@ pub async fn complete(
     save(state, actor, request, true).await
 }
 
+/// `GET /setup/settings`: returns the saved vault settings (loopback-only).
+pub async fn get_settings(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let settings = load_vault_settings(&state.store).await?.unwrap_or_default();
+    Ok(Json(json!({ "completed": settings.completed, "settings": settings })))
+}
+
 /// `PUT /setup/settings`: like [`complete`], without touching whether the setup is done.
 pub async fn put_settings(
     State(state): State<AppState>,
@@ -828,6 +861,7 @@ async fn save(
             "cloud_cli_profiles": next.cloud_cli_profiles.as_ref().map(Vec::len),
             "privacy_preset": next.privacy_preset,
             "relay_configured": next.relay_url.is_some(),
+            "weather_configured": next.weather_location.is_some(),
         });
         let outcome = if complete { "completed" } else { "updated" };
         let event = audit_event(actor, "setup_settings", outcome, detail);

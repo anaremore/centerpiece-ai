@@ -89,6 +89,9 @@ async fn run_turn(
     // the cancellable turn, so deleting the thread stops the search too.
     let recalled = recalled_items(&request.retrieved_memories);
     let request = crate::web_images::with_prehydrated_card(&state, request).await;
+    // Issue #109: pre-hydrate `ResponseCard::Weather` on weather queries when `weather_location`
+    // is configured and `DomainTag::Public` is `CloudAllowed`. Runs inside the cancellable turn.
+    let request = crate::weather::with_prehydrated_card(&state, request).await;
     let retrieved = request.retrieved_memories.len();
     let failovers = Failovers::starting_on(&state);
     // The request without the sink is what a consent question keeps.

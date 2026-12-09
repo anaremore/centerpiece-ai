@@ -812,6 +812,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     // Web image search (Issue #39a): the remote, `public`, read-only `web__search_images` tool.
     // Also after `config.toml`, so a configured server named `web` is left alone.
     core_api::start_web_tools(&state).await;
+    // Zero-key local weather (Issue #109): the remote, `public`, read-only `weather__get_forecast`
+    // tool via Open-Meteo. Also after `config.toml`, so a server named `weather` is left alone.
+    core_api::start_weather_tools(&state).await;
     // Mailboxes, calendars and bank feeds added in the web app (Issue #13a). Started, replaced and
     // stopped live by the connector routes from here on.
     state.connectors().enable_polling(Arc::clone(&sink));

@@ -566,7 +566,45 @@ export type ResponseCard =
       /** `Brave Search` or `SearXNG` (Issue #97b). Plain text. */
       source_label: string;
       results: WebSearchHit[];
+    }
+  | {
+      /** Issue #109: current conditions and up to 5-day forecast via Open-Meteo. Plain text. */
+      kind: "weather";
+      location: string;
+      current_temp: string;
+      feels_like: string;
+      condition: string;
+      high: string;
+      low: string;
+      daily: WeatherDayItem[];
     };
+
+/** One day of a `weather` card's forecast (Issue #109). Plain text only. */
+export interface WeatherDayItem {
+  /** `YYYY-MM-DD`. */
+  date: string;
+  condition: string;
+  high: string;
+  low: string;
+}
+
+/** Temperature display unit for opt-in weather forecasts (Issue #109). */
+export type TemperatureUnit = "fahrenheit" | "celsius";
+
+/** Opt-in weather location stored in encrypted `VaultSettings` (Issue #109). */
+export interface WeatherLocation {
+  label: string;
+  latitude: number;
+  longitude: number;
+  units: TemperatureUnit;
+}
+
+/** One city candidate returned by `GET /api/v1/weather/geocode?q=...` (Issue #109). */
+export interface WeatherGeocodeResult {
+  label: string;
+  latitude: number;
+  longitude: number;
+}
 
 /**
  * One image of a `web_images` card (Issue #39a). There is deliberately no image URL: `id` names
@@ -960,6 +998,8 @@ export interface SetupSettings {
   voice_managed_enabled?: boolean;
   /** The relay for pairing (Issue #42): `wss://`, or `ws://` on this machine. Empty removes it. */
   relay_url?: string | null;
+  /** Opt-in weather location (Issue #109). `null` clears it; omitted leaves it unchanged. */
+  weather_location?: WeatherLocation | null;
 }
 
 export interface ManagedByConfig {
@@ -1985,6 +2025,9 @@ export const api = {
     json<{ completed: boolean }>("POST", "/setup/complete", settings),
   saveSettings: (settings: SetupSettings) =>
     json<{ completed: boolean }>("PUT", "/setup/settings", settings),
+  /** Loopback-only Open-Meteo city search helper for Settings (Issue #109). */
+  geocodeWeather: (query: string) =>
+    json<{ results: WeatherGeocodeResult[] }>("GET", `/weather/geocode?q=${encodeURIComponent(query)}`),
   pullModel: (model: string) =>
     json<{ pull: PullStatus | null }>("POST", "/setup/ollama/pull", { model }),
   pullStatus: () => json<{ pull: PullStatus | null }>("GET", "/setup/ollama/pull"),

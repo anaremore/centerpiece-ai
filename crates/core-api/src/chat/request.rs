@@ -124,14 +124,14 @@ pub(crate) async fn build_request_with(
     let offer = offered_tools(state, body, &request, &domains, &thread).await;
     request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
-    // Issue #97 (`ADR-059`): a turn offered `web__search` gets no local ambient context. The
-    // LifeMap names personal domains; a model that saw them could put them in a query, and the
-    // call would then be refused as not strictly `public` (`web_search::call_allowed`).
-    let offers_web_search = request
-        .tools
-        .iter()
-        .any(|tool| tool.name == crate::web_search::tool_definition().name);
-    if wants_ambient && !offers_web_search {
+    // Issue #97 (`ADR-059`) & Issue #109: a turn offered `web__search` or `weather__get_forecast`
+    // gets no local ambient context. The LifeMap names personal domains; a model that saw them
+    // could put them in a query, and the call would then be refused as not strictly `public`.
+    let offers_public_remote_tool = request.tools.iter().any(|tool| {
+        tool.name == crate::web_search::tool_definition().name
+            || tool.name == crate::weather::tool_definition().name
+    });
+    if wants_ambient && !offers_public_remote_tool {
         // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the turn's
         // taint, so it cannot decide the route; the router renders it into a local prompt only,
         // after the turn was decided to run on this device. Built after the tool offer (Issue

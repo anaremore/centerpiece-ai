@@ -5,6 +5,7 @@ import { useResource } from "../../hooks";
 import { HueCard, SimplefinCard, SpotifyCard } from "./FinanceMediaHueCards";
 import { GoogleCard } from "./GoogleConnectorCard";
 import { CalendarCard, MailCard } from "./MailCalendarCards";
+import { WeatherSettingsCard } from "./WeatherSettingsCard";
 import { BraveSearchCard } from "./WebSearchCard";
 
 // Issue #76: one-drop bank statement import, off the core bundle.
@@ -20,7 +21,11 @@ export function ConnectionsSection() {
   const status = useResource(api.setupStatus);
   return (
     <section className="flex flex-col gap-5">
-      <ConnectStep simplefinConnected={Boolean(status.data?.simplefin_connected)} />
+      <ConnectStep
+        simplefinConnected={Boolean(status.data?.simplefin_connected)}
+        weatherLocation={status.data?.settings.weather_location}
+        reloadSetup={() => void status.reload()}
+      />
       <Suspense fallback={null}>
         <FinanceImport />
       </Suspense>
@@ -28,7 +33,15 @@ export function ConnectionsSection() {
   );
 }
 
-export function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
+export function ConnectStep({
+  simplefinConnected,
+  weatherLocation,
+  reloadSetup,
+}: {
+  simplefinConnected: boolean;
+  weatherLocation?: import("../../api").WeatherLocation | null;
+  reloadSetup?: () => void;
+}) {
   const status = useResource(api.connectorStatus);
   const configured = status.data?.configured ?? [];
   const reloadStatus = status.reload;
@@ -58,6 +71,12 @@ export function ConnectStep({ simplefinConnected }: { simplefinConnected: boolea
       <HueCard />
       <SpotifyCard connectors={configured.filter((c) => c.kind === "spotify")} reload={reload} />
       <BraveSearchCard />
+      <WeatherSettingsCard
+        saved={weatherLocation}
+        onSaved={() => {
+          reloadSetup?.();
+        }}
+      />
       <ErrorNote>{status.error}</ErrorNote>
     </>
   );

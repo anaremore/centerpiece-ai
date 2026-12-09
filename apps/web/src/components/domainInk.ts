@@ -36,6 +36,7 @@ const KIND_INK: Record<string, Ink> = {
   web_images: "indigo",
   web_search: "indigo",
   images: "indigo",
+  weather: "ochre",
 };
 
 export function kindInk(kind: string): Ink {

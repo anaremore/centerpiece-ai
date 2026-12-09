@@ -17,6 +17,7 @@ export const KNOWN_CARD_KINDS = [
   "media",
   "web_images",
   "web_search",
+  "weather",
 ] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
@@ -67,6 +68,13 @@ export function knownKind(card: unknown): KnownCardKind | null {
       return Array.isArray(record.items) && Array.isArray(record.links) ? "web_images" : null;
     case "web_search":
       return Array.isArray(record.results) ? "web_search" : null;
+    case "weather":
+      return typeof record.location === "string" &&
+        typeof record.current_temp === "string" &&
+        typeof record.condition === "string" &&
+        Array.isArray(record.daily)
+        ? "weather"
+        : null;
   }
 }
 
@@ -103,6 +111,8 @@ export function itemCount(card: ResponseCard): number {
       return webImageItems(card).length + webLinks(card).length;
     case "web_search":
       return webSearchHits(card).length;
+    case "weather":
+      return (card.current_temp || card.condition ? 1 : 0) + weatherDays(card).length;
     default:
       return 0;
   }
@@ -750,4 +760,33 @@ export function providerLabel(provider: unknown): string {
 export function stepIndex(index: number, step: number, count: number): number {
   if (count <= 0) return 0;
   return (((index + step) % count) + count) % count;
+}
+
+/** Most daily forecast rows a `weather` card draws (Issue #109). */
+export const MAX_WEATHER_DAYS = 5;
+
+/** One validated daily forecast row of a `weather` card (plain text only). */
+export interface WeatherDayView {
+  date: string;
+  condition: string;
+  high: string;
+  low: string;
+}
+
+/** Validated, bounded daily forecast rows of a `weather` card (at most 5). */
+export function weatherDays(card: { daily?: unknown }): WeatherDayView[] {
+  if (!Array.isArray(card.daily)) return [];
+  const rows: WeatherDayView[] = [];
+  for (const raw of card.daily) {
+    if (rows.length >= MAX_WEATHER_DAYS) break;
+    if (!raw || typeof raw !== "object") continue;
+    const day = raw as Record<string, unknown>;
+    const date = untrustedText(day.date, 32);
+    const condition = untrustedText(day.condition, 80);
+    const high = untrustedText(day.high, 24);
+    const low = untrustedText(day.low, 24);
+    if (!date && !condition && !high && !low) continue;
+    rows.push({ date, condition, high, low });
+  }
+  return rows;
 }

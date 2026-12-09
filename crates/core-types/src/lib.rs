@@ -33,10 +33,11 @@ pub use cards::{
     MAX_CALENDAR_EVENTS, MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES,
     MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
     MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
-    https_host, is_opaque_id, public_https_host, WebImageItem, WebLinkItem, WebSearchHit,
-    MAX_WEB_IMAGE_DIMENSION, MAX_WEB_IMAGE_ID_CHARS, MAX_WEB_IMAGE_ITEMS, MAX_WEB_IMAGE_LINKS,
-    MAX_WEB_SEARCH_RESULTS, MAX_WEB_SEARCH_SNIPPET_CHARS, MAX_WEB_SEARCH_TITLE_CHARS,
-    MAX_WEB_URL_CHARS, WEB_SEARCH_SOURCE_LABELS,
+    https_host, is_opaque_id, public_https_host, WeatherDayItem, WebImageItem, WebLinkItem,
+    WebSearchHit, MAX_WEATHER_DAYS, MAX_WEB_IMAGE_DIMENSION, MAX_WEB_IMAGE_ID_CHARS,
+    MAX_WEB_IMAGE_ITEMS, MAX_WEB_IMAGE_LINKS, MAX_WEB_SEARCH_RESULTS,
+    MAX_WEB_SEARCH_SNIPPET_CHARS, MAX_WEB_SEARCH_TITLE_CHARS, MAX_WEB_URL_CHARS,
+    WEB_SEARCH_SOURCE_LABELS,
 };
 pub use classify::{
     back_reference, classify_floor, classify_floor_with_capabilities, classify_prompt,
@@ -45,7 +46,9 @@ pub use classify::{
     has_weak_first_person, is_short_follow_up, ActiveCapabilities, BackReference,
     ClassificationResult, CAPABILITY_GATED_DOMAINS, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
 };
-pub use config::AppConfig;
+pub use config::{
+    AppConfig, TemperatureUnit, WeatherLocation, WeatherLocationError, MAX_WEATHER_LABEL_CHARS,
+};
 pub use lifecycle::{
     may_supersede, normalize_dedup_text, ClassifiedMemory, ConflictKind, ConflictResolution,
     ConflictStatus, FactKey, FactKeyKind, MemoryRef, SupersessionError, SupersessionWitness,

@@ -174,6 +174,33 @@ pub(super) async fn offered_tools(
     if web_search && searches && tools.len() < tools::MAX_OFFERED {
         tools.push(crate::web_search::tool_definition());
     }
+    // Issue #109: capability-gated `weather__get_forecast` — offered only on weather queries when
+    // `weather_location` is configured (or an explicit public city lookup is asked), `Public` is
+    // `CloudAllowed`, and every domain on the turn and thread is strictly `Public`.
+    let weather_location_configured = if state.weather.is_registered()
+        && crate::weather::asks_for_weather(&request.user_message)
+    {
+        crate::setup::load_vault_settings(&state.store)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.weather_location)
+            .is_some()
+    } else {
+        false
+    };
+    let weather_ok = crate::weather::weather_offered(&crate::weather::WeatherTurn {
+        registered: state.weather.is_registered(),
+        location_configured: weather_location_configured,
+        policy: &policy,
+        cloud_takes_tools: cloud_tools,
+        thread_locked,
+        thread_taint: &thread.taint_domains,
+        request,
+    });
+    if weather_ok && tools.len() < tools::MAX_OFFERED {
+        tools.push(crate::weather::tool_definition());
+    }
     let mut pin_local = cloud_takes_tools
         && body.target == RouteTarget::Auto
         && tools.iter().any(|tool| {
