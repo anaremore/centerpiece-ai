@@ -11,7 +11,10 @@ import {
   type AudioLike,
   type ContextLike,
   createReplyPlayer,
+  createStreamingSttClient,
+  encodePcm16Le,
   formatElapsed,
+  localStreamSttUrl,
   MIC_MAX_SECONDS,
   MIC_MAX_WAV_BYTES,
   type MicDeps,
@@ -19,6 +22,8 @@ import {
   type PlayerDeps,
   speakErrorText,
   startMicRecording,
+  STREAM_STT_MAX_FRAME_BYTES,
+  type StreamSocketLike,
 } from "./micRecorder.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -399,5 +404,189 @@ describe("tap-to-speak and read aloud wiring in Chat.tsx (Issue #44)", () => {
     for (const core of ["./main.tsx", "./App.tsx", "./api.ts", "./boot.ts"]) {
       assert.doesNotMatch(source(core), /micRecorder/u, core);
     }
+  });
+});
+
+describe("streaming VAD auto-stop & WebSocket client (Issue #108b)", () => {
+  const synthTone = (samples: number, amp: number, freq = 440) => {
+    const out = new Float32Array(samples);
+    for (let i = 0; i < samples; i += 1) {
+      out[i] = Math.sin((2 * Math.PI * freq * i) / 16_000) * amp;
+    }
+    return out;
+  };
+
+  it("auto-stops cleanly on trailing silence after speech onset and zeroes all PCM buffers", async () => {
+    const spy = spyOnCopies();
+    try {
+      const { deps, state } = fakeMic(16_000);
+      let speechStarts = 0;
+      const autoStops: string[] = [];
+      const streamedFrames: Uint8Array[] = [];
+
+      const recording = await startMicRecording(deps, {
+        autoStop: true,
+        onSpeechStart: () => {
+          speechStarts += 1;
+        },
+        onAutoStop: (reason) => {
+          autoStops.push(reason);
+        },
+        onPcm16Frame: (frame) => {
+          assert.ok(frame.byteLength > 0 && frame.byteLength <= STREAM_STT_MAX_FRAME_BYTES);
+          assert.equal(frame.byteLength % 2, 0);
+          streamedFrames.push(frame);
+        },
+      });
+
+      const push = (data: Float32Array) => {
+        state.processor?.onaudioprocess?.({ inputBuffer: { getChannelData: () => data } });
+      };
+
+      // 500 ms speech in 20 ms chunks, then 900 ms silence.
+      const speech = synthTone(8_000, 0.35);
+      for (let i = 0; i < speech.length; i += 320) push(speech.subarray(i, i + 320));
+      assert.equal(speechStarts, 1);
+      assert.equal(autoStops.length, 0);
+      assert.equal(recording.active, true);
+
+      const silence = new Float32Array(320);
+      for (let i = 0; i < 45; i += 1) push(silence);
+
+      assert.deepEqual(autoStops, ["silence"]);
+      assert.equal(recording.active, false);
+      assert.ok(state.tracks.every((t) => t.stopped));
+      assert.equal(state.closed, true);
+
+      // Every temporary PCM16 frame handed to onPcm16Frame was zeroed right after the callback.
+      assert.ok(streamedFrames.length > 0);
+      for (const frame of streamedFrames) {
+        assert.ok(frame.every((b) => b === 0), "streamed PCM16 frame must be zeroed");
+      }
+
+      const wav = recording.stop();
+      wav.fill(0);
+      for (const copy of spy.copies) {
+        assert.ok(copy.every((x) => x === 0), "every Float32Array copy must be zeroed");
+      }
+    } finally {
+      spy.restore();
+    }
+  });
+
+  it("streams PCM16 over WebSocket, handles server endpoint/transcript, and wipes queued buffers on cancel", () => {
+    const sent: Array<string | Uint8Array> = [];
+    let closed = false;
+    let fakeWs!: StreamSocketLike & { readyState: number };
+    const transcripts: string[] = [];
+    const endpoints: string[] = [];
+    let speechStarts = 0;
+
+    const client = createStreamingSttClient({
+      url: "ws://localhost:8420/api/v1/audio/transcribe/stream",
+      autoStop: true,
+      createSocket: () => {
+        fakeWs = {
+          readyState: 0,
+          binaryType: "",
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send(data) {
+            sent.push(typeof data === "string" ? data : Uint8Array.from(data));
+          },
+          close() {
+            closed = true;
+            this.readyState = 3;
+          },
+        };
+        return fakeWs;
+      },
+      onSpeechStart: () => {
+        speechStarts += 1;
+      },
+      onServerEndpoint: (reason) => {
+        endpoints.push(reason);
+      },
+      onTranscript: (text) => {
+        transcripts.push(text);
+      },
+      onError: (err) => {
+        throw err;
+      },
+    });
+
+    // Queue a frame while CONNECTING, then open.
+    const pcm = encodePcm16Le(new Float32Array([0.5, -0.5, 0.25, -0.25]));
+    client.pushPcm16(pcm);
+    assert.equal(sent.length, 0);
+
+    fakeWs.readyState = 1;
+    fakeWs.onopen?.({});
+    assert.equal(sent[0], JSON.stringify({ op: "config", auto_stop: true }));
+    assert.ok(sent[1] instanceof Uint8Array);
+    assert.deepEqual(sent[1], pcm);
+
+    fakeWs.onmessage?.({ data: JSON.stringify({ event: "speech_start" }) });
+    fakeWs.onmessage?.({ data: JSON.stringify({ event: "endpoint", reason: "silence" }) });
+    fakeWs.onmessage?.({ data: JSON.stringify({ event: "transcript", text: "check my calendar" }) });
+
+    assert.equal(speechStarts, 1);
+    assert.deepEqual(endpoints, ["silence"]);
+    assert.deepEqual(transcripts, ["check my calendar"]);
+    assert.equal(closed, true);
+    assert.equal(client.usable, false);
+  });
+
+  it("triggers HTTP fallback cleanly when WebSocket fails to connect", () => {
+    let fallbackCount = 0;
+    let fakeWs!: StreamSocketLike & { readyState: number };
+    const client = createStreamingSttClient({
+      url: "ws://localhost:8420/api/v1/audio/transcribe/stream",
+      autoStop: true,
+      createSocket: () => {
+        fakeWs = {
+          readyState: 0,
+          binaryType: "",
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send() {},
+          close() {
+            this.readyState = 3;
+          },
+        };
+        return fakeWs;
+      },
+      onTranscript: () => {
+        assert.fail("should not emit transcript");
+      },
+      onError: () => {
+        assert.fail("transport glitch should fall back, not hard-error");
+      },
+      onFallbackNeeded: () => {
+        fallbackCount += 1;
+      },
+    });
+
+    assert.equal(client.stop(), true);
+    fakeWs.onerror?.({});
+    assert.equal(fallbackCount, 1);
+    assert.equal(client.usable, false);
+    assert.equal(localStreamSttUrl({ protocol: "http:", host: "localhost:8420" }), "ws://localhost:8420/api/v1/audio/transcribe/stream");
+    assert.equal(localStreamSttUrl({ protocol: "https:", host: "example.test" }), "wss://example.test/api/v1/audio/transcribe/stream");
+    assert.equal(localStreamSttUrl({ protocol: "capacitor:", host: "localhost" }), null);
+  });
+
+  it("wires visibilitychange cleanup in VoiceControls and tap-to-talk in QuickChat without breaking hold-Space PTT", () => {
+    const voice = source("./views/chat/VoiceControls.tsx");
+    const quick = source("./views/QuickChat.tsx");
+    assert.match(voice, /document\.addEventListener\("visibilitychange"/u);
+    assert.match(voice, /createStreamingSttClient\(/u);
+    assert.match(quick, /<LiveMicButton/u);
+    assert.match(quick, /spaceDownAction/u);
+    assert.doesNotMatch(source("./lib/vadEndpoint.ts"), /Centerpiece|dangerouslySetInnerHTML/u);
   });
 });

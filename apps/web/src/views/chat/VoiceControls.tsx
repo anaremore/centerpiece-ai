@@ -1,35 +1,44 @@
 import { FileAudio, Mic, Square, X } from "lucide-react";
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
-import { api } from "../../api";
+import { api, desktop } from "../../api";
 import { Button } from "../../components/ui";
 import {
   browserMicDeps,
+  createStreamingSttClient,
   formatElapsed,
+  localStreamSttUrl,
   type MicRecording,
   micRecorderErrorText,
   startMicRecording,
+  type StreamingSttClient,
 } from "../../micRecorder";
+import { remoteState } from "../../relay/remote";
 import { replyPlayer } from "./replyPlayer";
 import type { MemoState } from "./types";
 
 type MicPhase =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "recording"; startedAt: number }
+  | { kind: "recording"; startedAt: number; speaking: boolean }
   | { kind: "transcribing" };
 
 /**
- * Tap-to-speak (Issue #44): tap to record into RAM, tap again to transcribe it on the user's own
- * computer (loopback or the E2EE relay) and put the words into the draft for review. Nothing is
- * stored; the mic is released and the samples zeroed on stop, cancel, error and unmount.
+ * Tap-to-speak (Issue #44 + Issue #108b): tap to record into RAM with adaptive silence auto-stop.
+ * On local loopback transport, streams 16 kHz PCM16 frames over `/api/v1/audio/transcribe/stream`
+ * (gracefully falling back to `POST /api/v1/audio/transcribe` on the E2EE relay or if WebSocket is
+ * unavailable). Nothing is stored; the mic is released and all sample buffers are zeroed on stop,
+ * cancel, error, `visibilitychange`, and unmount.
  */
 export function LiveMicButton({
   active,
+  autoStop = true,
   startRef,
   onTranscript,
   onError,
 }: {
   active: boolean;
+  /** Issue #108b: auto-stop after trailing silence (~850 ms after speech onset). Defaults to true. */
+  autoStop?: boolean;
   /** Issue #64: lets `Speak` on the chat list start recording within its own tap. */
   startRef?: RefObject<(() => void) | null>;
   onTranscript: (text: string) => void;
@@ -38,6 +47,8 @@ export function LiveMicButton({
   const [phase, setPhase] = useState<MicPhase>({ kind: "idle" });
   const [now, setNow] = useState(0);
   const recording = useRef<MicRecording | undefined>(undefined);
+  const stream = useRef<StreamingSttClient | undefined>(undefined);
+  const fallbackWav = useRef<Uint8Array<ArrayBuffer> | undefined>(undefined);
   const upload = useRef<AbortController | undefined>(undefined);
   const mounted = useRef(true);
   const activeRef = useRef(active);
@@ -49,20 +60,37 @@ export function LiveMicButton({
   const callbacks = useRef({ onTranscript, onError });
   callbacks.current = { onTranscript, onError };
 
+  function wipeFallbackWav() {
+    if (fallbackWav.current) {
+      fallbackWav.current.fill(0);
+      fallbackWav.current = undefined;
+    }
+  }
+
   function resetLive() {
     gen.current += 1;
     busyRef.current = false;
+    stream.current?.cancel();
+    stream.current = undefined;
     recording.current?.cancel();
     recording.current = undefined;
+    wipeFallbackWav();
     upload.current?.abort();
     upload.current = undefined;
   }
 
   useEffect(() => {
     mounted.current = true;
+    const onVisibility = () => {
+      if (!document.hidden) return;
+      resetLive();
+      if (mounted.current) setPhase({ kind: "idle" });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       mounted.current = false;
       resetLive();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
@@ -80,15 +108,27 @@ export function LiveMicButton({
     return () => clearInterval(timer);
   }, [startedAt]);
 
-  async function finish() {
-    const current = recording.current;
-    if (!current) return;
-    const myGen = gen.current;
+  function completeSession(myGen: number, text?: string, errorText?: string) {
+    if (gen.current !== myGen) return;
+    stream.current = undefined;
+    recording.current?.cancel();
     recording.current = undefined;
-    const wav = current.stop();
+    wipeFallbackWav();
+    busyRef.current = false;
+    if (mounted.current) setPhase({ kind: "idle" });
+    if (errorText) {
+      callbacks.current.onError(errorText);
+    } else if (text?.trim()) {
+      callbacks.current.onTranscript(text);
+    } else {
+      callbacks.current.onError("No speech was heard. Try again a little closer to the mic.");
+    }
+  }
+
+  async function uploadWavFallback(wav: Uint8Array<ArrayBuffer>, myGen: number) {
     const controller = new AbortController();
     upload.current = controller;
-    setPhase({ kind: "transcribing" });
+    if (mounted.current) setPhase({ kind: "transcribing" });
     try {
       const result = await api.transcribeEphemeral(wav, controller.signal);
       if (controller.signal.aborted || gen.current !== myGen) return;
@@ -100,6 +140,7 @@ export function LiveMicButton({
       }
     } finally {
       wav.fill(0);
+      if (fallbackWav.current === wav) fallbackWav.current = undefined;
       if (upload.current === controller) upload.current = undefined;
       if (gen.current === myGen) {
         busyRef.current = false;
@@ -108,21 +149,97 @@ export function LiveMicButton({
     }
   }
 
+  async function finish(reason?: "no_speech") {
+    const current = recording.current;
+    if (!current) return;
+    const myGen = gen.current;
+    recording.current = undefined;
+    if (reason === "no_speech") {
+      current.cancel();
+      stream.current?.cancel();
+      stream.current = undefined;
+      completeSession(myGen, "");
+      return;
+    }
+    const wav = current.stop();
+    const activeStream = stream.current;
+    if (activeStream?.usable && activeStream.stop()) {
+      fallbackWav.current = wav;
+      if (mounted.current) setPhase({ kind: "transcribing" });
+      return;
+    }
+    stream.current = undefined;
+    await uploadWavFallback(wav, myGen);
+  }
+
   async function start() {
     if (busyRef.current || !activeRef.current) return;
     busyRef.current = true;
     const myGen = ++gen.current;
     replyPlayer.stop();
     setPhase({ kind: "starting" });
+    let wsClient: StreamingSttClient | undefined;
+    const wsUrl =
+      remoteState().mode === "local" && !desktop.isDesktop ? localStreamSttUrl() : null;
+    if (wsUrl) {
+      wsClient = createStreamingSttClient({
+        url: wsUrl,
+        autoStop,
+        onSpeechStart: () => {
+          if (gen.current !== myGen || !mounted.current) return;
+          setPhase((prev) => (prev.kind === "recording" ? { ...prev, speaking: true } : prev));
+        },
+        onServerEndpoint: (reason) => {
+          if (gen.current !== myGen) return;
+          const current = recording.current;
+          recording.current = undefined;
+          if (reason === "no_speech") {
+            current?.cancel();
+            return;
+          }
+          if (current) fallbackWav.current = current.stop();
+          if (mounted.current) setPhase({ kind: "transcribing" });
+        },
+        onTranscript: (text) => {
+          completeSession(myGen, text);
+        },
+        onError: (cause) => {
+          completeSession(myGen, undefined, micRecorderErrorText(cause));
+        },
+        onFallbackNeeded: () => {
+          if (gen.current !== myGen) return;
+          stream.current = undefined;
+          const wav = fallbackWav.current;
+          fallbackWav.current = undefined;
+          if (wav) {
+            void uploadWavFallback(wav, myGen);
+          } else {
+            completeSession(myGen, undefined, "The recording could not be transcribed.");
+          }
+        },
+      });
+    }
     try {
-      const started = await startMicRecording(browserMicDeps(), { onLimit: () => void finish() });
+      const started = await startMicRecording(browserMicDeps(), {
+        autoStop,
+        onLimit: () => void finish(),
+        onSpeechStart: () => {
+          if (gen.current !== myGen || !mounted.current) return;
+          setPhase((prev) => (prev.kind === "recording" ? { ...prev, speaking: true } : prev));
+        },
+        onAutoStop: (reason) => void finish(reason === "no_speech" ? "no_speech" : undefined),
+        onPcm16Frame: wsClient ? (frame) => wsClient.pushPcm16(frame) : undefined,
+      });
       if (!mounted.current || !activeRef.current || gen.current !== myGen) {
         started.cancel();
+        wsClient?.cancel();
         return;
       }
       recording.current = started;
-      setPhase({ kind: "recording", startedAt: Date.now() });
+      stream.current = wsClient;
+      setPhase({ kind: "recording", startedAt: Date.now(), speaking: false });
     } catch (cause) {
+      wsClient?.cancel();
       if (gen.current !== myGen) return;
       busyRef.current = false;
       if (!mounted.current) return;
@@ -138,8 +255,9 @@ export function LiveMicButton({
   if (startRef) startRef.current = () => void start();
 
   if (phase.kind === "recording") {
+    const statusLabel = phase.speaking ? "Speaking" : "Listening";
     return (
-      <div className="flex items-center gap-0.5" role="group" aria-label="Recording">
+      <div className="flex items-center gap-0.5" role="group" aria-label={statusLabel}>
         <button
           type="button"
           aria-label="Cancel recording"
@@ -151,10 +269,18 @@ export function LiveMicButton({
         </button>
         <span
           role="timer"
-          aria-label="Recording time"
-          className="flex items-center gap-1 px-1 font-mono text-xs text-danger tabular-nums"
+          aria-label={`${statusLabel} ${formatElapsed(now - phase.startedAt)}`}
+          className={`flex items-center gap-1 px-1 font-mono text-xs tabular-nums ${
+            phase.speaking ? "text-local" : "text-danger"
+          }`}
         >
-          <span aria-hidden className="size-1.5 rounded-full bg-danger motion-safe:animate-pulse" />
+          <span
+            aria-hidden
+            className={`size-1.5 rounded-full motion-safe:animate-pulse ${
+              phase.speaking ? "bg-local" : "bg-danger"
+            }`}
+          />
+          <span className="hidden text-[11px] font-sans sm:inline">{statusLabel}</span>
           {formatElapsed(now - phase.startedAt)}
         </span>
         <button
@@ -175,7 +301,13 @@ export function LiveMicButton({
     <button
       type="button"
       aria-label={label}
-      title={busy ? label : "Tap to speak; tap again to transcribe on your computer"}
+      title={
+        busy
+          ? label
+          : autoStop
+            ? "Tap to speak — stops automatically when you pause"
+            : "Tap to speak; tap again to transcribe on your computer"
+      }
       disabled={busy}
       onClick={() => void start()}
       className="inline-flex size-8 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-60"

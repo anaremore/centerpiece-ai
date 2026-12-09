@@ -8,7 +8,18 @@
  */
 
 import { ApiError } from "./apiCore.ts";
-import { encodeMono16kWav, MIC_TEST_RATE_HZ } from "./views/voiceModel.ts";
+import {
+  VAD_SAMPLE_RATE_HZ,
+  type VadEndpointReason,
+  VadEndpointer,
+  type VadEndpointerConfig,
+} from "./lib/vadEndpoint.ts";
+import { downsample, encodeMono16kWav, MIC_TEST_RATE_HZ } from "./views/voiceModel.ts";
+
+/** Maximum bytes per binary PCM16 frame sent to `GET /api/v1/audio/transcribe/stream` (32 KiB). */
+export const STREAM_STT_MAX_FRAME_BYTES = 32 * 1024;
+/** Maximum queued PCM16 frames held while the loopback WebSocket finishes opening. */
+const MAX_PENDING_WS_FRAMES = 64;
 
 /**
  * The longest recording, in seconds. At 16 kHz mono 16-bit that is 1,760,044 bytes of WAV, safely
@@ -83,6 +94,35 @@ export interface MicOptions {
   /** Called once when [`MIC_MAX_SECONDS`] is reached; capture has already stopped by then. */
   onLimit?: () => void;
   maxSeconds?: number;
+  /**
+   * Issue #108b: when true, runs adaptive [`VadEndpointer`] on 16 kHz frames so tap-to-talk
+   * automatically stops after trailing silence (~850 ms after speech onset). Never enabled for
+   * hold-Space PTT.
+   */
+  autoStop?: boolean;
+  /** Optional overrides for [`VadEndpointer`] thresholds/timings. */
+  vadConfig?: VadEndpointerConfig;
+  /** Called once when sustained speech onset is detected. */
+  onSpeechStart?: () => void;
+  /** Called once when adaptive VAD auto-stops capture (`silence`, `max_duration`, or `no_speech`). */
+  onAutoStop?: (reason: VadEndpointReason | "no_speech") => void;
+  /**
+   * Optional streaming callback invoked with each downsampled 16 kHz mono signed LE PCM16 frame
+   * (`<= 32 KiB`). The buffer is zeroed immediately after the callback returns.
+   */
+  onPcm16Frame?: (pcm16Bytes: Uint8Array) => void;
+}
+
+/** Encodes normalized `Float32Array` (`[-1, 1]`) samples into signed little-endian PCM16 bytes. */
+export function encodePcm16Le(samples: Float32Array): Uint8Array<ArrayBuffer> {
+  const buffer = new ArrayBuffer(samples.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < samples.length; i += 1) {
+    const raw = samples[i]!;
+    const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+    view.setInt16(i * 2, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
+  }
+  return new Uint8Array(buffer);
 }
 
 /**
@@ -104,6 +144,16 @@ export async function startMicRecording(deps: MicDeps, options: MicOptions = {})
   let timer: unknown;
   let active = true;
   let captured = 0;
+  const maxSeconds = options.maxSeconds ?? MIC_MAX_SECONDS;
+  const vad = options.autoStop
+    ? new VadEndpointer({
+        sampleRateHz: VAD_SAMPLE_RATE_HZ,
+        maxUtteranceMs: maxSeconds * 1000,
+        ...options.vadConfig,
+      })
+    : undefined;
+  let speechNotified = false;
+  let autoStopFired = false;
 
   /** Releases the microphone and the audio graph. Idempotent; never throws. */
   const release = () => {
@@ -130,10 +180,12 @@ export async function startMicRecording(deps: MicDeps, options: MicOptions = {})
   try {
     context = deps.createContext();
     if (context.state === "suspended") await context.resume();
-    const limitSamples = Math.floor((options.maxSeconds ?? MIC_MAX_SECONDS) * context.sampleRate);
+    const inputRate = context.sampleRate;
+    const limitSamples = Math.floor(maxSeconds * inputRate);
     source = context.createMediaStreamSource(stream);
     // A ScriptProcessor needs no worklet module, which a strict CSP may refuse to load.
-    processor = context.createScriptProcessor(4096, 1, 1);
+    const bufferSize = options.autoStop || options.onPcm16Frame ? 2048 : 4096;
+    processor = context.createScriptProcessor(bufferSize, 1, 1);
     const gain = context.createGain();
     gain.gain.value = 0;
     silent = gain;
@@ -142,14 +194,55 @@ export async function startMicRecording(deps: MicDeps, options: MicOptions = {})
       release();
       options.onLimit?.();
     };
+    const triggerAutoStop = (reason: VadEndpointReason | "no_speech") => {
+      if (!active || autoStopFired) return;
+      autoStopFired = true;
+      release();
+      options.onAutoStop?.(reason);
+    };
     processor.onaudioprocess = (event) => {
       if (!active) return;
       const input = event.inputBuffer.getChannelData(0);
       const room = limitSamples - captured;
       const take = Math.min(room, input.length);
       if (take > 0) {
-        chunks.push(Float32Array.from(input.subarray(0, take)));
+        const slice = input.subarray(0, take);
+        chunks.push(Float32Array.from(slice));
         captured += take;
+
+        if (vad || options.onPcm16Frame) {
+          const frame16k = downsample(slice, inputRate, MIC_TEST_RATE_HZ);
+          try {
+            if (options.onPcm16Frame && frame16k.length > 0) {
+              const pcmBytes = encodePcm16Le(frame16k);
+              try {
+                for (let offset = 0; offset < pcmBytes.byteLength; offset += STREAM_STT_MAX_FRAME_BYTES) {
+                  const end = Math.min(pcmBytes.byteLength, offset + STREAM_STT_MAX_FRAME_BYTES);
+                  options.onPcm16Frame(pcmBytes.subarray(offset, end));
+                }
+              } finally {
+                pcmBytes.fill(0);
+              }
+            }
+            if (vad && frame16k.length > 0) {
+              const next = vad.pushFloat32(frame16k);
+              if (!speechNotified && (next.kind === "speaking" || next.kind === "endpointed")) {
+                speechNotified = true;
+                options.onSpeechStart?.();
+              }
+              if (next.kind === "endpointed") {
+                triggerAutoStop(next.reason);
+                return;
+              }
+              if (next.kind === "no_speech_timeout") {
+                triggerAutoStop("no_speech");
+                return;
+              }
+            }
+          } finally {
+            frame16k.fill(0);
+          }
+        }
       }
       if (captured >= limitSamples) limit();
     };
@@ -157,7 +250,7 @@ export async function startMicRecording(deps: MicDeps, options: MicOptions = {})
     processor.connect(silent);
     silent.connect(context.destination);
     // A wall-clock backstop, should the audio callback stall (a backgrounded tab).
-    timer = deps.setTimer(limit, (options.maxSeconds ?? MIC_MAX_SECONDS) * 1000 + 250);
+    timer = deps.setTimer(limit, maxSeconds * 1000 + 250);
   } catch (error) {
     release();
     wipe();
@@ -180,6 +273,250 @@ export async function startMicRecording(deps: MicDeps, options: MicOptions = {})
     cancel() {
       release();
       wipe();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local streaming VAD-endpointed STT WebSocket client (Issue #108b, ADR-069)
+// ---------------------------------------------------------------------------------------------
+
+/** Minimal `WebSocket` surface used by [`createStreamingSttClient`], injectable for tests. */
+export interface StreamSocketLike {
+  readonly readyState: number;
+  binaryType: string;
+  onopen: ((event: unknown) => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+  onclose: ((event: unknown) => void) | null;
+  send(data: string | Uint8Array): void;
+  close(): void;
+}
+
+const WS_CONNECTING = 0;
+const WS_OPEN = 1;
+
+/** Builds the same-origin `/api/v1/audio/transcribe/stream` WebSocket URL, or `null` if unavailable. */
+export function localStreamSttUrl(loc?: Pick<Location, "protocol" | "host">): string | null {
+  const target = loc ?? (typeof location === "undefined" ? undefined : location);
+  if (!target) return null;
+  if (target.protocol !== "http:" && target.protocol !== "https:") return null;
+  const wsProto = target.protocol === "https:" ? "wss:" : "ws:";
+  return `${wsProto}//${target.host}/api/v1/audio/transcribe/stream`;
+}
+
+export interface StreamingSttOptions {
+  url: string;
+  autoStop: boolean;
+  createSocket?: (url: string) => StreamSocketLike;
+  onSpeechStart?: () => void;
+  onServerEndpoint?: (reason: VadEndpointReason | "no_speech") => void;
+  onTranscript: (text: string) => void;
+  onError: (error: ApiError) => void;
+  /** Called if the socket fails/closes before producing a transcript so caller may fall back to HTTP. */
+  onFallbackNeeded?: () => void;
+}
+
+export interface StreamingSttClient {
+  /** Sends a PCM16 little-endian frame (`<= 32 KiB`). Copies while connecting and zeroes after send. */
+  pushPcm16(frame: Uint8Array): void;
+  /** Sends `{"op": "stop"}` if the socket is live. Returns `true` when streaming will finish the turn. */
+  stop(): boolean;
+  /** Sends `{"op": "cancel"}`, closes the socket, and zeroes all queued PCM frames. */
+  cancel(): void;
+  /** Whether the streaming socket is still usable (`connecting` or `open` and not failed). */
+  readonly usable: boolean;
+}
+
+type ServerStreamEvent =
+  | { event: "speech_start" }
+  | { event: "endpoint"; reason: VadEndpointReason | "no_speech" }
+  | { event: "transcript"; text: string }
+  | { event: "error"; code?: string; message?: string };
+
+/**
+ * Streams 16 kHz mono PCM16 frames over `/api/v1/audio/transcribe/stream` on loopback.
+ * Every queued binary buffer is zeroed on send, cancel, error, or close.
+ */
+export function createStreamingSttClient(options: StreamingSttOptions): StreamingSttClient {
+  const pending: Uint8Array[] = [];
+  let opened = false;
+  let settled = false;
+  let stopped = false;
+  let usable = true;
+  let socket: StreamSocketLike | undefined;
+
+  const wipePending = () => {
+    for (const buf of pending) buf.fill(0);
+    pending.length = 0;
+  };
+
+  const detach = () => {
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+  };
+
+  const safeClose = () => {
+    try {
+      socket?.close();
+    } catch {
+      // Already closed.
+    }
+  };
+
+  const failToFallback = () => {
+    if (settled) return;
+    usable = false;
+    wipePending();
+    detach();
+    safeClose();
+    if (stopped) {
+      settled = true;
+      options.onFallbackNeeded?.();
+    }
+  };
+
+  try {
+    const factory = options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as StreamSocketLike);
+    socket = factory(options.url);
+    socket.binaryType = "arraybuffer";
+  } catch {
+    usable = false;
+    return {
+      pushPcm16() {},
+      stop: () => false,
+      cancel() {},
+      get usable() {
+        return false;
+      },
+    };
+  }
+
+  socket.onopen = () => {
+    if (settled || !usable || !socket) {
+      safeClose();
+      return;
+    }
+    opened = true;
+    try {
+      socket.send(JSON.stringify({ op: "config", auto_stop: options.autoStop }));
+      for (const frame of pending) {
+        socket.send(frame);
+        frame.fill(0);
+      }
+      pending.length = 0;
+      if (stopped) {
+        socket.send(JSON.stringify({ op: "stop" }));
+      }
+    } catch {
+      failToFallback();
+    }
+  };
+
+  socket.onmessage = (event) => {
+    if (settled || typeof event.data !== "string") return;
+    let parsed: ServerStreamEvent;
+    try {
+      parsed = JSON.parse(event.data) as ServerStreamEvent;
+    } catch {
+      return;
+    }
+    if (parsed.event === "speech_start") {
+      options.onSpeechStart?.();
+    } else if (parsed.event === "endpoint") {
+      stopped = true;
+      options.onServerEndpoint?.(parsed.reason);
+    } else if (parsed.event === "transcript") {
+      settled = true;
+      usable = false;
+      wipePending();
+      detach();
+      safeClose();
+      options.onTranscript(typeof parsed.text === "string" ? parsed.text : "");
+    } else if (parsed.event === "error") {
+      const code = parsed.code ?? "stream_error";
+      const message = parsed.message ?? "The recording could not be transcribed.";
+      // Hard daemon errors (unconfigured ASR, busy, oversize) surface directly; transport glitches fall back.
+      if (
+        code === "audio_unavailable" ||
+        code === "too_many_requests" ||
+        code === "audio_too_long" ||
+        code === "asr_failed"
+      ) {
+        settled = true;
+        usable = false;
+        wipePending();
+        detach();
+        safeClose();
+        options.onError(new ApiError(code, message));
+      } else {
+        failToFallback();
+      }
+    }
+  };
+
+  socket.onerror = () => {
+    failToFallback();
+  };
+
+  socket.onclose = () => {
+    if (!settled) failToFallback();
+  };
+
+  return {
+    get usable() {
+      return usable && !settled;
+    },
+    pushPcm16(frame: Uint8Array) {
+      if (!usable || settled || stopped || !socket || frame.byteLength === 0) return;
+      if (opened && socket.readyState === WS_OPEN) {
+        try {
+          socket.send(frame);
+        } catch {
+          failToFallback();
+        }
+        return;
+      }
+      if (socket.readyState === WS_CONNECTING) {
+        if (pending.length >= MAX_PENDING_WS_FRAMES) {
+          failToFallback();
+          return;
+        }
+        pending.push(Uint8Array.from(frame));
+      }
+    },
+    stop() {
+      if (settled || !usable || !socket) return false;
+      stopped = true;
+      if (opened && socket.readyState === WS_OPEN) {
+        try {
+          socket.send(JSON.stringify({ op: "stop" }));
+          return true;
+        } catch {
+          failToFallback();
+          return false;
+        }
+      }
+      // Still connecting: onopen will flush pending frames and send `stop`.
+      return socket.readyState === WS_CONNECTING;
+    },
+    cancel() {
+      if (settled) return;
+      settled = true;
+      usable = false;
+      wipePending();
+      if (socket && opened && socket.readyState === WS_OPEN) {
+        try {
+          socket.send(JSON.stringify({ op: "cancel" }));
+        } catch {
+          // Best-effort cancel.
+        }
+      }
+      detach();
+      safeClose();
     },
   };
 }

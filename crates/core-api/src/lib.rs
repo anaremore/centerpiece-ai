@@ -92,7 +92,8 @@ use tokio::sync::Mutex;
 pub use assets::CONTENT_SECURITY_POLICY;
 pub use audio::{
     AudioMemoService, TtsRequest, TtsService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS,
-    MAX_RUNNING_TTS, MAX_TTS_RESPONSE_BYTES,
+    MAX_RUNNING_TTS, MAX_TTS_RESPONSE_BYTES, STREAM_STT_MAX_BYTES, STREAM_STT_MAX_FRAME_BYTES,
+    STREAM_STT_MAX_SAMPLES, STREAM_STT_MAX_SECONDS,
 };
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use attachments::MAX_CHAT_BODY_BYTES;
@@ -191,6 +192,8 @@ pub use core_audio::MAX_AUDIO_MEMO_BYTES;
 pub const AUDIO_MEMO_PATH: &str = "/api/v1/audio/memo";
 /// Path of the ephemeral voice transcription route (up to [`MAX_AUDIO_MEMO_BYTES`]).
 pub const AUDIO_TRANSCRIBE_PATH: &str = "/api/v1/audio/transcribe";
+/// Path of the streaming VAD-endpointed WebSocket transcription route (this machine only).
+pub const AUDIO_TRANSCRIBE_STREAM_PATH: &str = "/api/v1/audio/transcribe/stream";
 /// Path of the spoken reply route (this machine only).
 pub const AUDIO_TTS_PATH: &str = "/api/v1/audio/tts";
 /// Largest accepted webhook delivery. Health exports are big.
@@ -1195,10 +1198,20 @@ pub fn app(state: AppState) -> Router {
         state.clone(),
         auth::require_bearer,
     ));
+    // Streaming VAD-endpointed STT WebSocket (Issue #108b, ADR-069): loopback only, behind
+    // `require_ws_auth` (Bearer token OR session cookie + strict exact `Host`/`Origin`), plus
+    // outer `require_same_origin` and `require_known_host`. Paired E2EE devices keep using
+    // `POST /api/v1/audio/transcribe` over RPC.
+    let audio_transcribe_stream =
+        get(audio::transcribe_stream).layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_ws_auth,
+        ));
     let api = Router::new()
         .route("/v1/health", get(records::health))
         .route("/v1/brand", get(records::brand))
         .route("/v1/auth/launch-ticket", launch_ticket)
+        .route("/v1/audio/transcribe/stream", audio_transcribe_stream)
         // These check themselves that the request comes from the web app on `localhost`.
         .route("/v1/auth/claim-ticket", post(session::claim_ticket))
         .route("/v1/auth/token-session", post(session::token_session))

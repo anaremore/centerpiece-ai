@@ -259,6 +259,29 @@ pub(crate) fn browser_request_problem(
     }
 }
 
+/// Why a WebSocket upgrade request does not come from the web app on `http://localhost:<port>`.
+///
+/// Browsers cannot attach custom headers like `X-CP-CSRF` to `new WebSocket(...)`, but per
+/// RFC 6455 they always send `Origin`. Cookie-authenticated WebSocket upgrades therefore require
+/// an exact `Host`, an explicit exact `Origin` (never optional), and `Sec-Fetch-Site` absent or
+/// `"same-origin"`.
+pub(crate) fn ws_browser_request_problem(
+    access: &AccessPolicy,
+    headers: &HeaderMap,
+) -> Option<&'static str> {
+    match single(headers, &header::HOST) {
+        Ok(Some(host)) if host.eq_ignore_ascii_case(&access.canonical_host()) => {}
+        _ => return Some("The web app runs on http://localhost only."),
+    }
+    if !matches!(single(headers, &SEC_FETCH_SITE), Ok(None | Some("same-origin"))) {
+        return Some("Only the web app itself may use its session.");
+    }
+    match single(headers, &header::ORIGIN) {
+        Ok(Some(origin)) if origin == access.canonical_origin() => None,
+        _ => Some("Only the web app itself may use its session."),
+    }
+}
+
 pub async fn require_same_origin(
     State(state): State<AppState>,
     request: Request,
@@ -324,6 +347,51 @@ pub async fn require_auth(
     let mut response = next.run(request).await;
     // Rolling expiry: the browser's copy lasts as long as the server's. Not after a logout, which
     // clears the cookie itself.
+    if refreshed && !response.headers().contains_key(header::SET_COOKIE) {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            session::session_cookie(&cookie_name, &value),
+        );
+    }
+    response
+}
+
+/// Authenticates a WebSocket upgrade with either the bearer token or the web app's session cookie
+/// plus strict same-origin `Host`/`Origin` checks (browsers cannot send `X-CP-CSRF` on WS).
+pub async fn require_ws_auth(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    if headers.contains_key(header::AUTHORIZATION) {
+        if bearer_token(headers).is_some_and(|token| state.access.accepts_token(token)) {
+            return next.run(request).await;
+        }
+        return unauthorized();
+    }
+    let cookie_name = state.access.cookie_name();
+    let Some(cookie) = session::cookie_value(headers, &cookie_name) else {
+        return unauthorized();
+    };
+    if let Some(problem) = ws_browser_request_problem(&state.access, headers) {
+        return forbidden("cross_origin", problem);
+    }
+    let Ok(value) = cookie.map(|value| Zeroizing::new(value.to_owned())) else {
+        return session_refused(&cookie_name);
+    };
+    let now = Utc::now();
+    let session = match session::lookup(&state, &value, now).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return session_refused(&cookie_name),
+        Err(err) => return err.into_response(),
+    };
+    let refreshed = match session::refresh(&state, &session, now).await {
+        Ok(refreshed) => refreshed,
+        Err(err) => return err.into_response(),
+    };
+    request.extensions_mut().insert(LocalSessionId(session.id));
+    let mut response = next.run(request).await;
     if refreshed && !response.headers().contains_key(header::SET_COOKIE) {
         response.headers_mut().insert(
             header::SET_COOKIE,

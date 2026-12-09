@@ -36,6 +36,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
 pub mod buffer;
+pub mod endpoint;
 pub mod error;
 pub mod http_asr;
 pub mod memo;
@@ -48,6 +49,12 @@ pub mod tts;
 pub use buffer::{
     duration_ms_to_samples, samples_to_duration_ms, EphemeralPcmBuffer, HARD_MAX_BUFFER_BYTES,
     HARD_MAX_SEGMENT_MS, HARD_MAX_SEGMENT_SAMPLES, TARGET_SAMPLE_RATE_HZ,
+};
+pub use endpoint::{
+    EndpointReason, EndpointState, EndpointerConfig, SpeechEndpointer,
+    DEFAULT_ENDPOINT_FRAME_SAMPLES, DEFAULT_ENDPOINT_MAX_INITIAL_SILENCE_MS,
+    DEFAULT_ENDPOINT_MAX_UTTERANCE_MS, DEFAULT_ENDPOINT_MIN_SPEECH_MS,
+    DEFAULT_ENDPOINT_TRAILING_SILENCE_MS, HARD_MAX_UTTERANCE_MS,
 };
 pub use error::{AudioError, AudioResult};
 pub use http_asr::{
