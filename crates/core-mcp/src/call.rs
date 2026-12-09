@@ -137,7 +137,8 @@ fn parse_arguments(text: &str) -> McpResult<BTreeMap<String, Box<RawValue>>> {
 
 /// Replaces characters that are invisible or reorder the text around them, because they could
 /// make an approval card read differently from what will be executed.
-pub(crate) fn reveal_invisible(text: &str) -> String {
+#[must_use]
+pub fn reveal_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let hidden = (c.is_control() && c != '\n')

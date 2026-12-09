@@ -97,6 +97,10 @@ pub struct McpServerConfig {
     /// from taking one of the [`MAX_TOOLS_PER_LOCAL_TURN`] places of the tools a request needs.
     #[serde(default)]
     pub tool_required_keywords: BTreeMap<String, Vec<String>>,
+    /// Tools that must fail closed (refused, never queued as pending approval) when invoked
+    /// unattended by a scheduled job or heartbeat (Issue #115b, ADR-064).
+    #[serde(default)]
+    pub refuse_unattended_tools: BTreeSet<String>,
 }
 
 impl McpServerConfig {
@@ -109,6 +113,7 @@ impl McpServerConfig {
             keywords: Vec::new(),
             required_keywords: Vec::new(),
             tool_required_keywords: BTreeMap::new(),
+            refuse_unattended_tools: BTreeSet::new(),
         }
     }
 
@@ -148,6 +153,13 @@ impl McpServerConfig {
             .extend(words.into_iter().map(Into::into));
         self
     }
+
+    /// Marks `tool` as forbidden from running or queueing approvals while unattended (Issue #115b).
+    #[must_use]
+    pub fn with_refuse_unattended(mut self, tool: impl Into<String>) -> Self {
+        self.refuse_unattended_tools.insert(tool.into());
+        self
+    }
 }
 
 /// A tool as its server describes it. Deliberately has no field for the server's own
@@ -170,6 +182,8 @@ pub struct RegisteredTool {
     pub description: String,
     pub input_schema: Value,
     pub effect: EffectClass,
+    /// Refused outright (never queued) when invoked unattended (Issue #115b).
+    pub refuse_unattended: bool,
 }
 
 impl RegisteredTool {
@@ -264,6 +278,10 @@ impl ToolRegistry {
                 .get(&descriptor.name)
                 .copied()
                 .unwrap_or_default();
+            let refuse_unattended = entry
+                .config
+                .refuse_unattended_tools
+                .contains(&descriptor.name);
             let description: String = descriptor
                 .description
                 .chars()
@@ -277,6 +295,7 @@ impl ToolRegistry {
                     description: reveal_invisible(&description),
                     input_schema: descriptor.input_schema,
                     effect,
+                    refuse_unattended,
                 },
             );
         }

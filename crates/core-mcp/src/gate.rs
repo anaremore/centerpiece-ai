@@ -13,7 +13,7 @@ use core_types::{
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::call::{McpToolCall, McpToolOutput};
+use crate::call::{reveal_invisible, McpToolCall, McpToolOutput};
 use crate::error::{McpError, McpResult};
 use crate::registry::{
     EffectClass, McpServerConfig, McpServerLocality, RegisteredTool, ToolDescriptor, ToolRegistry,
@@ -70,11 +70,20 @@ struct Target {
 }
 
 impl Target {
-    fn human_diff(&self, call: &McpToolCall) -> McpResult<String> {
+    fn default_human_diff(&self, call: &McpToolCall) -> McpResult<String> {
         call.human_diff(match self.transport.locality() {
             McpServerLocality::LocalStdio => "this device",
             McpServerLocality::RemoteCloud => "remote service",
         })
+    }
+
+    async fn human_diff_for(&self, call: &TaintedContext<McpToolCall>) -> McpResult<String> {
+        if let Transport::Local(transport) = &self.transport {
+            if let Some(custom) = transport.format_human_diff(call).await? {
+                return Ok(reveal_invisible(&custom));
+            }
+        }
+        self.default_human_diff(call.as_local_ref())
     }
 
     /// Changes if the server is replaced by another one with the same id.
@@ -295,11 +304,22 @@ impl McpHost {
         })
     }
 
+    /// Whether `(server_id, tool_name)` refuses unattended invocations (never queued).
+    #[must_use]
+    pub fn refuses_unattended(&self, server_id: &str, tool_name: &str) -> bool {
+        self.inner.with_servers(|servers| {
+            servers
+                .registry
+                .tool(server_id, tool_name)
+                .is_ok_and(|tool| tool.refuse_unattended)
+        })
+    }
+
     /// The text an approval for `call` must show. Whoever writes a `PendingApproval` without
     /// [`Self::invoke`], such as a scheduled job, has to use it as `human_diff`, because
     /// [`Self::execute_approved`] refuses any other.
     pub fn approval_text(&self, call: &McpToolCall) -> McpResult<String> {
-        self.inner.resolve(call)?.human_diff(call)
+        self.inner.resolve(call)?.default_human_diff(call)
     }
 
     /// Runs a call that only reads, and queues everything else for approval.
@@ -321,6 +341,12 @@ impl McpHost {
         };
         let target = self.inner.resolve(call.as_local_ref())?;
         let taint = ApprovalProvenance::capture(&call);
+        if gate.is_unattended && target.tool.refuse_unattended {
+            self.inner
+                .record(&target.tool, &taint, None, "blocked", "unattended_refused")
+                .await?;
+            return Err(McpError::UnattendedRefused);
+        }
         match target.tool.effect {
             EffectClass::ReadOnly => {
                 let dispatch = match clear(call, &target, &gate) {
@@ -401,6 +427,12 @@ impl McpHost {
         };
         let target = self.inner.resolve(call.as_local_ref())?;
         let taint = ApprovalProvenance::capture(&call);
+        if target.tool.refuse_unattended {
+            self.inner
+                .record(&target.tool, &taint, None, "blocked", "unattended_refused")
+                .await?;
+            return Err(McpError::UnattendedRefused);
+        }
         let may_run_unattended = match target.tool.effect {
             EffectClass::ReadOnly => true,
             EffectClass::LowRiskLocal => {
@@ -444,7 +476,7 @@ impl McpHost {
             tool_name: request.tool_name().to_owned(),
             server_name: request.server_id().to_owned(),
             arguments_json: request.arguments_json().to_owned(),
-            human_diff: target.human_diff(request)?,
+            human_diff: target.human_diff_for(call).await?,
             status: ApprovalStatus::Pending,
             requested_at: now,
             decided_at: None,
@@ -507,9 +539,22 @@ impl McpHost {
             approval.arguments_json,
         )?;
         let target = self.inner.resolve(&call)?;
+        if taint.is_background && target.tool.refuse_unattended {
+            self.inner
+                .record(
+                    &target.tool,
+                    &taint,
+                    Some(approval_id),
+                    "blocked",
+                    "unattended_refused",
+                )
+                .await?;
+            return Err(McpError::UnattendedRefused);
+        }
+        let restored = taint.restore(call);
         let is_same_server =
             !is_bound || taint.server_fingerprint.as_ref() == Some(&target.fingerprint());
-        if !is_same_server || target.human_diff(&call)? != approval.human_diff {
+        if !is_same_server || target.human_diff_for(&restored).await? != approval.human_diff {
             self.inner
                 .record(
                     &target.tool,
@@ -526,7 +571,7 @@ impl McpHost {
             consent,
             is_unattended: false,
         };
-        let dispatch = match clear(taint.restore(call), &target, &gate) {
+        let dispatch = match clear(restored, &target, &gate) {
             Ok(dispatch) => dispatch,
             Err(err) => {
                 let blocked = self

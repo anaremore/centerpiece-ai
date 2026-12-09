@@ -90,10 +90,17 @@ pub use google_photos::{
     PickerSession, PollingConfig, MAX_PICKED_ITEMS,
 };
 pub use google_workspace::{
-    google_cursor_slug, GOOGLE_API_HOSTS, GmailApiPoller, GoogleApiContext, GoogleApiEndpoints, GoogleApiResponse,
-    GoogleApiTransport, GoogleCalendarPoller, GoogleContactsPoller, GoogleService,
-    GoogleTasksPoller, GoogleWorkspaceConfig, GoogleWorkspacePoller, GoogleWorkspaceSource,
-    HttpsGoogleApiTransport, MAX_GMAIL_INITIAL_MESSAGES, MAX_GOOGLE_BODY_BYTES,
+    extract_bare_email_address, google_cursor_slug, has_mime_header_injection,
+    validate_email_address, validate_google_calendar_id, validate_google_event_id,
+    validate_rfc5322_message_id_list, CalendarEventTimeInput, CreateCalendarEventRequest,
+    GmailApiPoller, GoogleApiContext, GoogleApiEndpoints, GoogleApiResponse, GoogleApiTransport,
+    GoogleCalendarPoller, GoogleContactsPoller, GoogleService, GoogleTasksPoller,
+    GoogleWorkspaceConfig, GoogleWorkspacePoller, GoogleWorkspaceSource, GoogleWorkspaceWriter,
+    HttpsGoogleApiTransport, SendGmailRequest, SentGmailMessage, UpdateCalendarEventRequest,
+    GOOGLE_API_HOSTS, MAX_GMAIL_INITIAL_MESSAGES, MAX_GOOGLE_BODY_BYTES,
+    MAX_WRITE_CALENDAR_ATTENDEES, MAX_WRITE_CALENDAR_DESCRIPTION_BYTES,
+    MAX_WRITE_CALENDAR_LOCATION_CHARS, MAX_WRITE_CALENDAR_TITLE_CHARS, MAX_WRITE_EMAIL_BODY_BYTES,
+    MAX_WRITE_EMAIL_RECIPIENTS, MAX_WRITE_EMAIL_SUBJECT_CHARS, MAX_WRITE_YEAR, MIN_WRITE_YEAR,
 };
 pub use hue::{
     device_type as hue_device_type, discover_bridges, spawn_live, DiscoveredBridge, HueBridgeClient,

@@ -41,7 +41,7 @@ use core_connectors::oauth::{
 use core_connectors::{
     google_cursor_slug, ConnectorError, GoogleApiEndpoints, GoogleApiTransport,
     GooglePhotosPickerClient, GoogleService, GoogleWorkspaceConfig, GoogleWorkspaceSource,
-    HttpsGoogleApiTransport,
+    GoogleWorkspaceWriter, HttpsGoogleApiTransport,
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, SyncCursorStore};
 use serde::Deserialize;
@@ -99,6 +99,59 @@ impl GoogleOAuth {
         GooglePhotosPickerClient::new(slug, Arc::clone(&self.provider), Arc::clone(&self.api), &self.endpoints)
     }
 
+    /// Hardened Google Workspace write client for `slug`, through the same transport & endpoints
+    /// as the pollers (Issue #115b, ADR-064).
+    pub(crate) fn workspace_writer(&self, slug: &str) -> Result<GoogleWorkspaceWriter, ConnectorError> {
+        GoogleWorkspaceWriter::new(
+            slug,
+            Arc::clone(&self.provider),
+            Arc::clone(&self.api),
+            self.endpoints.clone(),
+        )
+    }
+
+    /// Sorted slugs of Google accounts that have tokens stored in the vault.
+    pub(crate) async fn list_token_slugs(&self, store: &SqliteStore) -> Vec<String> {
+        let Ok(keys) = store.list_secret_keys().await else {
+            return Vec::new();
+        };
+        let slugs: BTreeSet<String> = keys
+            .iter()
+            .filter_map(|key| match google_of_vault_key(key) {
+                Some((slug, GoogleVaultPart::Tokens)) => Some(slug.to_owned()),
+                _ => None,
+            })
+            .collect();
+        slugs.into_iter().collect()
+    }
+
+    /// Sorted slugs of active Google accounts whose current grant includes `scope`.
+    pub(crate) async fn accounts_with_scope(
+        &self,
+        store: &SqliteStore,
+        scope: GoogleScope,
+    ) -> Vec<String> {
+        let slugs = self.list_token_slugs(store).await;
+        let mut active = Vec::new();
+        for slug in slugs {
+            if let Ok(Some(summary)) = self.provider.summary(&slug).await {
+                if summary.status == GoogleTokenStatus::Active && summary.scopes.contains(&scope) {
+                    active.push(slug);
+                }
+            }
+        }
+        active
+    }
+
+    /// Whether `slug` has an active Google grant currently including `scope`.
+    pub(crate) async fn has_active_scope(&self, slug: &str, scope: GoogleScope) -> bool {
+        matches!(
+            self.provider.summary(slug).await,
+            Ok(Some(summary))
+                if summary.status == GoogleTokenStatus::Active && summary.scopes.contains(&scope)
+        )
+    }
+
     /// One poller source per service in `services`.
     fn sources(&self, slug: &str, services: &[GoogleService]) -> Vec<GoogleWorkspaceSource> {
         services
@@ -132,26 +185,36 @@ pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
     state
         .connectors
         .set_google(slug, state.google.sources(slug, &services));
-    // Issue #115a (`ADR-063`, review B2): when an active Google grant has its scopes narrowed
-    // (dropping Gmail or Calendar), erase the dropped service's encrypted rows and raw captures.
+    // Issue #115a (`ADR-063`, review B2) + N-R2-1 (`#115b`): when an active Google grant has its
+    // scopes narrowed (dropping any service), clear that service's sync cursor so re-enabling it
+    // later runs a clean full initial sync, and erase dropped Gmail/Calendar rows and raw captures.
     if active_grant {
         use core_store::{CalendarEventStore, EmailStore, RawCaptureStore};
-        if !services.contains(&GoogleService::Gmail) {
-            let src = google_cursor_slug(slug, GoogleService::Gmail);
-            if let Err(err) = state.store.delete_emails_by_source(&src).await {
-                warn!(%slug, error = %err, "failed to erase Gmail rows after scope narrowing");
-            }
-            if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
-                warn!(%slug, error = %err, "failed to erase Gmail raw captures after scope narrowing");
-            }
-        }
-        if !services.contains(&GoogleService::Calendar) {
-            let src = google_cursor_slug(slug, GoogleService::Calendar);
-            if let Err(err) = state.store.delete_calendar_events_by_source(&src).await {
-                warn!(%slug, error = %err, "failed to erase Calendar rows after scope narrowing");
-            }
-            if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
-                warn!(%slug, error = %err, "failed to erase Calendar raw captures after scope narrowing");
+        for service in GoogleService::ALL {
+            if !services.contains(&service) {
+                let src = google_cursor_slug(slug, service);
+                if let Err(err) = state.store.delete_sync_cursor(&src).await {
+                    warn!(%slug, service = service.as_str(), error = %err, "failed to erase Google sync cursor after scope narrowing");
+                }
+                match service {
+                    GoogleService::Gmail => {
+                        if let Err(err) = state.store.delete_emails_by_source(&src).await {
+                            warn!(%slug, error = %err, "failed to erase Gmail rows after scope narrowing");
+                        }
+                        if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
+                            warn!(%slug, error = %err, "failed to erase Gmail raw captures after scope narrowing");
+                        }
+                    }
+                    GoogleService::Calendar => {
+                        if let Err(err) = state.store.delete_calendar_events_by_source(&src).await {
+                            warn!(%slug, error = %err, "failed to erase Calendar rows after scope narrowing");
+                        }
+                        if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
+                            warn!(%slug, error = %err, "failed to erase Calendar raw captures after scope narrowing");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1523,5 +1586,115 @@ mod tests {
         let (status, _) = send(&app, Method::POST, "/api/v1/connectors/google/Bad.Slug/photos/session", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(api.methods.lock().expect("methods").is_empty());
+    }
+
+    /// Issue #115a N-R2-1 / #115b regression test: when an active Google grant has scopes narrowed
+    /// (dropping GmailReadonly and TasksReadonly while keeping CalendarReadonly), `sync_google_pollers`
+    /// deletes the dropped services' `sync_cursors` (and Gmail rows/raw captures) while preserving
+    /// retained services' cursors so re-enabling later runs a clean full initial sync.
+    #[tokio::test]
+    async fn scope_narrowing_deletes_dropped_service_sync_cursors_and_rows() {
+        use core_store::{EmailFilter, EmailStore, RawCaptureFilter, RawCaptureStore, SyncCursor};
+        use core_types::{DomainTag, EmailRecord, RawCapture, TrustTaint};
+
+        let (state, _fake, store, _api) = setup_with_api().await;
+        let now = Utc::now();
+
+        // Seed cursors for Gmail, Calendar, and Tasks, plus a Gmail email & raw capture.
+        for service in [GoogleService::Gmail, GoogleService::Calendar, GoogleService::Tasks] {
+            let slug = google_cursor_slug("google", service);
+            store
+                .upsert_sync_cursor(&SyncCursor {
+                    source_slug: slug,
+                    cursor: r#"{"kind":"test","scope_hash":"h","tokens":{"history":"10"}}"#.to_owned(),
+                    last_synced_at: now,
+                    updated_at: now,
+                })
+                .await
+                .expect("cursor");
+        }
+        let gmail_src = google_cursor_slug("google", GoogleService::Gmail);
+        store
+            .upsert_emails(&[EmailRecord {
+                id: uuid::Uuid::new_v4(),
+                source: gmail_src.clone(),
+                external_id: "g-narrow-1".to_owned(),
+                thread_key: None,
+                message_id: None,
+                from: "sam@example.com".to_owned(),
+                to: vec!["me@example.com".to_owned()],
+                cc: vec![],
+                subject: "Narrow test".to_owned(),
+                snippet: "Hi".to_owned(),
+                body_preview: "Hi".to_owned(),
+                labels: vec!["INBOX".to_owned()],
+                account_label: Some("google".to_owned()),
+                received_at: now,
+                is_unread: true,
+                has_attachment: false,
+                trust: TrustTaint::UntrustedExternal,
+                updated_at: now,
+                deleted_at: None,
+            }])
+            .await
+            .expect("email");
+        store
+            .insert_raw_capture(&RawCapture {
+                id: uuid::Uuid::new_v4(),
+                source: gmail_src.clone(),
+                content: "Subject: Narrow test".to_owned(),
+                domain: DomainTag::Email,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: None,
+                captured_at: now,
+                expires_at: now + chrono::Duration::days(30),
+                consolidated: false,
+            })
+            .await
+            .expect("raw");
+
+        // Narrow the active grant to CalendarReadonly only (dropping GmailReadonly & TasksReadonly).
+        connect_with(&state, &[GoogleScope::CalendarReadonly]).await;
+        {
+            let _ordered = state.connectors.write.lock().await;
+            sync_google_pollers(&state, "google").await;
+        }
+
+        // Dropped services' sync cursors MUST be deleted!
+        assert!(
+            store
+                .get_sync_cursor(&google_cursor_slug("google", GoogleService::Gmail))
+                .await
+                .expect("gmail cursor")
+                .is_none(),
+            "Gmail sync cursor must be deleted on scope narrowing"
+        );
+        assert!(
+            store
+                .get_sync_cursor(&google_cursor_slug("google", GoogleService::Tasks))
+                .await
+                .expect("tasks cursor")
+                .is_none(),
+            "Tasks sync cursor must be deleted on scope narrowing"
+        );
+        // Retained service's sync cursor MUST stay intact!
+        assert!(
+            store
+                .get_sync_cursor(&google_cursor_slug("google", GoogleService::Calendar))
+                .await
+                .expect("cal cursor")
+                .is_some(),
+            "Retained Calendar sync cursor must remain"
+        );
+        // Dropped Gmail rows and raw captures MUST also be erased!
+        assert!(store.list_emails(&EmailFilter::default()).await.expect("emails").is_empty());
+        assert!(store
+            .list_raw_captures(&RawCaptureFilter {
+                source: Some(gmail_src),
+                ..RawCaptureFilter::default()
+            })
+            .await
+            .expect("raw")
+            .is_empty());
     }
 }

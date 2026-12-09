@@ -206,6 +206,40 @@ pub(super) async fn offered_tools(
             tools.push(def);
         }
     }
+    // Issue #115b (`ADR-064`): offer opt-in approval-gated email/calendar write tools ONLY on
+    // local turns (`ForceLocal`, `stays_local`, or no cloud configured — never hijacking
+    // `AskBeforeCloud`/`OpenDefault`!) when the user has an active connected Google account with
+    // `GmailSend` / `CalendarEvents` granted AND the message has write/reply/create/update intent.
+    let email_write =
+        email_write_offered(state, body, request, domains, cloud_tools, stays_local).await;
+    if email_write {
+        for def in [
+            crate::mail_calendar_tools::send_email_tool_definition(),
+            crate::mail_calendar_tools::reply_email_tool_definition(),
+        ] {
+            if !tools.iter().any(|t| t.name == def.name) {
+                if tools.len() >= tools::MAX_OFFERED {
+                    tools.truncate(tools::MAX_OFFERED - 1);
+                }
+                tools.push(def);
+            }
+        }
+    }
+    let calendar_write =
+        calendar_write_offered(state, body, request, domains, cloud_tools, stays_local).await;
+    if calendar_write {
+        for def in [
+            crate::mail_calendar_tools::create_event_tool_definition(),
+            crate::mail_calendar_tools::update_event_tool_definition(),
+        ] {
+            if !tools.iter().any(|t| t.name == def.name) {
+                if tools.len() >= tools::MAX_OFFERED {
+                    tools.truncate(tools::MAX_OFFERED - 1);
+                }
+                tools.push(def);
+            }
+        }
+    }
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
     let provider_configured = state.web_images.search.configured(&state.store).await;
@@ -255,7 +289,11 @@ pub(super) async fn offered_tools(
                 .split_once("__")
                 .is_none_or(|(server, _)| !cloud_allowed(server))
         }))
-        || ((search_conversations || calendar_query || email_query)
+        || ((search_conversations
+            || calendar_query
+            || email_query
+            || email_write
+            || calendar_write)
             && body.target == RouteTarget::Auto);
     // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
     // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
@@ -451,6 +489,103 @@ async fn email_query_offered(
         })
         .await
         .is_ok_and(|rows| !rows.is_empty())
+}
+
+/// Issue #115b (`ADR-064`): whether `email__send` and `email__reply` may be offered on this turn.
+///
+/// Strictly scope-gated: offered ONLY on local turns (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud` /
+/// `OpenDefault`) when the turn has email write/reply intent and at least one active Google
+/// account has `GoogleScope::GmailSend` granted.
+async fn email_write_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
+) -> bool {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
+        return false;
+    }
+    let registered = state
+        .mcp
+        .locality(crate::mail_calendar_tools::EMAIL_SERVER_ID)
+        == Some(core_mcp::McpServerLocality::LocalStdio)
+        && state.mcp.tools().iter().any(|tool| {
+            tool.server_id == crate::mail_calendar_tools::EMAIL_SERVER_ID
+                && tool.name == crate::mail_calendar_tools::SEND_EMAIL
+        });
+    if !registered {
+        return false;
+    }
+    let touches_email = domains.contains(&DomainTag::Email)
+        || request
+            .verified_cards
+            .iter()
+            .any(|card| card.domain == DomainTag::Email);
+    if !touches_email || !crate::cards::is_email_write_intent(&body.message) {
+        return false;
+    }
+    !state
+        .google
+        .accounts_with_scope(&state.store, core_connectors::GoogleScope::GmailSend)
+        .await
+        .is_empty()
+}
+
+/// Issue #115b (`ADR-064`): whether `calendar__create_event` and `calendar__update_event` may be
+/// offered on this turn.
+///
+/// Strictly scope-gated: offered ONLY on local turns (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud` /
+/// `OpenDefault`) when the turn has calendar create/schedule/update intent and at least one active
+/// Google account has `GoogleScope::CalendarEvents` granted.
+async fn calendar_write_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
+) -> bool {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
+        return false;
+    }
+    let registered = state
+        .mcp
+        .locality(crate::mail_calendar_tools::CALENDAR_SERVER_ID)
+        == Some(core_mcp::McpServerLocality::LocalStdio)
+        && state.mcp.tools().iter().any(|tool| {
+            tool.server_id == crate::mail_calendar_tools::CALENDAR_SERVER_ID
+                && tool.name == crate::mail_calendar_tools::CREATE_EVENT
+        });
+    if !registered {
+        return false;
+    }
+    let touches_calendar = domains.contains(&DomainTag::Calendar)
+        || request
+            .verified_cards
+            .iter()
+            .any(|card| card.domain == DomainTag::Calendar);
+    if !touches_calendar || !crate::cards::is_calendar_write_intent(&body.message) {
+        return false;
+    }
+    !state
+        .google
+        .accounts_with_scope(&state.store, core_connectors::GoogleScope::CalendarEvents)
+        .await
+        .is_empty()
 }
 
 /// Issue #112: whether `web__search_images` may be offered to the model on this turn.

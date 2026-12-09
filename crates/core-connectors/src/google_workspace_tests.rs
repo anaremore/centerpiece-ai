@@ -31,6 +31,7 @@ struct Route {
 struct FakeGoogleApi {
     routes: StdMutex<Vec<Route>>,
     calls: StdMutex<Vec<(Url, String)>>,
+    writes: StdMutex<Vec<(&'static str, Url, serde_json::Value)>>,
 }
 
 impl FakeGoogleApi {
@@ -77,6 +78,70 @@ impl GoogleApiTransport for FakeGoogleApi {
             .lock()
             .expect("calls")
             .push((url.clone(), access_token.to_owned()));
+        let q = query(url);
+        let routes = self.routes.lock().expect("routes");
+        let route = routes
+            .iter()
+            .rev()
+            .find(|r| r.path == url.path() && (r.matcher)(&q));
+        Ok(match route {
+            Some(r) => GoogleApiResponse {
+                status: r.status,
+                body: r.body.clone().into_bytes(),
+            },
+            None => GoogleApiResponse {
+                status: 599,
+                body: b"no route".to_vec(),
+            },
+        })
+    }
+
+    async fn post_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((url.clone(), access_token.to_owned()));
+        self.writes
+            .lock()
+            .expect("writes")
+            .push(("POST", url.clone(), body.clone()));
+        let q = query(url);
+        let routes = self.routes.lock().expect("routes");
+        let route = routes
+            .iter()
+            .rev()
+            .find(|r| r.path == url.path() && (r.matcher)(&q));
+        Ok(match route {
+            Some(r) => GoogleApiResponse {
+                status: r.status,
+                body: r.body.clone().into_bytes(),
+            },
+            None => GoogleApiResponse {
+                status: 599,
+                body: b"no route".to_vec(),
+            },
+        })
+    }
+
+    async fn patch_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((url.clone(), access_token.to_owned()));
+        self.writes
+            .lock()
+            .expect("writes")
+            .push(("PATCH", url.clone(), body.clone()));
         let q = query(url);
         let routes = self.routes.lock().expect("routes");
         let route = routes
@@ -775,4 +840,306 @@ fn services_follow_granted_scopes() {
     let scopes = BTreeSet::from([GoogleScope::GmailReadonly, GoogleScope::TasksReadonly, GoogleScope::PhotosPicker]);
     assert_eq!(GoogleService::granted(&scopes), vec![GoogleService::Gmail, GoogleService::Tasks]);
     assert!(GoogleWorkspaceConfig::new("Bad:Slug", GoogleService::Gmail).is_err());
+}
+
+#[tokio::test]
+async fn workspace_writer_sends_gmail_and_rejects_mime_injection_without_leaking_pii() {
+    let h = Harness::new(&[GoogleScope::GmailSend], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    // 1. MIME header injection in subject, to, cc, in_reply_to, and references must be rejected
+    //    before any API call and without echoing sensitive input in errors.
+    let bad_requests = [
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi\r\nBcc: attacker@evil.com".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["a@b.com\nCc: evil@x.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec!["evil@x.com, stealth@y.com".to_owned()],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: Some("<m1@example.com>\r\nBcc: evil@x.com".to_owned()),
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Invoice \u{202E}fdp.exe".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Oversized".to_owned(),
+            body: "x".repeat(MAX_WRITE_EMAIL_BODY_BYTES + 1),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+    ];
+    for req in &bad_requests {
+        assert!(!format!("{req:?}").contains("attacker@evil.com"));
+        let err = writer.send_gmail_message(req).await.expect_err("must reject bad mail");
+        let msg = format!("{err} {err:?}");
+        for secret in [ACCESS, REFRESH, "attacker@evil.com", "evil@x.com", "Running late", "sam@example.com"] {
+            assert!(!msg.contains(secret), "error leaked {secret}: {msg}");
+        }
+    }
+    assert!(h.api.writes.lock().expect("writes").is_empty(), "rejected writes must make 0 API calls");
+
+    // 2. Valid send (with reply headers & threadId) builds RFC 5322 MIME, base64url-encodes raw,
+    //    and posts to /gmail/v1/users/me/messages/send.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        200,
+        r#"{"id":"sent-msg-1","threadId":"thread-42"}"#,
+    );
+    let good = SendGmailRequest {
+        to: vec!["sam@example.com".to_owned()],
+        cc: vec!["alex@example.com".to_owned()],
+        subject: "Re: Running late".to_owned(),
+        body: "Be there in 10 minutes.".to_owned(),
+        thread_id: Some("thread-42".to_owned()),
+        in_reply_to: Some("<orig-1@example.com>".to_owned()),
+        references: Some("<orig-1@example.com>".to_owned()),
+    };
+    let sent = writer.send_gmail_message(&good).await.expect("send");
+    assert_eq!(sent.message_id, "sent-msg-1");
+    assert_eq!(sent.thread_id.as_deref(), Some("thread-42"));
+
+    {
+        let writes = h.api.writes.lock().expect("writes");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "POST");
+        assert_eq!(writes[0].1.path(), "/gmail/v1/users/me/messages/send");
+        assert_eq!(writes[0].2["threadId"], "thread-42");
+        let raw_bytes = Base64UrlUnpadded::decode_vec(writes[0].2["raw"].as_str().expect("raw"))
+            .expect("b64url");
+        let raw_mime = String::from_utf8(raw_bytes).expect("utf8");
+        assert!(raw_mime.contains("To: sam@example.com\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("Cc: alex@example.com\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("Subject: Re: Running late\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("In-Reply-To: <orig-1@example.com>\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("References: <orig-1@example.com>\r\n"), "{raw_mime}");
+    }
+
+    // 3. HTTP error never leaks token, URL, or response body.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        502,
+        format!("upstream failed for {ACCESS} sam@example.com"),
+    );
+    let err = writer.send_gmail_message(&good).await.expect_err("502");
+    let msg = format!("{err} {err:?}");
+    for secret in [ACCESS, REFRESH, "google.test", "sam@example.com", "Running late"] {
+        assert!(!msg.contains(secret), "502 leaked {secret}: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn workspace_writer_creates_updates_calendar_and_blocks_path_traversal_and_bad_bounds() {
+    let h = Harness::new(&[GoogleScope::CalendarEvents], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let start = DateTime::parse_from_rfc3339("2026-12-10T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let end = start + ChronoDuration::hours(1);
+
+    // 1. Path traversal in event_id / calendar_id must be rejected cleanly with 0 API calls.
+    for bad_id in ["../other", "a/b", "ev?foo=bar", "ev#frag", "ev..1", "", "ev with space"] {
+        let err = writer
+            .update_calendar_event(&UpdateCalendarEventRequest {
+                calendar_id: "primary".to_owned(),
+                event_id: bad_id.to_owned(),
+                title: Some("Updated".to_owned()),
+                start: None,
+                end: None,
+                location: None,
+                description: None,
+            })
+            .await
+            .expect_err("must reject traversal event_id");
+        assert!(!err.to_string().contains(bad_id) || bad_id.is_empty());
+    }
+    // end <= start and out-of-range years must be rejected.
+    assert!(writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Bad range".to_owned(),
+            start: CalendarEventTimeInput::DateTime(end),
+            end: CalendarEventTimeInput::DateTime(start),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .is_err());
+    assert!(writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Year 2201".to_owned(),
+            start: CalendarEventTimeInput::Date(NaiveDate::from_ymd_opt(2201, 1, 1).unwrap()),
+            end: CalendarEventTimeInput::Date(NaiveDate::from_ymd_opt(2201, 1, 2).unwrap()),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .is_err());
+    assert!(h.api.writes.lock().expect("writes").is_empty());
+
+    // 2. Valid create POSTs and returns a CalendarEventRecord ready for local store write-back.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_ev_123",
+            "status": "confirmed",
+            "summary": "Dentist",
+            "location": "Main St Dental",
+            "start": { "dateTime": "2026-12-10T14:00:00Z" },
+            "end": { "dateTime": "2026-12-10T15:00:00Z" },
+            "attendees": [{ "email": "clinic@example.com" }]
+        }"#,
+    );
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Dentist".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(end),
+            location: Some("Main St Dental".to_owned()),
+            description: Some("Bring insurance card".to_owned()),
+            attendees: vec!["clinic@example.com".to_owned()],
+        })
+        .await
+        .expect("create");
+    assert_eq!(created.external_id, "gcal_ev_123");
+    assert_eq!(created.source, "google:acct:calendar");
+    assert_eq!(created.title, "Dentist");
+    assert_eq!(created.trust, TrustTaint::UntrustedExternal);
+
+    // 3. Valid update PATCHes /calendars/primary/events/gcal_ev_123 and returns updated record.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events/gcal_ev_123",
+        any,
+        200,
+        r#"{
+            "id": "gcal_ev_123",
+            "status": "confirmed",
+            "summary": "Dentist (Rescheduled)",
+            "start": { "dateTime": "2026-12-10T16:00:00Z" },
+            "end": { "dateTime": "2026-12-10T17:00:00Z" }
+        }"#,
+    );
+    let updated = writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "gcal_ev_123".to_owned(),
+            title: Some("Dentist (Rescheduled)".to_owned()),
+            start: Some(CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(2))),
+            end: Some(CalendarEventTimeInput::DateTime(end + ChronoDuration::hours(2))),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("update");
+    assert_eq!(updated.id, created.id, "write-back row id must match created row id");
+    assert_eq!(updated.title, "Dentist (Rescheduled)");
+    let writes = h.api.writes.lock().expect("writes");
+    assert_eq!(writes[1].0, "PATCH");
+    assert_eq!(writes[1].1.path(), "/calendar/v3/calendars/primary/events/gcal_ev_123");
+}
+
+#[tokio::test]
+async fn workspace_writer_refuses_without_write_scope() {
+    // Only read-only scopes granted — writes must fail with ReauthRequired("scope_not_granted")
+    // and make 0 API calls.
+    let h = Harness::all().await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let send_err = writer
+        .send_gmail_message(&SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Hello".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        })
+        .await
+        .expect_err("must require GmailSend");
+    assert!(matches!(send_err, ConnectorError::ReauthRequired("scope_not_granted")));
+
+    let start = DateTime::parse_from_rfc3339("2026-12-10T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let cal_err = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Test".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(1)),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect_err("must require CalendarEvents");
+    assert!(matches!(cal_err, ConnectorError::ReauthRequired("scope_not_granted")));
+    assert!(h.api.writes.lock().expect("writes").is_empty());
 }

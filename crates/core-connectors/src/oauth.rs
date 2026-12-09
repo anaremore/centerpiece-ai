@@ -73,7 +73,10 @@ const VAULT_PREFIX: &str = "connector:google_oauth:";
 // Scopes
 // ---------------------------------------------------------------------------------------------
 
-/// Read-only Google scopes a user can grant one by one.
+/// Google OAuth scopes a user can grant one by one.
+///
+/// Read-only scopes are offered by default; write scopes (`GmailSend`, `CalendarEvents`) are
+/// strictly opt-in (Issue #115b, ADR-064) and NEVER enabled by default in initial connect presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleScope {
@@ -85,10 +88,26 @@ pub enum GoogleScope {
     HealthReadonly,
     /// Google Photos Picker: only the items the user picks.
     PhotosPicker,
+    /// Opt-in write scope (Issue #115b, ADR-064): send emails via Gmail (1-tap approval required).
+    GmailSend,
+    /// Opt-in write scope (Issue #115b, ADR-064): create & edit Google Calendar events (1-tap approval required).
+    CalendarEvents,
 }
 
 impl GoogleScope {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
+        Self::GmailReadonly,
+        Self::CalendarReadonly,
+        Self::TasksReadonly,
+        Self::ContactsReadonly,
+        Self::HealthReadonly,
+        Self::PhotosPicker,
+        Self::GmailSend,
+        Self::CalendarEvents,
+    ];
+
+    /// Strictly read-only scopes (excludes opt-in write scopes).
+    pub const READ_ONLY: [Self; 6] = [
         Self::GmailReadonly,
         Self::CalendarReadonly,
         Self::TasksReadonly,
@@ -96,6 +115,12 @@ impl GoogleScope {
         Self::HealthReadonly,
         Self::PhotosPicker,
     ];
+
+    /// Whether this scope permits external writes (always opt-in, never granted by default).
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        matches!(self, Self::GmailSend | Self::CalendarEvents)
+    }
 
     /// The OAuth scope strings this choice asks Google for.
     #[must_use]
@@ -113,6 +138,8 @@ impl GoogleScope {
             Self::PhotosPicker => {
                 &["https://www.googleapis.com/auth/photospicker.mediaitems.readonly"]
             }
+            Self::GmailSend => &["https://www.googleapis.com/auth/gmail.send"],
+            Self::CalendarEvents => &["https://www.googleapis.com/auth/calendar.events"],
         }
     }
 
@@ -1086,6 +1113,20 @@ mod tests {
         );
         let partial = GoogleScope::HealthReadonly.scope_urls()[0];
         assert!(GoogleScope::granted_from(partial).is_empty());
+
+        // Issue #115b (ADR-064): opt-in write scopes parse cleanly and are excluded from READ_ONLY.
+        let write_granted = GoogleScope::granted_from(
+            "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events",
+        );
+        assert_eq!(
+            write_granted,
+            BTreeSet::from([GoogleScope::GmailSend, GoogleScope::CalendarEvents])
+        );
+        assert!(GoogleScope::GmailSend.is_write());
+        assert!(GoogleScope::CalendarEvents.is_write());
+        assert!(GoogleScope::READ_ONLY.iter().all(|s| !s.is_write()));
+        assert!(!GoogleScope::READ_ONLY.contains(&GoogleScope::GmailSend));
+        assert!(!GoogleScope::READ_ONLY.contains(&GoogleScope::CalendarEvents));
     }
 
     #[test]

@@ -111,6 +111,20 @@ pub trait LocalMcpTransport: Send + Sync {
         let output = self.call_tool_tainted(call).await?;
         Ok((output, LocalOutputTaint::default()))
     }
+
+    /// Optional custom human-readable approval preview for a mutating call (Issue #115b).
+    ///
+    /// Receives the full `TaintedContext<McpToolCall>` (including taint domains and trust) so
+    /// in-process servers can render structured previews and attach untrusted/cross-domain
+    /// warnings. Returning `Ok(None)` falls back to [`McpToolCall::human_diff`]. The host always
+    /// passes any returned text through [`crate::reveal_invisible`] and re-verifies it on
+    /// [`crate::McpHost::execute_approved`].
+    async fn format_human_diff(
+        &self,
+        _call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A server that passes data on to a third party.

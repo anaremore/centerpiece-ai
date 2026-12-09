@@ -348,6 +348,99 @@ pub(crate) fn is_reminder_schedule_creation(message: &str) -> bool {
     false
 }
 
+/// Issue #115b (`ADR-064`): whether `message` asks to create, schedule, add, move, or update a
+/// calendar event (e.g. `"add dentist tomorrow at 2pm to my calendar"`, `"schedule a meeting with
+/// Sam"`, `"reschedule my dentist appointment to 4pm"`).
+///
+/// Excludes read-only calendar questions (`"what's on my calendar tomorrow?"`) and recurring
+/// daemon reminder/schedule creation (`is_reminder_schedule_creation`).
+#[must_use]
+pub(crate) fn is_calendar_write_intent(message: &str) -> bool {
+    if is_reminder_schedule_creation(message) {
+        return false;
+    }
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    // Past-tense / read-only calendar questions ("what's on my calendar?", "do I have meetings?")
+    if matches!(
+        words.first().map(String::as_str),
+        Some(
+            "what" | "whats" | "what's" | "when" | "where" | "who" | "which" | "do" | "does"
+                | "did" | "is" | "are" | "have" | "has" | "any" | "show" | "list" | "check"
+        )
+    ) {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mentions_calendar_target = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "calendar"
+                | "event"
+                | "events"
+                | "meeting"
+                | "meetings"
+                | "appointment"
+                | "appointments"
+                | "invite"
+                | "standup"
+                | "call"
+                | "dentist"
+                | "doctor"
+                | "lunch"
+                | "dinner"
+                | "session"
+        )
+    });
+    let starts_write_verb = matches!(
+        trimmed[0].as_str(),
+        "add"
+            | "create"
+            | "schedule"
+            | "book"
+            | "put"
+            | "move"
+            | "reschedule"
+            | "update"
+            | "change"
+            | "edit"
+            | "rename"
+            | "postpone"
+            | "shift"
+    );
+    if starts_write_verb && mentions_calendar_target {
+        // Avoid matching explicit task creation ("add a task to call dentist") unless calendar/event is named.
+        let explicit_task_only = words.iter().any(|w| matches!(w.as_str(), "task" | "tasks" | "todo"))
+            && !words
+                .iter()
+                .any(|w| matches!(w.as_str(), "calendar" | "event" | "meeting" | "appointment"));
+        if !explicit_task_only {
+            return true;
+        }
+    }
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let has_triple = |a: &str, b: &str, c: &str| {
+        words.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    };
+    has_triple("to", "my", "calendar")
+        || has_triple("on", "my", "calendar")
+        || has_triple("add", "to", "calendar")
+        || has_triple("create", "an", "event")
+        || has_triple("create", "a", "meeting")
+        || has_triple("schedule", "a", "meeting")
+        || has_triple("book", "a", "meeting")
+        || has_pair("create", "event")
+        || has_pair("schedule", "meeting")
+        || has_pair("update", "event")
+        || has_pair("reschedule", "my")
+        || has_pair("reschedule", "the")
+}
+
 /// Card domains for a turn after surgical write-intent / reminder-creation suppression (Issue #115a).
 /// Never alters the turn's privacy taint domains.
 #[must_use]

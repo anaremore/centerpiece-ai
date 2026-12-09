@@ -21,8 +21,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64ct::{Base64UrlUnpadded, Encoding};
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use core_store::{SyncCursor, SyncCursorStore, TaskStore};
 use core_types::{
     CalendarEventRecord, CalendarEventStatus, DomainTag, EmailRecord, MemoryEntry, RawCapture,
@@ -44,7 +44,9 @@ use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestItem, IngestRecord, IngestSink, IngestStats,
     IngestStore,
 };
-use crate::oauth::{valid_google_slug, GoogleScope, GoogleTokenError, GoogleTokenProvider};
+use crate::oauth::{
+    valid_google_slug, GoogleScope, GoogleTokenError, GoogleTokenProvider, GoogleTokenStatus,
+};
 use crate::google_health::GoogleHealthPoller;
 use crate::webhook::validate_timestamp_bounds;
 
@@ -259,7 +261,7 @@ pub(crate) fn require_google_api_url(url: &Url) -> Result<(), ConnectorError> {
 pub trait GoogleApiTransport: Send + Sync {
     async fn get(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError>;
 
-    /// `POST` of a JSON body (Photos Picker sessions). Read-only pull transports need not have it.
+    /// `POST` of a JSON body (Photos Picker sessions, Gmail send, Calendar create). Read-only pull transports need not have it.
     async fn post_json(
         &self,
         _url: &Url,
@@ -267,6 +269,16 @@ pub trait GoogleApiTransport: Send + Sync {
         _body: &serde_json::Value,
     ) -> Result<GoogleApiResponse, ConnectorError> {
         Err(ConnectorError::Http("this Google transport cannot POST".to_owned()))
+    }
+
+    /// `PATCH` of a JSON body (Calendar event updates). Read-only pull transports need not have it.
+    async fn patch_json(
+        &self,
+        _url: &Url,
+        _access_token: &str,
+        _body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        Err(ConnectorError::Http("this Google transport cannot PATCH".to_owned()))
     }
 
     /// `DELETE` (Photos Picker session cleanup).
@@ -340,6 +352,15 @@ impl GoogleApiTransport for HttpsGoogleApiTransport {
         body: &serde_json::Value,
     ) -> Result<GoogleApiResponse, ConnectorError> {
         self.send(reqwest::Method::POST, url, access_token, Some(body)).await
+    }
+
+    async fn patch_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.send(reqwest::Method::PATCH, url, access_token, Some(body)).await
     }
 
     async fn delete(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
@@ -1344,70 +1365,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
         }))
         .ok();
 
-        let (record_starts_at, record_ends_at) = if let Some(s) = start_utc {
-            (s, end_utc.unwrap_or(s))
-        } else if let Some(date_s) = local_date.as_deref() {
-            let s = NaiveDate::parse_from_str(date_s, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|dt| dt.and_utc())
-                .unwrap_or(now);
-            let e = event
-                .end
-                .as_ref()
-                .and_then(EventTime::local_date)
-                .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|dt| dt.and_utc())
-                .unwrap_or_else(|| s + ChronoDuration::days(1));
-            (s, e)
-        } else {
-            (now, now)
-        };
-        let status = if cancelled {
-            CalendarEventStatus::Cancelled
-        } else if event
-            .status
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("tentative"))
-        {
-            CalendarEventStatus::Tentative
-        } else {
-            CalendarEventStatus::Confirmed
-        };
-        let stable_event_key = self
-            .ctx
-            .dedup_key("gcal_event_row", &format!("{calendar}\0{}", event.id));
-        let event_record = CalendarEventRecord {
-            id: deterministic_uuid(&stable_event_key),
-            source: self.ctx.cursor_slug.clone(),
-            external_id: event.id.clone(),
-            calendar_id: calendar.to_owned(),
-            starts_at: record_starts_at,
-            ends_at: record_ends_at,
-            all_day,
-            local_date,
-            tzid,
-            status,
-            trust: TrustTaint::UntrustedExternal,
-            title: summary,
-            location: (!location.is_empty()).then_some(location),
-            description_preview: (!description.is_empty()).then_some(description),
-            attendees: event
-                .attendees
-                .iter()
-                .take(50)
-                .filter_map(CalendarApiPerson::label)
-                .collect(),
-            organizer: event.organizer.as_ref().and_then(CalendarApiPerson::label),
-            html_link: event
-                .html_link
-                .as_deref()
-                .map(|l| clean_field(Some(l), MAX_TEXT_FIELD_BYTES))
-                .filter(|l| !l.is_empty()),
-            recurrence_id: event.recurring_event_id.clone(),
-            updated_at: parse_rfc3339(event.updated.as_deref()).unwrap_or(now),
-        };
+        let event_record = calendar_event_record_from_api(&self.ctx.cursor_slug, calendar, event, now);
         let capture = RawCapture {
             id: deterministic_uuid(&dedup_key),
             source: self.ctx.cursor_slug.clone(),
@@ -1420,6 +1378,101 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             consolidated: false,
         };
         (IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), event_record)
+    }
+}
+
+/// Converts a Google Calendar v3 API event payload into a first-class [`CalendarEventRecord`]
+/// using the same deterministic row ID as [`GoogleCalendarPoller`] so write-backs and subsequent
+/// background syncs update the exact same encrypted row without duplicates.
+fn calendar_event_record_from_api(
+    source: &str,
+    calendar: &str,
+    event: &CalendarApiEvent,
+    now: DateTime<Utc>,
+) -> CalendarEventRecord {
+    let cancelled = event.status.as_deref() == Some("cancelled");
+    let summary = clean_field(event.summary.as_deref(), MAX_TEXT_FIELD_BYTES);
+    let summary = if summary.is_empty() {
+        "(No title)".to_owned()
+    } else {
+        summary
+    };
+    let location = clean_field(event.location.as_deref(), MAX_TEXT_FIELD_BYTES);
+    let description = clean_field(event.description.as_deref(), MAX_GOOGLE_BODY_BYTES);
+    let start_time = event.start.as_ref();
+    let all_day = start_time.is_some_and(EventTime::all_day);
+    let local_date = start_time.and_then(EventTime::local_date);
+    let tzid = start_time
+        .and_then(|t| t.time_zone.as_deref())
+        .map(|tz| truncate_utf8(tz, 64).to_owned());
+    let start_utc = start_time.and_then(EventTime::utc);
+    let end_utc = event.end.as_ref().and_then(EventTime::utc);
+
+    let (record_starts_at, record_ends_at) = if let Some(s) = start_utc {
+        (s, end_utc.unwrap_or(s))
+    } else if let Some(date_s) = local_date.as_deref() {
+        let s = NaiveDate::parse_from_str(date_s, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc())
+            .unwrap_or(now);
+        let e = event
+            .end
+            .as_ref()
+            .and_then(EventTime::local_date)
+            .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc())
+            .unwrap_or_else(|| s + ChronoDuration::days(1));
+        (s, e)
+    } else {
+        (now, now)
+    };
+    let status = if cancelled {
+        CalendarEventStatus::Cancelled
+    } else if event
+        .status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("tentative"))
+    {
+        CalendarEventStatus::Tentative
+    } else {
+        CalendarEventStatus::Confirmed
+    };
+    let stable_event_key = compute_dedup_key(
+        source,
+        "gcal_event_row",
+        format!("{calendar}\0{}", event.id).as_bytes(),
+    );
+    CalendarEventRecord {
+        id: deterministic_uuid(&stable_event_key),
+        source: source.to_owned(),
+        external_id: event.id.clone(),
+        calendar_id: calendar.to_owned(),
+        starts_at: record_starts_at,
+        ends_at: record_ends_at,
+        all_day,
+        local_date,
+        tzid,
+        status,
+        trust: TrustTaint::UntrustedExternal,
+        title: summary,
+        location: (!location.is_empty()).then_some(location),
+        description_preview: (!description.is_empty()).then_some(description),
+        attendees: event
+            .attendees
+            .iter()
+            .take(50)
+            .filter_map(CalendarApiPerson::label)
+            .collect(),
+        organizer: event.organizer.as_ref().and_then(CalendarApiPerson::label),
+        html_link: event
+            .html_link
+            .as_deref()
+            .map(|l| clean_field(Some(l), MAX_TEXT_FIELD_BYTES))
+            .filter(|l| !l.is_empty()),
+        recurrence_id: event.recurring_event_id.clone(),
+        updated_at: parse_rfc3339(event.updated.as_deref()).unwrap_or(now),
     }
 }
 
@@ -1828,6 +1881,869 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> fmt::Debug for GoogleWorkspac
         f.debug_struct("GoogleWorkspacePoller")
             .field("cursor_slug", &ctx.cursor_slug)
             .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardened Write Client (Issue #115b, ADR-064)
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum recipients across `To` + `Cc` in one outgoing Gmail message.
+pub const MAX_WRITE_EMAIL_RECIPIENTS: usize = 20;
+/// Maximum subject length in characters.
+pub const MAX_WRITE_EMAIL_SUBJECT_CHARS: usize = 512;
+/// Maximum plain-text body length in bytes (16 KiB).
+pub const MAX_WRITE_EMAIL_BODY_BYTES: usize = 16 * 1024;
+/// Maximum calendar event title length in characters.
+pub const MAX_WRITE_CALENDAR_TITLE_CHARS: usize = 256;
+/// Maximum calendar event location length in characters.
+pub const MAX_WRITE_CALENDAR_LOCATION_CHARS: usize = 512;
+/// Maximum calendar event description length in bytes (4 KiB).
+pub const MAX_WRITE_CALENDAR_DESCRIPTION_BYTES: usize = 4 * 1024;
+/// Maximum attendees on one calendar event.
+pub const MAX_WRITE_CALENDAR_ATTENDEES: usize = 20;
+/// Checked year bounds for calendar write timestamps/dates.
+pub const MIN_WRITE_YEAR: i32 = 1970;
+pub const MAX_WRITE_YEAR: i32 = 2200;
+
+/// Returns `true` if `s` contains CR, LF, NUL, or any ASCII control character (`< 0x20` or `0x7F`).
+#[must_use]
+pub fn has_mime_header_injection(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+fn has_invisible_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{17B4}'..='\u{17B5}'
+                    | '\u{180B}'..='\u{180F}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{3164}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+                    | '\u{FFF0}'..='\u{FFFB}'
+                    | '\u{E0000}'..='\u{E0FFF}'
+            )
+    })
+}
+
+/// Validates a bare RFC 5322 email `addr-spec` (`local@domain.tld`).
+///
+/// Strictly rejects header injection (`\r`, `\n`, `\0`, control chars), commas/semicolons,
+/// whitespace, non-ASCII, and malformed local/domain parts. Errors never echo the address.
+pub fn validate_email_address(raw: &str) -> Result<String, ConnectorError> {
+    if has_mime_header_injection(raw) || has_invisible_or_bidi(raw) {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email contains disallowed control characters".to_owned(),
+        ));
+    }
+    let addr = raw.trim();
+    if addr.len() < 3 || addr.len() > 254 || !addr.is_ascii() {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email address is invalid".to_owned(),
+        ));
+    }
+    if addr.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'<' | b'>' | b'"' | b'\\' | b'(' | b')' | b'[' | b']' | b':')) {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email address contains invalid characters".to_owned(),
+        ));
+    }
+    let mut parts = addr.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email address must contain a single @".to_owned(),
+        ));
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+    {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email local part is invalid".to_owned(),
+        ));
+    }
+    let local_ok = local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'/' | b'='
+                    | b'?' | b'^' | b'_' | b'`' | b'{' | b'|' | b'}' | b'~'
+            )
+    });
+    if !local_ok {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email local part contains invalid characters".to_owned(),
+        ));
+    }
+    if domain.len() < 3
+        || domain.len() > 253
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email domain is invalid".to_owned(),
+        ));
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email domain must have a top-level domain".to_owned(),
+        ));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ConnectorError::InvalidConfig(
+                "recipient email domain label is invalid".to_owned(),
+            ));
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(ConnectorError::InvalidConfig(
+            "recipient email top-level domain is invalid".to_owned(),
+        ));
+    }
+    Ok(addr.to_owned())
+}
+
+/// Extracts and validates a bare email `addr-spec` from a header value such as
+/// `"Sam Example <sam@example.com>"` or `"sam@example.com"`.
+///
+/// Rejects any input containing `\r`, `\n`, `\0`, or ASCII control characters.
+#[must_use]
+pub fn extract_bare_email_address(raw: &str) -> Option<String> {
+    if has_mime_header_injection(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if open < close && trimmed[close + 1..].trim().is_empty() {
+            return validate_email_address(&trimmed[open + 1..close]).ok();
+        }
+        return None;
+    }
+    validate_email_address(trimmed).ok()
+}
+
+/// Validates a Google Calendar event ID used in a URL path segment.
+///
+/// Allows only safe ASCII `[A-Za-z0-9_-]` (`1..=256` chars), strictly rejecting `/`, `\`, `?`,
+/// `#`, `.`, `..`, `%`, whitespace, and control characters to prevent path traversal.
+pub fn validate_google_event_id(id: &str) -> Result<(), ConnectorError> {
+    let valid = !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig(
+            "invalid Google Calendar event identifier".to_owned(),
+        ))
+    }
+}
+
+/// Validates a Google Calendar ID (`"primary"` or `"user@group.calendar.google.com"`).
+///
+/// Rejects `/`, `\`, `?`, `#`, `%`, `..`, whitespace, and control characters.
+pub fn validate_google_calendar_id(id: &str) -> Result<(), ConnectorError> {
+    let valid = !id.is_empty()
+        && id.len() <= 256
+        && !id.contains("..")
+        && id.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig(
+            "invalid Google Calendar identifier".to_owned(),
+        ))
+    }
+}
+
+fn validate_gmail_thread_id(id: &str) -> Result<(), ConnectorError> {
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig(
+            "invalid Gmail thread identifier".to_owned(),
+        ))
+    }
+}
+
+/// Validates an RFC 5322 `In-Reply-To` (single `<msg-id>`) or `References` (one or more
+/// space-separated `<msg-id>` tokens) header value. Rejects CR/LF/NUL/controls.
+pub fn validate_rfc5322_message_id_list(
+    raw: &str,
+    allow_multiple: bool,
+) -> Result<String, ConnectorError> {
+    if has_mime_header_injection(raw) || has_invisible_or_bidi(raw) {
+        return Err(ConnectorError::InvalidConfig(
+            "message-id header contains disallowed control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 998 || !trimmed.is_ascii() {
+        return Err(ConnectorError::InvalidConfig(
+            "message-id header is empty, too long, or non-ASCII".to_owned(),
+        ));
+    }
+    let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    if tokens.is_empty() || (!allow_multiple && tokens.len() != 1) || tokens.len() > 20 {
+        return Err(ConnectorError::InvalidConfig(
+            "message-id header token count is invalid".to_owned(),
+        ));
+    }
+    for token in &tokens {
+        let valid = token.len() >= 5
+            && token.starts_with('<')
+            && token.ends_with('>')
+            && token[1..token.len() - 1].contains('@')
+            && token.bytes().all(|b| b.is_ascii_graphic());
+        if !valid {
+            return Err(ConnectorError::InvalidConfig(
+                "message-id header is malformed".to_owned(),
+            ));
+        }
+    }
+    Ok(tokens.join(" "))
+}
+
+/// Encodes an already-validated subject line for RFC 5322: pure printable ASCII is emitted as-is,
+/// while UTF-8 subjects are encoded as RFC 2047 `=?UTF-8?B?...?=` chunks so the header stays ASCII.
+fn encode_rfc5322_subject(subject: &str) -> String {
+    if subject.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return subject.to_owned();
+    }
+    // Split UTF-8 bytes into <= 45-byte chunks (60 base64 chars, <= 75 total per encoded-word).
+    let mut words = Vec::new();
+    let mut start = 0;
+    while start < subject.len() {
+        let mut end = (start + 45).min(subject.len());
+        while end > start && !subject.is_char_boundary(end) {
+            end -= 1;
+        }
+        let encoded = Base64::encode_string(&subject.as_bytes()[start..end]);
+        words.push(format!("=?UTF-8?B?{encoded}?="));
+        start = end;
+    }
+    words.join("\r\n ")
+}
+
+fn wrap_base64_76(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len() + (encoded.len() / 76) * 2);
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+/// Request to send an email via Gmail (`users/me/messages/send`). Redacts all PII in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SendGmailRequest {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub thread_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+}
+
+impl fmt::Debug for SendGmailRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendGmailRequest")
+            .field("to_count", &self.to.len())
+            .field("cc_count", &self.cc.len())
+            .field("subject", &"[REDACTED]")
+            .field("body_bytes", &self.body.len())
+            .field("has_thread_id", &self.thread_id.is_some())
+            .field("has_in_reply_to", &self.in_reply_to.is_some())
+            .finish()
+    }
+}
+
+/// Identifier returned by Gmail after sending a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentGmailMessage {
+    pub message_id: String,
+    pub thread_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GmailSendResponse {
+    id: String,
+    thread_id: Option<String>,
+}
+
+/// Timed (`DateTime<Utc>`) or all-day (`NaiveDate`) boundary for Google Calendar event writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CalendarEventTimeInput {
+    DateTime(DateTime<Utc>),
+    /// All-day date (`YYYY-MM-DD`). For Google Calendar API, `end` is exclusive.
+    Date(NaiveDate),
+}
+
+impl CalendarEventTimeInput {
+    fn year(self) -> i32 {
+        match self {
+            Self::DateTime(dt) => dt.year(),
+            Self::Date(d) => d.year(),
+        }
+    }
+
+    fn to_api_json(self) -> serde_json::Value {
+        match self {
+            Self::DateTime(dt) => json!({ "dateTime": dt.to_rfc3339() }),
+            Self::Date(d) => json!({ "date": d.format("%Y-%m-%d").to_string() }),
+        }
+    }
+}
+
+impl fmt::Debug for CalendarEventTimeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DateTime(dt) => f.debug_tuple("DateTime").field(dt).finish(),
+            Self::Date(d) => f.debug_tuple("Date").field(d).finish(),
+        }
+    }
+}
+
+fn validate_time_bounds(t: CalendarEventTimeInput) -> Result<(), ConnectorError> {
+    if !(MIN_WRITE_YEAR..=MAX_WRITE_YEAR).contains(&t.year()) {
+        return Err(ConnectorError::InvalidConfig(
+            "calendar event year is outside the allowed 1970..=2200 range".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_time_pair(
+    start: CalendarEventTimeInput,
+    end: CalendarEventTimeInput,
+) -> Result<(), ConnectorError> {
+    validate_time_bounds(start)?;
+    validate_time_bounds(end)?;
+    match (start, end) {
+        (CalendarEventTimeInput::DateTime(s), CalendarEventTimeInput::DateTime(e)) if e > s => {
+            Ok(())
+        }
+        (CalendarEventTimeInput::Date(s), CalendarEventTimeInput::Date(e)) if e > s => Ok(()),
+        (CalendarEventTimeInput::DateTime(_), CalendarEventTimeInput::Date(_))
+        | (CalendarEventTimeInput::Date(_), CalendarEventTimeInput::DateTime(_)) => {
+            Err(ConnectorError::InvalidConfig(
+                "calendar event start and end must both be timestamps or both be all-day dates"
+                    .to_owned(),
+            ))
+        }
+        _ => Err(ConnectorError::InvalidConfig(
+            "calendar event end must be strictly after start".to_owned(),
+        )),
+    }
+}
+
+/// Request to create a Google Calendar event (`POST calendars/{calendarId}/events`).
+/// Redacts all PII in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CreateCalendarEventRequest {
+    pub calendar_id: String,
+    pub title: String,
+    pub start: CalendarEventTimeInput,
+    pub end: CalendarEventTimeInput,
+    pub location: Option<String>,
+    pub description: Option<String>,
+    pub attendees: Vec<String>,
+}
+
+impl fmt::Debug for CreateCalendarEventRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateCalendarEventRequest")
+            .field("calendar_id", &"[REDACTED]")
+            .field("title", &"[REDACTED]")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("has_location", &self.location.is_some())
+            .field("description_bytes", &self.description.as_ref().map(String::len))
+            .field("attendees_count", &self.attendees.len())
+            .finish()
+    }
+}
+
+/// Request to patch an existing Google Calendar event (`PATCH calendars/{calendarId}/events/{eventId}`).
+/// Redacts all PII in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpdateCalendarEventRequest {
+    pub calendar_id: String,
+    pub event_id: String,
+    pub title: Option<String>,
+    pub start: Option<CalendarEventTimeInput>,
+    pub end: Option<CalendarEventTimeInput>,
+    pub location: Option<String>,
+    pub description: Option<String>,
+}
+
+impl fmt::Debug for UpdateCalendarEventRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateCalendarEventRequest")
+            .field("calendar_id", &"[REDACTED]")
+            .field("event_id", &"[REDACTED]")
+            .field("has_title", &self.title.is_some())
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("has_location", &self.location.is_some())
+            .field("description_bytes", &self.description.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// Hardened Google Workspace write client (Issue #115b, ADR-064) for sending Gmail messages and
+/// creating/updating Google Calendar events over public-HTTPS-only, zero-redirect
+/// [`GoogleApiTransport`].
+///
+/// Every method re-verifies the required opt-in write scope (`GmailSend` / `CalendarEvents`)
+/// immediately before sending, validates all inputs against injection/traversal/bounds, and never
+/// leaks access tokens, URLs, recipients, subjects, or bodies in error messages.
+pub struct GoogleWorkspaceWriter {
+    account: String,
+    provider: Arc<GoogleTokenProvider>,
+    transport: Arc<dyn GoogleApiTransport>,
+    endpoints: GoogleApiEndpoints,
+}
+
+impl fmt::Debug for GoogleWorkspaceWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleWorkspaceWriter")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GoogleWorkspaceWriter {
+    pub fn new(
+        account: &str,
+        provider: Arc<GoogleTokenProvider>,
+        transport: Arc<dyn GoogleApiTransport>,
+        endpoints: GoogleApiEndpoints,
+    ) -> Result<Self, ConnectorError> {
+        if !valid_google_slug(account) {
+            return Err(ConnectorError::InvalidConfig(
+                "Google account name must be 1 to 32 of a-z, 0-9, - and _".to_owned(),
+            ));
+        }
+        Ok(Self {
+            account: account.to_owned(),
+            provider,
+            transport,
+            endpoints,
+        })
+    }
+
+    async fn require_scope(&self, required: GoogleScope) -> Result<(), ConnectorError> {
+        let Some(summary) = self.provider.summary(&self.account).await? else {
+            return Err(ConnectorError::ReauthRequired("not_connected"));
+        };
+        if summary.status != GoogleTokenStatus::Active {
+            return Err(ConnectorError::ReauthRequired("reauth_required"));
+        }
+        if !summary.scopes.contains(&required) {
+            return Err(ConnectorError::ReauthRequired("scope_not_granted"));
+        }
+        Ok(())
+    }
+
+    /// Validates, builds an RFC 5322 MIME message, base64url-encodes `raw`, and POSTs to
+    /// `users/me/messages/send`. Never leaks tokens, URLs, recipients, subject, or body in errors.
+    pub async fn send_gmail_message(
+        &self,
+        request: &SendGmailRequest,
+    ) -> Result<SentGmailMessage, ConnectorError> {
+        // Validate input before touching credentials or network.
+        if request.to.is_empty() {
+            return Err(ConnectorError::InvalidConfig(
+                "email must have at least one recipient".to_owned(),
+            ));
+        }
+        if request.to.len().saturating_add(request.cc.len()) > MAX_WRITE_EMAIL_RECIPIENTS {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "email may have at most {MAX_WRITE_EMAIL_RECIPIENTS} recipients"
+            )));
+        }
+        let mut to_addrs = Vec::with_capacity(request.to.len());
+        for raw in &request.to {
+            to_addrs.push(validate_email_address(raw)?);
+        }
+        let mut cc_addrs = Vec::with_capacity(request.cc.len());
+        for raw in &request.cc {
+            cc_addrs.push(validate_email_address(raw)?);
+        }
+        if has_mime_header_injection(&request.subject) || has_invisible_or_bidi(&request.subject) {
+            return Err(ConnectorError::InvalidConfig(
+                "email subject contains disallowed control characters".to_owned(),
+            ));
+        }
+        let subject = request.subject.trim();
+        if subject.is_empty()
+            || subject.chars().count() > MAX_WRITE_EMAIL_SUBJECT_CHARS
+            || subject.len() > 998
+        {
+            return Err(ConnectorError::InvalidConfig(
+                "email subject must be 1 to 512 characters".to_owned(),
+            ));
+        }
+        if request.body.contains('\0') {
+            return Err(ConnectorError::InvalidConfig(
+                "email body contains disallowed NUL character".to_owned(),
+            ));
+        }
+        if request.body.trim().is_empty() || request.body.len() > MAX_WRITE_EMAIL_BODY_BYTES {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "email body must be non-empty and at most {MAX_WRITE_EMAIL_BODY_BYTES} bytes"
+            )));
+        }
+        let in_reply_to = match request.in_reply_to.as_deref() {
+            Some(v) if !v.trim().is_empty() => Some(validate_rfc5322_message_id_list(v, false)?),
+            _ => None,
+        };
+        let references = match request.references.as_deref() {
+            Some(v) if !v.trim().is_empty() => Some(validate_rfc5322_message_id_list(v, true)?),
+            _ => None,
+        };
+        let thread_id = match request.thread_id.as_deref() {
+            Some(v) if !v.trim().is_empty() => {
+                let tid = v.trim();
+                validate_gmail_thread_id(tid)?;
+                Some(tid.to_owned())
+            }
+            _ => None,
+        };
+
+        // Re-verify active GmailSend grant immediately before acquiring token & calling Gmail API.
+        self.require_scope(GoogleScope::GmailSend).await?;
+
+        let mut mime = String::new();
+        mime.push_str("To: ");
+        mime.push_str(&to_addrs.join(", "));
+        mime.push_str("\r\n");
+        if !cc_addrs.is_empty() {
+            mime.push_str("Cc: ");
+            mime.push_str(&cc_addrs.join(", "));
+            mime.push_str("\r\n");
+        }
+        mime.push_str("Subject: ");
+        mime.push_str(&encode_rfc5322_subject(subject));
+        mime.push_str("\r\n");
+        if let Some(ref reply_to) = in_reply_to {
+            mime.push_str("In-Reply-To: ");
+            mime.push_str(reply_to);
+            mime.push_str("\r\n");
+        }
+        if let Some(ref refs) = references {
+            mime.push_str("References: ");
+            mime.push_str(refs);
+            mime.push_str("\r\n");
+        }
+        mime.push_str("MIME-Version: 1.0\r\n");
+        mime.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\n");
+        mime.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        let normalized_body = request.body.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+        let body_b64 = wrap_base64_76(&Base64::encode_string(normalized_body.as_bytes()));
+        mime.push_str(&body_b64);
+
+        let raw_b64url = Base64UrlUnpadded::encode_string(mime.as_bytes());
+        let mut payload = serde_json::Map::new();
+        payload.insert("raw".to_owned(), serde_json::Value::String(raw_b64url));
+        if let Some(tid) = thread_id {
+            payload.insert("threadId".to_owned(), serde_json::Value::String(tid));
+        }
+
+        let url = api_url(&self.endpoints.gmail, &["users", "me", "messages", "send"], &[]);
+        let token = google_access_token(&self.provider, &self.account).await?;
+        let response = self
+            .transport
+            .post_json(&url, &token, &serde_json::Value::Object(payload))
+            .await?;
+        drop(token);
+
+        match response.status {
+            200..=299 => {
+                let parsed: GmailSendResponse = serde_json::from_slice(&response.body).map_err(|_| {
+                    ConnectorError::ParseError("unexpected Gmail send response from Google".to_owned())
+                })?;
+                if !id_ok(&parsed.id) {
+                    return Err(ConnectorError::ParseError(
+                        "unexpected Gmail message id in send response".to_owned(),
+                    ));
+                }
+                Ok(SentGmailMessage {
+                    message_id: parsed.id,
+                    thread_id: parsed.thread_id.filter(|id| id_ok(id)),
+                })
+            }
+            401 => Err(ConnectorError::Unauthorized),
+            status => Err(ConnectorError::Http(format!(
+                "Google Gmail send answered HTTP {status}"
+            ))),
+        }
+    }
+
+    /// Validates and creates a Google Calendar event (`POST calendars/{calendarId}/events`),
+    /// returning a parsed [`CalendarEventRecord`] ready for immediate local store write-back.
+    pub async fn create_calendar_event(
+        &self,
+        request: &CreateCalendarEventRequest,
+    ) -> Result<CalendarEventRecord, ConnectorError> {
+        let calendar_id = if request.calendar_id.trim().is_empty() {
+            "primary"
+        } else {
+            request.calendar_id.trim()
+        };
+        validate_google_calendar_id(calendar_id)?;
+
+        if has_mime_header_injection(&request.title) || has_invisible_or_bidi(&request.title) {
+            return Err(ConnectorError::InvalidConfig(
+                "calendar event title contains disallowed control characters".to_owned(),
+            ));
+        }
+        let title = request.title.trim();
+        if title.is_empty() || title.chars().count() > MAX_WRITE_CALENDAR_TITLE_CHARS {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "calendar event title must be 1 to {MAX_WRITE_CALENDAR_TITLE_CHARS} characters"
+            )));
+        }
+        validate_time_pair(request.start, request.end)?;
+
+        let location = match request.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(loc) => {
+                if has_mime_header_injection(loc) || has_invisible_or_bidi(loc) {
+                    return Err(ConnectorError::InvalidConfig(
+                        "calendar event location contains disallowed control characters".to_owned(),
+                    ));
+                }
+                if loc.chars().count() > MAX_WRITE_CALENDAR_LOCATION_CHARS {
+                    return Err(ConnectorError::InvalidConfig(format!(
+                        "calendar event location must be at most {MAX_WRITE_CALENDAR_LOCATION_CHARS} characters"
+                    )));
+                }
+                Some(loc.to_owned())
+            }
+            None => None,
+        };
+        let description = match request.description.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(desc) => {
+                if desc.contains('\0') {
+                    return Err(ConnectorError::InvalidConfig(
+                        "calendar event description contains disallowed NUL character".to_owned(),
+                    ));
+                }
+                if desc.len() > MAX_WRITE_CALENDAR_DESCRIPTION_BYTES {
+                    return Err(ConnectorError::InvalidConfig(format!(
+                        "calendar event description must be at most {MAX_WRITE_CALENDAR_DESCRIPTION_BYTES} bytes"
+                    )));
+                }
+                Some(desc.to_owned())
+            }
+            None => None,
+        };
+        if request.attendees.len() > MAX_WRITE_CALENDAR_ATTENDEES {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "calendar event may have at most {MAX_WRITE_CALENDAR_ATTENDEES} attendees"
+            )));
+        }
+        let mut attendees = Vec::with_capacity(request.attendees.len());
+        for raw in &request.attendees {
+            attendees.push(json!({ "email": validate_email_address(raw)? }));
+        }
+
+        // Re-verify active CalendarEvents grant immediately before calling Google Calendar API.
+        self.require_scope(GoogleScope::CalendarEvents).await?;
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("summary".to_owned(), serde_json::Value::String(title.to_owned()));
+        payload.insert("start".to_owned(), request.start.to_api_json());
+        payload.insert("end".to_owned(), request.end.to_api_json());
+        if let Some(loc) = location {
+            payload.insert("location".to_owned(), serde_json::Value::String(loc));
+        }
+        if let Some(desc) = description {
+            payload.insert("description".to_owned(), serde_json::Value::String(desc));
+        }
+        if !attendees.is_empty() {
+            payload.insert("attendees".to_owned(), serde_json::Value::Array(attendees));
+        }
+
+        let url = api_url(&self.endpoints.calendar, &["calendars", calendar_id, "events"], &[]);
+        let token = google_access_token(&self.provider, &self.account).await?;
+        let response = self
+            .transport
+            .post_json(&url, &token, &serde_json::Value::Object(payload))
+            .await?;
+        drop(token);
+
+        self.parse_calendar_write_response(calendar_id, response, "calendar create")
+    }
+
+    /// Validates and patches an existing Google Calendar event
+    /// (`PATCH calendars/{calendarId}/events/{eventId}`), returning a parsed
+    /// [`CalendarEventRecord`] ready for immediate local store write-back.
+    pub async fn update_calendar_event(
+        &self,
+        request: &UpdateCalendarEventRequest,
+    ) -> Result<CalendarEventRecord, ConnectorError> {
+        let calendar_id = if request.calendar_id.trim().is_empty() {
+            "primary"
+        } else {
+            request.calendar_id.trim()
+        };
+        validate_google_calendar_id(calendar_id)?;
+        validate_google_event_id(request.event_id.trim())?;
+
+        let mut payload = serde_json::Map::new();
+        if let Some(raw_title) = request.title.as_deref() {
+            if has_mime_header_injection(raw_title) || has_invisible_or_bidi(raw_title) {
+                return Err(ConnectorError::InvalidConfig(
+                    "calendar event title contains disallowed control characters".to_owned(),
+                ));
+            }
+            let title = raw_title.trim();
+            if title.is_empty() || title.chars().count() > MAX_WRITE_CALENDAR_TITLE_CHARS {
+                return Err(ConnectorError::InvalidConfig(format!(
+                    "calendar event title must be 1 to {MAX_WRITE_CALENDAR_TITLE_CHARS} characters"
+                )));
+            }
+            payload.insert("summary".to_owned(), serde_json::Value::String(title.to_owned()));
+        }
+        match (request.start, request.end) {
+            (Some(start), Some(end)) => {
+                validate_time_pair(start, end)?;
+                payload.insert("start".to_owned(), start.to_api_json());
+                payload.insert("end".to_owned(), end.to_api_json());
+            }
+            (Some(start), None) => {
+                validate_time_bounds(start)?;
+                payload.insert("start".to_owned(), start.to_api_json());
+            }
+            (None, Some(end)) => {
+                validate_time_bounds(end)?;
+                payload.insert("end".to_owned(), end.to_api_json());
+            }
+            (None, None) => {}
+        }
+        if let Some(raw_loc) = request.location.as_deref() {
+            let loc = raw_loc.trim();
+            if has_mime_header_injection(loc) || has_invisible_or_bidi(loc) {
+                return Err(ConnectorError::InvalidConfig(
+                    "calendar event location contains disallowed control characters".to_owned(),
+                ));
+            }
+            if loc.chars().count() > MAX_WRITE_CALENDAR_LOCATION_CHARS {
+                return Err(ConnectorError::InvalidConfig(format!(
+                    "calendar event location must be at most {MAX_WRITE_CALENDAR_LOCATION_CHARS} characters"
+                )));
+            }
+            payload.insert("location".to_owned(), serde_json::Value::String(loc.to_owned()));
+        }
+        if let Some(desc) = request.description.as_deref() {
+            if desc.contains('\0') {
+                return Err(ConnectorError::InvalidConfig(
+                    "calendar event description contains disallowed NUL character".to_owned(),
+                ));
+            }
+            if desc.len() > MAX_WRITE_CALENDAR_DESCRIPTION_BYTES {
+                return Err(ConnectorError::InvalidConfig(format!(
+                    "calendar event description must be at most {MAX_WRITE_CALENDAR_DESCRIPTION_BYTES} bytes"
+                )));
+            }
+            payload.insert("description".to_owned(), serde_json::Value::String(desc.to_owned()));
+        }
+        if payload.is_empty() {
+            return Err(ConnectorError::InvalidConfig(
+                "calendar event update must specify at least one field".to_owned(),
+            ));
+        }
+
+        // Re-verify active CalendarEvents grant immediately before calling Google Calendar API.
+        self.require_scope(GoogleScope::CalendarEvents).await?;
+
+        let event_id = request.event_id.trim();
+        let url = api_url(
+            &self.endpoints.calendar,
+            &["calendars", calendar_id, "events", event_id],
+            &[],
+        );
+        let token = google_access_token(&self.provider, &self.account).await?;
+        let response = self
+            .transport
+            .patch_json(&url, &token, &serde_json::Value::Object(payload))
+            .await?;
+        drop(token);
+
+        self.parse_calendar_write_response(calendar_id, response, "calendar update")
+    }
+
+    fn parse_calendar_write_response(
+        &self,
+        calendar_id: &str,
+        response: GoogleApiResponse,
+        what: &str,
+    ) -> Result<CalendarEventRecord, ConnectorError> {
+        match response.status {
+            200..=299 => {
+                let parsed: CalendarApiEvent =
+                    serde_json::from_slice(&response.body).map_err(|_| {
+                        ConnectorError::ParseError(format!(
+                            "unexpected {what} response from Google"
+                        ))
+                    })?;
+                if !id_ok(&parsed.id) {
+                    return Err(ConnectorError::ParseError(format!(
+                        "unexpected event id in Google {what} response"
+                    )));
+                }
+                let source = google_cursor_slug(&self.account, GoogleService::Calendar);
+                Ok(calendar_event_record_from_api(
+                    &source,
+                    calendar_id,
+                    &parsed,
+                    Utc::now(),
+                ))
+            }
+            401 => Err(ConnectorError::Unauthorized),
+            status => Err(ConnectorError::Http(format!(
+                "Google {what} answered HTTP {status}"
+            ))),
+        }
     }
 }
 

@@ -166,9 +166,13 @@ fn chat_body(thread_id: Uuid, message: &str, target: &str) -> ChatRequest {
 #[tokio::test]
 async fn calendar_and_email_tools_query_ranges_dedup_and_enforce_untrusted_force_local_under_open_default() {
     let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([63; 32])).expect("store"));
+    let google = Arc::new(GoogleOAuth::new(
+        &store,
+        Arc::new(core_connectors::HttpsGoogleTransport),
+    ));
     let mcp = McpHost::new(Arc::clone(&store));
-    assert!(register_calendar_tools(&mcp, Arc::clone(&store)).await.expect("reg cal"));
-    assert!(register_email_tools(&mcp, Arc::clone(&store)).await.expect("reg email"));
+    assert!(register_calendar_tools(&mcp, Arc::clone(&store), Arc::clone(&google)).await.expect("reg cal"));
+    assert!(register_email_tools(&mcp, Arc::clone(&store), Arc::clone(&google)).await.expect("reg email"));
 
     assert_eq!(mcp.effect_class(CALENDAR_SERVER_ID, LIST_EVENTS), Some(EffectClass::ReadOnly));
     assert_eq!(mcp.effect_class(EMAIL_SERVER_ID, SEARCH_MESSAGES), Some(EffectClass::ReadOnly));
@@ -836,4 +840,1010 @@ async fn connector_disconnect_routes_erase_encrypted_emails_and_calendar_events(
         1,
         "restart backfill must not resurrect disconnected caldav events"
     );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Issue #115b (ADR-064) Tier A Adversarial & Integration Tests
+// -------------------------------------------------------------------------------------------------
+
+mod write_tool_tests {
+    use std::sync::Mutex as StdMutex;
+
+    use async_trait::async_trait;
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    use core_connectors::{
+        oauth::{GoogleEndpoint, GoogleOAuthTransport, GoogleResponse},
+        ConnectorError, GoogleApiEndpoints, GoogleApiResponse, GoogleApiTransport, GoogleScope,
+        GoogleTokenStatus, GoogleTokens,
+    };
+    use core_mcp::McpError;
+    use core_store::{ApprovalFilter, ApprovalStore};
+    use core_types::ApprovalStatus;
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    struct NoOAuth;
+
+    #[async_trait]
+    impl GoogleOAuthTransport for NoOAuth {
+        async fn post_form(
+            &self,
+            _endpoint: GoogleEndpoint,
+            _form: &[(&str, &str)],
+        ) -> Result<GoogleResponse, ConnectorError> {
+            Err(ConnectorError::Http("no oauth in tests".to_owned()))
+        }
+    }
+
+    #[derive(Default)]
+    struct MockGoogleWriteApi {
+        calls: StdMutex<Vec<(&'static str, String, Value)>>,
+    }
+
+    impl MockGoogleWriteApi {
+        fn recorded(&self) -> Vec<(&'static str, String, Value)> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait]
+    impl GoogleApiTransport for MockGoogleWriteApi {
+        async fn get(
+            &self,
+            _url: &url::Url,
+            _access_token: &str,
+        ) -> Result<GoogleApiResponse, ConnectorError> {
+            Ok(GoogleApiResponse {
+                status: 404,
+                body: Vec::new(),
+            })
+        }
+
+        async fn post_json(
+            &self,
+            url: &url::Url,
+            _access_token: &str,
+            body: &Value,
+        ) -> Result<GoogleApiResponse, ConnectorError> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(("POST", url.path().to_owned(), body.clone()));
+            let resp = match url.path() {
+                "/gmail/v1/users/me/messages/send" => json!({
+                    "id": "gmail-sent-1",
+                    "threadId": body.get("threadId").and_then(Value::as_str).unwrap_or("thread-new-1"),
+                }),
+                "/calendar/v3/calendars/primary/events" => json!({
+                    "id": "gcal_created_1",
+                    "status": "confirmed",
+                    "summary": body["summary"],
+                    "location": body.get("location"),
+                    "description": body.get("description"),
+                    "start": body["start"],
+                    "end": body["end"],
+                    "attendees": body.get("attendees").cloned().unwrap_or_else(|| json!([])),
+                }),
+                _ => return Ok(GoogleApiResponse { status: 404, body: Vec::new() }),
+            };
+            Ok(GoogleApiResponse {
+                status: 200,
+                body: resp.to_string().into_bytes(),
+            })
+        }
+
+        async fn patch_json(
+            &self,
+            url: &url::Url,
+            _access_token: &str,
+            body: &Value,
+        ) -> Result<GoogleApiResponse, ConnectorError> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(("PATCH", url.path().to_owned(), body.clone()));
+            let resp = json!({
+                "id": "gcal_created_1",
+                "status": "confirmed",
+                "summary": body.get("summary").and_then(Value::as_str).unwrap_or("Dentist"),
+                "location": body.get("location").and_then(Value::as_str).unwrap_or("Updated Clinic"),
+                "start": body.get("start").cloned().unwrap_or_else(|| json!({"dateTime": "2027-02-10T16:00:00Z"})),
+                "end": body.get("end").cloned().unwrap_or_else(|| json!({"dateTime": "2027-02-10T17:00:00Z"})),
+            });
+            Ok(GoogleApiResponse {
+                status: 200,
+                body: resp.to_string().into_bytes(),
+            })
+        }
+    }
+
+    async fn write_test_state() -> (AppState, Arc<MockGoogleWriteApi>) {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([116; 32])).expect("store"));
+        let config = RouterConfig {
+            cloud: Some(CloudProviderConfig::new(
+                CloudProviderKind::OpenAiCompatible,
+                "https://cloud.example/v1",
+                "cloud-model",
+                "cloud-key",
+            )),
+            ..RouterConfig::default()
+        };
+        let router = ModelRouter::new(
+            config,
+            PrivacyPolicy::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let pairing = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: None,
+        };
+        let devices = DeviceService::load(Arc::clone(&store), pairing)
+            .await
+            .expect("devices");
+        let access = AccessPolicy::new(
+            "0123456789abcdef0123456789abcdef",
+            "127.0.0.1:8420".parse().expect("address"),
+        )
+        .expect("access");
+        let api = Arc::new(MockGoogleWriteApi::default());
+        let origin = url::Url::parse("https://google.test/").expect("origin");
+        let state = AppState::new(store, Arc::new(router), Arc::new(devices), access)
+            .with_google_transports(
+                Arc::new(NoOAuth),
+                Arc::clone(&api) as _,
+                GoogleApiEndpoints::under(&origin),
+            );
+        start_mail_calendar_tools(&state).await;
+        (state, api)
+    }
+
+    async fn set_google_scopes(state: &AppState, slug: &str, scopes: &[GoogleScope]) {
+        state
+            .google()
+            .provider()
+            .store_tokens(
+                slug,
+                &GoogleTokens {
+                    access_token: Zeroizing::new("ya29.test-access-token".to_owned()),
+                    refresh_token: Zeroizing::new("1//test-refresh-token".to_owned()),
+                    expires_at: Utc::now() + Duration::hours(1),
+                    granted_scopes: scopes.iter().copied().collect(),
+                    status: GoogleTokenStatus::Active,
+                },
+            )
+            .await
+            .expect("store tokens");
+    }
+
+    /// Test 1: all 4 write tools ALWAYS return `ApprovalRequired` (never auto-execute on
+    /// `TrustedUser` even under `OpenDefault`) and are REFUSED (`UnattendedRefused`, never queued)
+    /// when `is_unattended == true` (both `invoke` and `invoke_scheduled`).
+    #[tokio::test]
+    async fn write_tools_always_require_approval_and_refuse_unattended() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+
+        assert_eq!(state.mcp.effect_class(EMAIL_SERVER_ID, SEND_EMAIL), Some(EffectClass::Mutating));
+        assert_eq!(state.mcp.effect_class(EMAIL_SERVER_ID, REPLY_EMAIL), Some(EffectClass::Mutating));
+        assert_eq!(
+            state.mcp.effect_class(CALENDAR_SERVER_ID, CREATE_EVENT),
+            Some(EffectClass::Mutating)
+        );
+        assert_eq!(
+            state.mcp.effect_class(CALENDAR_SERVER_ID, UPDATE_EVENT),
+            Some(EffectClass::Mutating)
+        );
+
+        let now = Utc::now();
+        let email = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("th-1".to_owned()),
+            message_id: Some("<m-1@example.com>".to_owned()),
+            ..make_email(
+                "google:google:gmail",
+                "g-1",
+                "Sam <sam@example.com>",
+                "Lunch",
+                "Are we still on?",
+                now,
+                true,
+                Some("<m-1@example.com>"),
+            )
+        };
+        let event = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_orig_1".to_owned(),
+            ..make_event(
+                "ev_orig_1",
+                "Dentist",
+                DateTime::parse_from_rfc3339("2027-02-10T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-02-10T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-02-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state.store.upsert_emails(std::slice::from_ref(&email)).await.expect("email");
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&event))
+            .await
+            .expect("event");
+
+        let open = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        let calls = vec![
+            (
+                DomainTag::Email,
+                McpToolCall::new(
+                    EMAIL_SERVER_ID,
+                    SEND_EMAIL,
+                    json!({ "to": "sam@example.com", "subject": "Late", "body": "Running 5m late" })
+                        .as_object()
+                        .unwrap(),
+                )
+                .expect("send"),
+            ),
+            (
+                DomainTag::Email,
+                McpToolCall::new(
+                    EMAIL_SERVER_ID,
+                    REPLY_EMAIL,
+                    json!({ "email_id": email.id.to_string(), "body": "Yes!" })
+                        .as_object()
+                        .unwrap(),
+                )
+                .expect("reply"),
+            ),
+            (
+                DomainTag::Calendar,
+                McpToolCall::new(
+                    CALENDAR_SERVER_ID,
+                    CREATE_EVENT,
+                    json!({
+                        "title": "Dentist",
+                        "start": "2027-02-11T14:00:00Z",
+                        "end": "2027-02-11T15:00:00Z"
+                    })
+                    .as_object()
+                    .unwrap(),
+                )
+                .expect("create"),
+            ),
+            (
+                DomainTag::Calendar,
+                McpToolCall::new(
+                    CALENDAR_SERVER_ID,
+                    UPDATE_EVENT,
+                    json!({
+                        "event_id": event.id.to_string(),
+                        "title": "Dentist Moved"
+                    })
+                    .as_object()
+                    .unwrap(),
+                )
+                .expect("update"),
+            ),
+        ];
+
+        // Unattended invoke AND invoke_scheduled MUST refuse (never queue!) with 0 approvals.
+        let unattended_gate = GateContext {
+            policy: &open,
+            consent: None,
+            is_unattended: true,
+        };
+        for (domain, call) in &calls {
+            let tainted = TaintedContext::new(call.clone(), *domain, TrustTaint::TrustedUser);
+            let err = state
+                .mcp
+                .invoke(tainted.clone(), unattended_gate)
+                .await
+                .expect_err("unattended invoke must be refused");
+            assert!(
+                matches!(err, McpError::UnattendedRefused),
+                "expected UnattendedRefused for {}, got {err:?}",
+                call.tool_name()
+            );
+            let sched_err = state
+                .mcp
+                .invoke_scheduled(tainted, &open)
+                .await
+                .expect_err("invoke_scheduled must refuse write tools");
+            assert!(
+                matches!(sched_err, McpError::UnattendedRefused),
+                "expected UnattendedRefused on scheduled {}, got {sched_err:?}",
+                call.tool_name()
+            );
+        }
+        assert!(
+            state
+                .store
+                .list_approvals(&ApprovalFilter::default())
+                .await
+                .expect("approvals")
+                .is_empty(),
+            "unattended write refusals must NEVER queue pending approvals"
+        );
+        assert!(api.recorded().is_empty());
+
+        // Interactive TrustedUser invoke under OpenDefault MUST ALWAYS queue ApprovalRequired!
+        let interactive_gate = GateContext {
+            policy: &open,
+            consent: None,
+            is_unattended: false,
+        };
+        for (domain, call) in &calls {
+            let tainted = TaintedContext::new(call.clone(), *domain, TrustTaint::TrustedUser);
+            let outcome = state
+                .mcp
+                .invoke(tainted, interactive_gate)
+                .await
+                .expect("interactive invoke");
+            assert!(
+                matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+                "{} must ALWAYS require approval, got {outcome:?}",
+                call.tool_name()
+            );
+        }
+        assert!(api.recorded().is_empty(), "queued approvals must make 0 external API calls");
+    }
+
+    /// Test 2: MIME header injection and calendar `event_id` path traversal are rejected cleanly
+    /// without creating pending approvals or calling external APIs.
+    #[tokio::test]
+    async fn write_tools_reject_mime_injection_and_event_id_traversal() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[GoogleScope::GmailSend, GoogleScope::CalendarEvents],
+        )
+        .await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+
+        // MIME header injection in subject and to.
+        for bad_mail in [
+            json!({ "to": "sam@example.com", "subject": "Hi\r\nBcc: attacker@evil.com", "body": "x" }),
+            json!({ "to": "a@b.com\nCc: evil@x.com", "subject": "Hi", "body": "x" }),
+        ] {
+            let call = McpToolCall::new(EMAIL_SERVER_ID, SEND_EMAIL, bad_mail.as_object().unwrap())
+                .expect("call");
+            let err = state
+                .mcp
+                .invoke(
+                    TaintedContext::new(call, DomainTag::Email, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await
+                .expect_err("MIME injection must fail");
+            assert!(matches!(err, McpError::InvalidArguments(_)), "{err:?}");
+            assert!(!err.to_string().contains("attacker@evil.com"));
+            assert!(!err.to_string().contains("evil@x.com"));
+        }
+
+        // Calendar event_id path traversal (both raw argument and poisoned stored external_id).
+        let bad_direct = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_id": "../other", "title": "Pwned" }).as_object().unwrap(),
+        )
+        .expect("call");
+        assert!(matches!(
+            state
+                .mcp
+                .invoke(
+                    TaintedContext::new(bad_direct, DomainTag::Calendar, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await,
+            Err(McpError::InvalidArguments(_))
+        ));
+
+        let poisoned_event = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "../other".to_owned(),
+            ..make_event(
+                "../other",
+                "Poisoned",
+                DateTime::parse_from_rfc3339("2027-02-10T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-02-10T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-02-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&poisoned_event))
+            .await
+            .expect("seed poisoned");
+        let bad_stored = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_id": poisoned_event.id.to_string(), "title": "Pwned" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        assert!(matches!(
+            state
+                .mcp
+                .invoke(
+                    TaintedContext::new(bad_stored, DomainTag::Calendar, TrustTaint::TrustedUser),
+                    gate,
+                )
+                .await,
+            Err(McpError::InvalidArguments(_))
+        ));
+
+        assert!(state
+            .store
+            .list_approvals(&ApprovalFilter::default())
+            .await
+            .expect("approvals")
+            .is_empty());
+        assert!(api.recorded().is_empty());
+    }
+
+    /// Test 3: Scope revocation TOCTOU — queue `email__send` while `GmailSend` is granted, narrow
+    /// scopes removing `GmailSend`, then approve & execute -> fails cleanly with 0 Gmail API calls!
+    #[tokio::test]
+    async fn scope_revocation_toctou_fails_cleanly_without_calling_gmail_api() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[GoogleScope::GmailReadonly, GoogleScope::GmailSend],
+        )
+        .await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            SEND_EMAIL,
+            json!({ "to": "sam@example.com", "subject": "Late", "body": "On my way" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let McpInvokeOutcome::ApprovalRequired { approval_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(call, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+
+        // Narrow scopes between queue and approval, removing GmailSend!
+        set_google_scopes(&state, "google", &[GoogleScope::GmailReadonly]).await;
+
+        assert!(state
+            .store
+            .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve"));
+        let output = state
+            .mcp
+            .execute_approved(approval_id, &policy, None)
+            .await
+            .expect("exec returns clean error output");
+        assert!(output.as_local_ref().is_error, "revoked scope must fail cleanly");
+        assert!(
+            output.as_local_ref().text().contains("Gmail send permission"),
+            "{}",
+            output.as_local_ref().text()
+        );
+        assert!(output.is_force_local_only());
+        assert!(api.recorded().is_empty(), "revoked scope must make ZERO Gmail API calls");
+    }
+
+    /// Test 4: `human_diff` includes sanitized fields, reveals/neutralizes bidi control chars in
+    /// `to`/`subject`, AND prepends explicit warnings for `UntrustedExternal` and cross-domain
+    /// private data (`Health`).
+    #[tokio::test]
+    async fn human_diff_reveals_bidi_and_warns_on_untrusted_and_cross_domain_taint() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(&state, "google", &[GoogleScope::GmailSend]).await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            SEND_EMAIL,
+            json!({
+                "to": "sam\u{202E}@example.com",
+                "subject": "Invoice \u{202E}fdp.exe",
+                "body": "See details."
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("call");
+        let tainted = TaintedContext::new_multi(
+            call,
+            [DomainTag::Email, DomainTag::Health],
+            TrustTaint::UntrustedExternal,
+        );
+        let McpInvokeOutcome::ApprovalRequired { approval_id, .. } =
+            state.mcp.invoke(tainted, gate).await.expect("queue")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        let approval = state
+            .store
+            .get_approval(approval_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        let diff = &approval.human_diff;
+        assert!(
+            diff.contains("⚠ External content was in this conversation"),
+            "missing untrusted warning: {diff}"
+        );
+        assert!(
+            diff.contains("⚠ Private data from other domains (health)"),
+            "missing cross-domain warning: {diff}"
+        );
+        assert!(diff.contains("Account: google"), "{diff}");
+        assert!(diff.contains("\\u{202E}"), "bidi char must be revealed: {diff}");
+        assert!(!diff.contains('\u{202E}'), "raw bidi char must be neutralized: {diff}");
+
+        // Even if the user approves, the writer refuses sending addresses/subjects with bidi chars.
+        assert!(state
+            .store
+            .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve"));
+        let exec = state
+            .mcp
+            .execute_approved(approval_id, &policy, None)
+            .await
+            .expect("exec");
+        assert!(exec.as_local_ref().is_error);
+        assert!(api.recorded().is_empty());
+    }
+
+    /// Tests 5 & 6:
+    /// - `calendar__create_event` & `calendar__update_event` execute after approval and immediately
+    ///   write back to `CalendarEventStore` so `calendar__list_events` sees them immediately.
+    /// - `email__reply` resolves recipient, `Re:` subject, `In-Reply-To`/`References`, and
+    ///   `threadId` from encrypted `EmailStore`.
+    /// - `tools::follow_up` redacts all PII from write tool breadcrumbs and enforces
+    ///   `force_local_only = true` + `UntrustedExternal`.
+    #[tokio::test]
+    async fn calendar_write_back_email_reply_resolution_and_breadcrumb_redaction() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+        let policy = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+
+        // 1. Create calendar event -> approve -> execute -> immediately visible in calendar__list_events!
+        let create_call = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            CREATE_EVENT,
+            json!({
+                "title": "Dentist Checkup",
+                "start": "2027-02-10T14:00:00Z",
+                "end": "2027-02-10T15:00:00Z",
+                "location": "Main St Dental",
+                "description": "Bring secret insurance #999",
+                "attendees": ["clinic@example.com"]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("create");
+        let McpInvokeOutcome::ApprovalRequired { approval_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(create_call.clone(), DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue create")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        state
+            .store
+            .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve");
+        let create_out = state
+            .mcp
+            .execute_approved(approval_id, &policy, None)
+            .await
+            .expect("exec create");
+        assert!(!create_out.as_local_ref().is_error, "{}", create_out.as_local_ref().text());
+        assert!(create_out.is_force_local_only());
+        assert_eq!(create_out.trust(), TrustTaint::UntrustedExternal);
+
+        let list_call = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            LIST_EVENTS,
+            json!({ "from": "2027-02-01", "to": "2027-02-28" }).as_object().unwrap(),
+        )
+        .expect("list");
+        let McpInvokeOutcome::Completed { output: list_out } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(list_call, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("list")
+        else {
+            panic!("expected Completed");
+        };
+        assert!(
+            list_out.as_local_ref().text().contains("Dentist Checkup"),
+            "calendar__list_events must immediately see created event: {}",
+            list_out.as_local_ref().text()
+        );
+        let created_uuid = list_out.as_local_ref().structured_content.as_ref().unwrap()["events"][0]["id"]
+            .as_str()
+            .expect("event uuid")
+            .to_owned();
+
+        // 2. Update that event -> approve -> execute -> immediately visible in calendar__list_events!
+        let update_call = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({
+                "event_id": created_uuid,
+                "title": "Dentist Rescheduled",
+                "start": "2027-02-10T16:00:00Z",
+                "end": "2027-02-10T17:00:00Z"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("update");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: upd_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(update_call, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue update")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        state
+            .store
+            .decide_approval(upd_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve upd");
+        let upd_out = state
+            .mcp
+            .execute_approved(upd_id, &policy, None)
+            .await
+            .expect("exec upd");
+        assert!(!upd_out.as_local_ref().is_error, "{}", upd_out.as_local_ref().text());
+        let events = state
+            .store
+            .list_calendar_events(&CalendarEventFilter::default())
+            .await
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Dentist Rescheduled");
+
+        // 3. Seed encrypted email and invoke email__reply -> resolves From, Re: Subject,
+        //    In-Reply-To/References, and threadId automatically!
+        let now = Utc::now();
+        let orig_email = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("thread-99".to_owned()),
+            message_id: Some("<msg-99@example.com>".to_owned()),
+            from: "Sam <sam@example.com>".to_owned(),
+            to: vec!["me@example.com".to_owned(), "pat@example.com".to_owned()],
+            cc: vec!["alex@example.com".to_owned()],
+            subject: "Dentist Visit".to_owned(),
+            ..make_email(
+                "google:google:gmail",
+                "g-99",
+                "Sam <sam@example.com>",
+                "Dentist Visit",
+                "See you at 2pm",
+                now,
+                true,
+                Some("<msg-99@example.com>"),
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&orig_email))
+            .await
+            .expect("seed email");
+
+        let reply_call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({
+                "email_id": orig_email.id.to_string(),
+                "body": "SECRET_REPLY_BODY_TEXT",
+                "reply_all": true
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("reply");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: rep_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(reply_call.clone(), DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue reply")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        let rep_approval = state.store.get_approval(rep_id).await.expect("get").expect("exists");
+        assert!(rep_approval.human_diff.contains("Account: google"), "{}", rep_approval.human_diff);
+        assert!(rep_approval.human_diff.contains("To: sam@example.com"), "{}", rep_approval.human_diff);
+        assert!(rep_approval.human_diff.contains("Subject: Re: Dentist Visit"), "{}", rep_approval.human_diff);
+        assert!(rep_approval.human_diff.contains("pat@example.com"), "{}", rep_approval.human_diff);
+
+        state
+            .store
+            .decide_approval(rep_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve reply");
+        let rep_out = state
+            .mcp
+            .execute_approved(rep_id, &policy, None)
+            .await
+            .expect("exec reply");
+        assert!(!rep_out.as_local_ref().is_error, "{}", rep_out.as_local_ref().text());
+        assert!(rep_out.is_force_local_only());
+        assert!(rep_out.domains().contains(&DomainTag::Email));
+
+        let recorded = api.recorded();
+        let gmail_call = recorded
+            .iter()
+            .find(|(m, p, _)| *m == "POST" && p == "/gmail/v1/users/me/messages/send")
+            .expect("gmail send call");
+        assert_eq!(gmail_call.2["threadId"], "thread-99");
+        let raw = Base64UrlUnpadded::decode_vec(gmail_call.2["raw"].as_str().expect("raw"))
+            .expect("b64url");
+        let mime = String::from_utf8(raw).expect("utf8");
+        assert!(mime.contains("To: sam@example.com\r\n"), "{mime}");
+        assert!(mime.contains("Subject: Re: Dentist Visit\r\n"), "{mime}");
+        assert!(mime.contains("In-Reply-To: <msg-99@example.com>\r\n"), "{mime}");
+        assert!(mime.contains("References: <msg-99@example.com>\r\n"), "{mime}");
+
+        // 4. Verify `tools::follow_up` redacts ALL PII from write breadcrumbs!
+        let send_call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            SEND_EMAIL,
+            json!({
+                "to": "secret_recipient@example.com",
+                "cc": ["secret_cc@example.com"],
+                "subject": "SECRET_SUBJECT",
+                "body": "SECRET_BODY"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("send");
+        let base_req = RouteRequest::new(
+            Uuid::new_v4(),
+            "follow up",
+            BTreeSet::from([DomainTag::Email]),
+            TrustTaint::TrustedUser,
+        );
+        let follow = tools::follow_up(
+            &state.mcp,
+            &base_req,
+            now,
+            vec![
+                (create_call, create_out),
+                (reply_call, rep_out.clone()),
+                (send_call, rep_out),
+            ],
+        );
+        let crumbs = follow.action_breadcrumbs.join("\n");
+        for pii in [
+            "Dentist Checkup",
+            "Main St Dental",
+            "insurance",
+            "clinic@example.com",
+            "SECRET_REPLY_BODY_TEXT",
+            "secret_recipient@example.com",
+            "secret_cc@example.com",
+            "SECRET_SUBJECT",
+            "SECRET_BODY",
+        ] {
+            assert!(!crumbs.contains(pii), "breadcrumb leaked PII {pii:?}: {crumbs}");
+        }
+    }
+
+    /// Test 8: Write tools are NEVER offered when write scopes are not granted, NEVER offered to
+    /// Cloud models (`ForceCloud` or `OpenDefault` `Auto`), NEVER hijack `AskBeforeCloud`
+    /// (`BalancedAsk`) `Auto` turns, and ARE offered on local turns when write scopes ARE granted!
+    #[tokio::test]
+    async fn write_tools_are_scope_gated_never_cloud_and_never_hijack_balanced_ask() {
+        let (state, _api) = write_test_state().await;
+        state
+            .router
+            .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal))
+            .await;
+
+        // 1. Only read-only scopes granted -> write tools MUST NOT be offered!
+        set_google_scopes(
+            &state,
+            "google",
+            &[GoogleScope::GmailReadonly, GoogleScope::CalendarReadonly],
+        )
+        .await;
+        let t1 = fresh_thread(&state).await;
+        let (mail_req, _) = build_request(
+            &state,
+            &chat_body(t1, "send an email to Sam saying I'm running late", "auto"),
+        )
+        .await
+        .expect("mail req");
+        assert!(
+            mail_req
+                .tools
+                .iter()
+                .all(|t| t.name != "email__send" && t.name != "email__reply"),
+            "without GmailSend scope, email write tools must not be offered: {:?}",
+            mail_req.tools
+        );
+        let t2 = fresh_thread(&state).await;
+        let (cal_req, _) = build_request(
+            &state,
+            &chat_body(t2, "add dentist tomorrow at 2pm to my calendar", "auto"),
+        )
+        .await
+        .expect("cal req");
+        assert!(
+            cal_req
+                .tools
+                .iter()
+                .all(|t| t.name != "calendar__create_event" && t.name != "calendar__update_event"),
+            "without CalendarEvents scope, calendar write tools must not be offered: {:?}",
+            cal_req.tools
+        );
+
+        // 2. Grant opt-in write scopes -> StrictLocal local turns OFFER the write tools!
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+        let (mail_ok, _) = build_request(
+            &state,
+            &chat_body(t1, "send an email to Sam saying I'm running late", "auto"),
+        )
+        .await
+        .expect("mail ok");
+        let mail_names: Vec<&str> = mail_ok.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(mail_names.contains(&"email__send"), "{mail_names:?}");
+        assert!(mail_names.contains(&"email__reply"), "{mail_names:?}");
+        assert_eq!(mail_ok.target, RouteTarget::ForceLocal);
+
+        let (cal_ok, _) = build_request(
+            &state,
+            &chat_body(t2, "add dentist tomorrow at 2pm to my calendar", "auto"),
+        )
+        .await
+        .expect("cal ok");
+        let cal_names: Vec<&str> = cal_ok.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(cal_names.contains(&"calendar__create_event"), "{cal_names:?}");
+        assert!(cal_names.contains(&"calendar__update_event"), "{cal_names:?}");
+        assert_eq!(cal_ok.target, RouteTarget::ForceLocal);
+
+        // 3. BalancedAsk (AskBeforeCloud) and OpenDefault Auto turns MUST NOT be hijacked to
+        //    ForceLocal and MUST NOT carry write tools to cloud!
+        for preset in [PrivacyPreset::BalancedAsk, PrivacyPreset::OpenDefault] {
+            state
+                .router
+                .update_policy(PrivacyPolicy::from_preset(preset))
+                .await;
+            for prompt in [
+                "send an email to Sam saying I'm running late",
+                "add dentist tomorrow at 2pm to my calendar",
+            ] {
+                let t = fresh_thread(&state).await;
+                let (auto_req, _) = build_request(&state, &chat_body(t, prompt, "auto"))
+                    .await
+                    .expect("auto");
+                assert_eq!(
+                    auto_req.target,
+                    RouteTarget::Auto,
+                    "{preset:?} Auto turn for {prompt:?} must NOT be hijacked to ForceLocal"
+                );
+                assert!(
+                    auto_req.tools.iter().all(|tool| {
+                        !matches!(
+                            tool.name.as_str(),
+                            "email__send"
+                                | "email__reply"
+                                | "calendar__create_event"
+                                | "calendar__update_event"
+                        )
+                    }),
+                    "{preset:?} Auto turn must not offer local write tools: {:?}",
+                    auto_req.tools
+                );
+
+                // ForceCloud NEVER offers write tools.
+                let (cloud_req, _) = build_request(&state, &chat_body(t, prompt, "force_cloud"))
+                    .await
+                    .expect("cloud");
+                assert!(cloud_req.tools.iter().all(|tool| {
+                    !matches!(
+                        tool.name.as_str(),
+                        "email__send"
+                            | "email__reply"
+                            | "calendar__create_event"
+                            | "calendar__update_event"
+                    )
+                }));
+            }
+
+            // Explicit ForceLocal under BalancedAsk/OpenDefault DOES offer write tools!
+            let tf = fresh_thread(&state).await;
+            let (local_mail, _) = build_request(
+                &state,
+                &chat_body(tf, "send an email to Sam saying I'm running late", "force_local"),
+            )
+            .await
+            .expect("local mail");
+            assert!(local_mail.tools.iter().any(|t| t.name == "email__send"));
+        }
+    }
 }

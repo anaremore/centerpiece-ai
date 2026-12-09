@@ -515,6 +515,23 @@ impl CalendarEventStore for SqliteStore {
         .await
     }
 
+    async fn get_calendar_event(&self, id: Uuid) -> StoreResult<Option<CalendarEventRecord>> {
+        let id_str = id.to_string();
+        self.with_reader(move |conn, cipher| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, external_id_index, calendar_id_index, starts_at, ends_at,
+                        all_day, status, trust, payload_enc, updated_at
+                 FROM calendar_events WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query(params![id_str])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(read_calendar_event_row(row, cipher)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
     async fn list_calendar_events(
         &self,
         filter: &CalendarEventFilter,

@@ -23,6 +23,9 @@ pub enum McpError {
     /// The call may not leave this device, or needs the user's consent first. Nothing was sent.
     #[error("MCP call refused by the privacy gate: {0}")]
     CloudGate(#[from] CloudGateError),
+    /// The tool is forbidden from running or queueing approvals while unattended (Issue #115b).
+    #[error("this tool cannot run or be queued while unattended")]
+    UnattendedRefused,
     #[error("approval not found: {0}")]
     ApprovalNotFound(Uuid),
     /// The approval is pending, denied or already executed. Nothing was sent.

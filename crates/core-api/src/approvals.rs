@@ -262,6 +262,7 @@ fn refusal(err: McpError) -> (&'static str, ApiError) {
         McpError::ApprovalMismatch(_) => ("refused", StatusCode::CONFLICT, "approval_mismatch"),
         McpError::ApprovalIntegrity(_) => ("refused", StatusCode::CONFLICT, "approval_integrity"),
         McpError::CloudGate(_) => ("refused", StatusCode::FORBIDDEN, "privacy_blocked"),
+        McpError::UnattendedRefused => ("refused", StatusCode::FORBIDDEN, "unattended_refused"),
         McpError::UnknownServer
         | McpError::UnknownTool
         | McpError::InvalidArguments(_)
