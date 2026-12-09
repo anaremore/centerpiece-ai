@@ -201,6 +201,20 @@ struct ServerEntry {
     tools: BTreeMap<String, RegisteredTool>,
 }
 
+/// Read-only security audit snapshot of one registered MCP server (Issue #106, ADR-070).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSnapshot {
+    pub id: String,
+    pub locality: McpServerLocality,
+    pub domain: DomainTag,
+    /// Configured `tool_effects` overrides from `McpServerConfig`.
+    pub configured_effects: BTreeMap<String, EffectClass>,
+    /// Tools configured to fail closed when invoked unattended.
+    pub refuse_unattended_tools: BTreeSet<String>,
+    /// Currently discovered tools with their effective `(name, EffectClass, refuse_unattended)`.
+    pub registered_tools: Vec<(String, EffectClass, bool)>,
+}
+
 /// All registered servers and their tools.
 #[derive(Debug, Clone, Default)]
 pub struct ToolRegistry {
@@ -329,6 +343,26 @@ impl ToolRegistry {
     /// All tools of all servers.
     pub fn tools(&self) -> impl Iterator<Item = &RegisteredTool> {
         self.servers.values().flat_map(|entry| entry.tools.values())
+    }
+
+    /// Read-only audit snapshot of every registered server and its effective tool posture.
+    #[must_use]
+    pub fn server_snapshots(&self) -> Vec<McpServerSnapshot> {
+        self.servers
+            .values()
+            .map(|entry| McpServerSnapshot {
+                id: entry.config.id.clone(),
+                locality: entry.locality,
+                domain: entry.config.domain,
+                configured_effects: entry.config.tool_effects.clone(),
+                refuse_unattended_tools: entry.config.refuse_unattended_tools.clone(),
+                registered_tools: entry
+                    .tools
+                    .values()
+                    .map(|tool| (tool.name.clone(), tool.effect, tool.refuse_unattended))
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Picks the tools most relevant to `request` for one local model turn, best first.

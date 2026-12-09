@@ -22,8 +22,8 @@ pub use gate::{GateContext, McpHost, McpInvokeOutcome, WeakMcpHost, DEFAULT_APPR
 pub use http::{HttpServerConfig, HttpTransport};
 pub use protocol::MAX_MESSAGE_BYTES;
 pub use registry::{
-    EffectClass, McpServerConfig, McpServerLocality, RegisteredTool, ToolDescriptor, ToolRegistry,
-    MAX_TOOLS_PER_LOCAL_TURN, MAX_TOOLS_PER_SERVER,
+    EffectClass, McpServerConfig, McpServerLocality, McpServerSnapshot, RegisteredTool,
+    ToolDescriptor, ToolRegistry, MAX_TOOLS_PER_LOCAL_TURN, MAX_TOOLS_PER_SERVER,
 };
 pub use transport::{
     CloudBackedStdio, LocalMcpTransport, LocalOutputTaint, RemoteMcpTransport, StdioServerConfig,

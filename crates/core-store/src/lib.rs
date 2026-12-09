@@ -36,7 +36,7 @@ pub use search::{
     MessageSearchHit, ThreadCursor, ThreadPage, MAX_HITS_PER_THREAD, MAX_SEARCH_SCAN_MESSAGES,
     MAX_SEARCH_SCAN_THREADS, SEARCH_SNIPPET_CHARS,
 };
-pub use sqlite::SqliteStore;
+pub use sqlite::{SqliteStore, VaultEncryptionAudit};
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, BackfillCounts, CalendarEventFilter,
     CalendarEventStore, CaptureSearchFilter, CaptureSearchHit, ConflictResolveOutcome,

@@ -214,6 +214,32 @@ impl VaultCipher {
         self.encrypt_bytes(aad, plaintext.as_bytes())
     }
 
+    /// Returns `true` if `blob` starts with the `CPV2` AEAD ciphertext header magic and has at
+    /// least a full header (`CIPHER_MAGIC` + 24-byte nonce).
+    #[must_use]
+    pub fn has_cipher_magic(blob: &[u8]) -> bool {
+        blob.len() >= CIPHER_MAGIC.len() + XNONCE_LEN && &blob[..CIPHER_MAGIC.len()] == CIPHER_MAGIC
+    }
+
+    /// Verifies in RAM that AEAD encryption and decryption round-trip cleanly under this key.
+    pub fn self_test(&self) -> StoreResult<()> {
+        const AAD: &str = "doctor:vault_cipher_self_test";
+        const SAMPLE: &[u8] = b"vault-cipher-probe";
+        let sealed = self.encrypt_bytes(AAD, SAMPLE)?;
+        if !Self::has_cipher_magic(&sealed) {
+            return Err(StoreError::Crypto(
+                "VaultCipher self-test did not produce a valid ciphertext header".to_owned(),
+            ));
+        }
+        let opened = self.decrypt_bytes(AAD, &sealed)?;
+        if opened.as_slice() != SAMPLE {
+            return Err(StoreError::Crypto(
+                "VaultCipher self-test round-trip mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Decrypts a UTF-8 string with `CIPHER_MAGIC` + sibling-metadata `aad`.
     pub fn decrypt_str(&self, aad: &str, blob: &[u8]) -> StoreResult<String> {
         let bytes = self.decrypt_bytes(aad, blob)?;
