@@ -70,6 +70,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use core_audio::{EndpointState, EndpointerConfig, SpeechEndpointer};
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{RouteRequest, RouteTarget, SelectedBackend, StreamChunk};
 use core_satellites::{
@@ -421,11 +422,48 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// One microphone capture, in a preallocated RAM buffer.
+/// One microphone capture, in a preallocated RAM buffer, with server-side adaptive VAD endpointing.
+///
+/// ESPHome `voice_assistant` streams 16 kHz mono i16 LE PCM with `end = false` continuously until
+/// the hub emits `SttVadEnd` (ESPHome `voice_assistant.cpp`). `Capture` feeds incoming frames into
+/// [`SpeechEndpointer`] so the hub emits `SttVadStart` on speech onset, `SttVadEnd` on trailing
+/// silence (~1.1 s after speech), and `NothingHeard` after ~5 s of initial silence.
 struct Capture {
     audio: Zeroizing<Vec<u8>>,
+    endpointer: SpeechEndpointer,
+    vad_started: bool,
+    pending_byte: Option<u8>,
     started: Instant,
     last_audio: Instant,
+}
+
+/// Outcome of feeding one incoming `VoiceAssistantAudio` chunk into [`Capture`].
+struct CaptureStep {
+    /// Emit `VoiceAssistantEvent::SttVadStart` (transitioned into `Speaking` for the first time).
+    vad_start: bool,
+    /// Emit `VoiceAssistantEvent::SttVadEnd` (hub ended microphone streaming).
+    vad_end: bool,
+    /// Terminal outcome when capture is done (`Ok(())` = transcribe; `Err` = fail run).
+    finished: Option<Result<(), TurnError>>,
+}
+
+/// Satellite room-mic endpointer parameters:
+/// - `min_speech_ms = 180`: ignore brief clicks/pops.
+/// - `trailing_silence_ms = 1_100`: natural conversational pause after speech.
+/// - `max_utterance_ms = 30_000`: aligns with `MAX_CAPTURE_BYTES` (30 s at 16 kHz i16).
+/// - `max_initial_silence_ms = 5_000`: cleanly close false wake-word triggers in 5 s.
+/// - `min_rms_threshold = 0.012`: far-field ES7210 room-mic floor (adaptive 2.5x noise floor).
+fn satellite_endpointer() -> SpeechEndpointer {
+    let config = EndpointerConfig {
+        sample_rate_hz: 16_000,
+        min_speech_ms: 180,
+        trailing_silence_ms: 1_100,
+        max_utterance_ms: 30_000,
+        max_initial_silence_ms: 5_000,
+        min_rms_threshold: 0.012,
+        speech_multiplier: 2.5,
+    };
+    SpeechEndpointer::new(config).expect("valid static satellite endpointer config")
 }
 
 impl Capture {
@@ -434,19 +472,110 @@ impl Capture {
         Self {
             // Never grows past this, so never reallocates: no unwiped copy is left behind.
             audio: Zeroizing::new(Vec::with_capacity(MAX_CAPTURE_BYTES)),
+            endpointer: satellite_endpointer(),
+            vad_started: false,
+            pending_byte: None,
             started: now,
             last_audio: now,
         }
     }
 
-    /// Appends `data`, or `false` (appending nothing) if it would pass [`MAX_CAPTURE_BYTES`].
-    fn push(&mut self, data: &[u8]) -> bool {
+    /// Appends `data` into the preallocated RAM buffer and advances the server-side VAD endpointer.
+    fn push(&mut self, data: &[u8], explicit_end: bool) -> CaptureStep {
         if data.len() > MAX_CAPTURE_BYTES - self.audio.len() {
-            return false;
+            if self.endpointer.speech_detected() && !self.audio.is_empty() {
+                return CaptureStep {
+                    vad_start: false,
+                    vad_end: true,
+                    finished: Some(Ok(())),
+                };
+            }
+            return CaptureStep {
+                vad_start: false,
+                vad_end: false,
+                finished: Some(Err(TurnError::AudioTooLong)),
+            };
         }
+
         self.audio.extend_from_slice(data);
         self.last_audio = Instant::now();
-        true
+
+        let was_speaking = self.vad_started;
+        self.feed_endpointer(data);
+        let now_speaking = self.endpointer.speech_detected();
+        let vad_start = !was_speaking && now_speaking;
+        if vad_start {
+            self.vad_started = true;
+        }
+
+        match self.endpointer.state() {
+            EndpointState::Endpointed { .. } => CaptureStep {
+                vad_start,
+                vad_end: true,
+                finished: Some(Ok(())),
+            },
+            EndpointState::NoSpeechTimeout => CaptureStep {
+                vad_start,
+                vad_end: true,
+                finished: Some(Err(TurnError::NothingHeard)),
+            },
+            EndpointState::WaitingForSpeech | EndpointState::Speaking => {
+                if explicit_end {
+                    CaptureStep {
+                        vad_start,
+                        vad_end: self.vad_started,
+                        finished: Some(Ok(())),
+                    }
+                } else {
+                    CaptureStep {
+                        vad_start,
+                        vad_end: false,
+                        finished: None,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes 16-bit LE PCM frames on the stack (zero heap allocations) into [`SpeechEndpointer`].
+    fn feed_endpointer(&mut self, mut bytes: &[u8]) {
+        const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
+        let mut frame = Zeroizing::new([0i16; FRAME_SAMPLES]);
+        let mut len = 0usize;
+
+        if let Some(lo) = self.pending_byte.take() {
+            if let Some((&hi, rest)) = bytes.split_first() {
+                frame[0] = i16::from_le_bytes([lo, hi]);
+                len = 1;
+                bytes = rest;
+            } else {
+                self.pending_byte = Some(lo);
+                return;
+            }
+        }
+
+        let (pairs, rem) = bytes.as_chunks::<2>();
+        if let Some(&b) = rem.first() {
+            self.pending_byte = Some(b);
+        }
+
+        for &pair in pairs {
+            frame[len] = i16::from_le_bytes(pair);
+            len += 1;
+            if len == FRAME_SAMPLES {
+                let state = self.endpointer.push_i16(&frame[..len]);
+                len = 0;
+                if matches!(
+                    state,
+                    EndpointState::Endpointed { .. } | EndpointState::NoSpeechTimeout
+                ) {
+                    return;
+                }
+            }
+        }
+        if len > 0 {
+            let _ = self.endpointer.push_i16(&frame[..len]);
+        }
     }
 
     fn timed_out(&self, timings: &VoiceTimings) -> bool {
@@ -609,27 +738,32 @@ pub(crate) async fn run_voice_loop(
                     }
                     // The chunk (decrypted room audio) is wiped when dropped at the end of this arm.
                     Message::VoiceAssistantAudio(chunk) => {
-                        let mut finished = None;
-                        if let Phase::Capturing(capture) = &mut phase {
-                            if !capture.push(&chunk.data) {
-                                finished = Some(Err(TurnError::AudioTooLong));
-                            } else if chunk.end {
-                                finished = Some(Ok(()));
-                            }
-                        }
+                        let step = if let Phase::Capturing(capture) = &mut phase {
+                            Some(capture.push(&chunk.data, chunk.end))
+                        } else {
+                            None
+                        };
                         drop(chunk);
-                        match finished {
-                            None => {}
-                            Some(Err(err)) => {
-                                phase = Phase::Idle;
-                                fail_run(&sender, err).await;
+                        if let Some(step) = step {
+                            if step.vad_start {
+                                let _ = send_event(&sender, VoiceAssistantEvent::SttVadStart, &[]).await;
                             }
-                            Some(Ok(())) => {
-                                if let Phase::Capturing(capture) =
-                                    std::mem::replace(&mut phase, Phase::Idle)
-                                {
-                                    let context = satellite.borrow().clone();
-                                    phase = spawn_turn(&parts, context, capture.audio, runs);
+                            if step.vad_end {
+                                let _ = send_event(&sender, VoiceAssistantEvent::SttVadEnd, &[]).await;
+                            }
+                            match step.finished {
+                                None => {}
+                                Some(Err(err)) => {
+                                    phase = Phase::Idle;
+                                    fail_run(&sender, err).await;
+                                }
+                                Some(Ok(())) => {
+                                    if let Phase::Capturing(capture) =
+                                        std::mem::replace(&mut phase, Phase::Idle)
+                                    {
+                                        let context = satellite.borrow().clone();
+                                        phase = spawn_turn(&parts, context, capture.audio, runs);
+                                    }
                                 }
                             }
                         }

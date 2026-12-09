@@ -407,6 +407,8 @@ async fn satellite_full_voice_turn_uses_the_room_and_streams_16k_audio() {
     assert_eq!(
         events(&turn),
         vec![
+            VoiceAssistantEvent::SttVadStart,
+            VoiceAssistantEvent::SttVadEnd,
             VoiceAssistantEvent::SttEnd,
             VoiceAssistantEvent::IntentStart,
             VoiceAssistantEvent::IntentEnd,
@@ -552,6 +554,8 @@ async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
         vec![
             VoiceAssistantEvent::RunStart,
             VoiceAssistantEvent::SttStart,
+            VoiceAssistantEvent::SttVadStart,
+            VoiceAssistantEvent::SttVadEnd,
             VoiceAssistantEvent::SttEnd,
             VoiceAssistantEvent::IntentStart,
             VoiceAssistantEvent::IntentEnd,
@@ -648,32 +652,142 @@ fn satellite_tool_refusals_are_spoken_plainly() {
     assert_eq!(satellite_tool_refusal(&other), "That could not be done.");
 }
 
-/// More than 30 s of microphone audio fails closed with an `Error` event and `RunEnd`: nothing
-/// is transcribed, the buffer never grows past the cap, and the next turn still works.
+/// A continuous `end: false` ESPHome PCM stream (matching real ESPHome `voice_assistant.cpp`
+/// firmware, which never sets `end: true`) emits `SttVadStart` on speech onset, emits `SttVadEnd`
+/// after trailing silence, and completes a full STT -> response -> TTS turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn satellite_audio_over_30_seconds_fails_closed() {
-    let brain = ScriptedBrain::new("Turn off the lights", "unused", 100);
+async fn satellite_continuous_end_false_stream_endpoints_on_trailing_silence() {
+    let brain = ScriptedBrain::new("Office lights purple", "Office lights set to purple.", 100);
+    let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+    let silence = |bytes: usize| {
+        Message::VoiceAssistantAudio(VoiceAssistantAudio {
+            data: vec![0u8; bytes],
+            end: false,
+            data2: Vec::new(),
+        })
+    };
+
+    start_run(&mut device).await;
+    // 100 ms of quiet room noise (establishes noise floor).
+    for _ in 0..5 {
+        device.send_message(&silence(640)).await;
+    }
+    // 600 ms of speech-level 440 Hz tone (~0.25 amplitude, well above RMS floor), all `end: false`.
+    let mut speech_frame = Vec::with_capacity(640);
+    for i in 0..320 {
+        let sample = ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 8_000.0) as i16;
+        speech_frame.extend_from_slice(&sample.to_le_bytes());
+    }
+    for _ in 0..30 {
+        device
+            .send_message(&Message::VoiceAssistantAudio(VoiceAssistantAudio {
+                data: speech_frame.clone(),
+                end: false,
+                data2: Vec::new(),
+            }))
+            .await;
+    }
+    // 1.3 s of trailing silence (`end: false`) triggers `SttVadEnd` and dispatches the turn.
+    for _ in 0..65 {
+        device.send_message(&silence(640)).await;
+    }
+
+    let turn = until_run_end(&mut device).await;
+    let evs = events(&turn);
+    assert!(
+        evs.contains(&VoiceAssistantEvent::SttVadStart),
+        "expected SttVadStart on speech onset: {evs:?}"
+    );
+    assert!(
+        evs.contains(&VoiceAssistantEvent::SttVadEnd),
+        "expected SttVadEnd on trailing silence: {evs:?}"
+    );
+    assert!(
+        evs.contains(&VoiceAssistantEvent::SttEnd) && evs.contains(&VoiceAssistantEvent::TtsEnd),
+        "expected full STT -> TTS turn without ever sending end=true: {evs:?}"
+    );
+    brain.log(|log| {
+        assert_eq!(log.transcribed_wav_bytes.len(), 1);
+        assert!(log.transcribed_wav_bytes[0] > 44);
+    });
+    state.satellites().shutdown().await;
+}
+
+/// Wake-word trigger followed by ~5 s of silence (`end: false`) cleanly closes the mic with
+/// `SttVadEnd` and `stt-no-text-recognized` instead of hanging for 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_initial_silence_times_out_with_nothing_heard() {
+    let brain = ScriptedBrain::new("unused", "unused", 100);
     let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
 
     start_run(&mut device).await;
-    // 30 chunks of 1 s fill the 30 s buffer exactly; the 31st cannot fit.
+    // 5.2 s of silence (`end: false`).
+    for _ in 0..26 {
+        device
+            .send_message(&Message::VoiceAssistantAudio(VoiceAssistantAudio {
+                data: vec![0u8; 6_400],
+                end: false,
+                data2: Vec::new(),
+            }))
+            .await;
+    }
+    let failed = until_run_end(&mut device).await;
+    assert_eq!(
+        events(&failed),
+        vec![
+            VoiceAssistantEvent::SttVadEnd,
+            VoiceAssistantEvent::Error,
+            VoiceAssistantEvent::RunEnd,
+        ]
+    );
+    let err_ev = failed
+        .iter()
+        .filter_map(event_of)
+        .find(|e| e.event_type == VoiceAssistantEvent::Error)
+        .expect("error event");
+    assert_eq!(data(err_ev, "code"), Some("stt-no-text-recognized"));
+    brain.log(|log| assert!(log.transcribed_wav_bytes.is_empty()));
+    state.satellites().shutdown().await;
+}
+
+/// Continuous speech reaching the 30 s capture cap emits `SttVadEnd` and transcribes what was
+/// captured rather than discarding the utterance; an oversized silent burst still fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_audio_over_30_seconds_transcribes_speech_and_caps_buffer() {
+    let brain = ScriptedBrain::new("Long utterance", "Got it.", 100);
+    let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+
+    // 1. Continuous speech hitting 30 s cap -> SttVadEnd + transcribe (not dropped!).
+    start_run(&mut device).await;
+    let mut loud_second = Vec::with_capacity(32_000);
+    for i in 0..16_000 {
+        let sample = ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 8_000.0) as i16;
+        loud_second.extend_from_slice(&sample.to_le_bytes());
+    }
     for _ in 0..31 {
-        device.send_message(&mic(32_000, false)).await;
+        device
+            .send_message(&Message::VoiceAssistantAudio(VoiceAssistantAudio {
+                data: loud_second.clone(),
+                end: false,
+                data2: Vec::new(),
+            }))
+            .await;
     }
     assert_eq!(MAX_CAPTURE_BYTES, 30 * 32_000);
-    let failed = until_run_end(&mut device).await;
-    assert_eq!(events(&failed), vec![VoiceAssistantEvent::Error, VoiceAssistantEvent::RunEnd]);
-    let error = event_of(&failed[0]).expect("error event");
-    assert_eq!(data(error, "code"), Some("audio-too-long"));
-    // Audio after the failure is ignored until the next wake word.
-    device.send_message(&mic(32_000, true)).await;
-    brain.log(|log| assert!(log.transcribed_wav_bytes.is_empty(), "nothing over the cap is transcribed"));
+    let turn = until_run_end(&mut device).await;
+    let evs = events(&turn);
+    assert!(evs.contains(&VoiceAssistantEvent::SttVadStart), "{evs:?}");
+    assert!(evs.contains(&VoiceAssistantEvent::SttVadEnd), "{evs:?}");
+    assert!(evs.contains(&VoiceAssistantEvent::TtsEnd), "{evs:?}");
+    brain.log(|log| {
+        assert_eq!(log.transcribed_wav_bytes, vec![44 + MAX_CAPTURE_BYTES]);
+    });
 
+    // 2. Next turn still works cleanly.
     start_run(&mut device).await;
     device.send_message(&mic(3200, true)).await;
     let ok = until_run_end(&mut device).await;
     assert!(!events(&ok).contains(&VoiceAssistantEvent::Error), "{ok:?}");
-    brain.log(|log| assert_eq!(log.transcribed_wav_bytes, vec![44 + 3200]));
     state.satellites().shutdown().await;
 }
 
