@@ -357,30 +357,95 @@ async fn recall_memories(
 }
 
 /// Reciprocal Rank Fusion (`1 / (60 + rank)`, [`core_store::rrf_fuse`]) of the lexical and the
-/// semantic hits, best first; ties go to the better lexical rank, then the id.
+/// semantic hits, followed by per-trust-leg post-RRF MMR diversity and strict per-source capping
+/// (`ADR-065`: [`core_store::mmr_rerank`], [`core_store::MMR_LAMBDA`],
+/// [`core_store::MAX_CHUNKS_PER_SOURCE`]).
+///
+/// Running MMR independently per trust leg guarantees `UntrustedExternal` items can never
+/// penalize or displace `TrustedUser` items even on mixed-trust (`PublicOnly`) calls.
 pub(super) fn fuse_recall(
     lexical: Vec<MemorySearchHit>,
     semantic: Vec<MemorySearchHit>,
     limit: usize,
 ) -> Vec<MemoryEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut semantic: Vec<(usize, MemoryEntry)> = semantic
         .into_iter()
         .filter_map(|hit| hit.vector_rank.map(|rank| (rank, hit.entry)))
         .collect();
     semantic.sort_by_key(|(rank, _)| *rank);
-    let lexical_ids: Vec<uuid::Uuid> = lexical.iter().map(|hit| hit.entry.id).collect();
-    let semantic_ids: Vec<uuid::Uuid> = semantic.iter().map(|(_, entry)| entry.id).collect();
-    let mut entries: std::collections::HashMap<uuid::Uuid, MemoryEntry> = semantic
+
+    let fuse_leg = |trust: TrustTaint,
+                    lex: &[MemorySearchHit],
+                    sem: &[(usize, MemoryEntry)],
+                    leg_limit: usize|
+     -> Vec<MemoryEntry> {
+        if leg_limit == 0 {
+            return Vec::new();
+        }
+        let lexical_ids: Vec<uuid::Uuid> = lex
+            .iter()
+            .filter(|h| h.entry.trust == trust)
+            .map(|h| h.entry.id)
+            .collect();
+        let semantic_ids: Vec<uuid::Uuid> = sem
+            .iter()
+            .filter(|(_, e)| e.trust == trust)
+            .map(|(_, e)| e.id)
+            .collect();
+        let mut entries: std::collections::HashMap<uuid::Uuid, MemoryEntry> = sem
+            .iter()
+            .filter(|(_, e)| e.trust == trust)
+            .map(|(_, e)| (e.id, e.clone()))
+            .collect();
+        // The lexical copy of a record found by both legs wins, as before.
+        entries.extend(
+            lex.iter()
+                .filter(|h| h.entry.trust == trust)
+                .map(|h| (h.entry.id, h.entry.clone())),
+        );
+        let fused = core_store::rrf_fuse(lexical_ids, semantic_ids);
+        let candidates: Vec<core_store::MmrCandidate<'_, uuid::Uuid>> = fused
+            .into_iter()
+            .filter_map(|f| {
+                let entry = entries.get(&f.key)?;
+                let tokens =
+                    core_store::stemmed_salient_tokens(&format!("{} {}", entry.title, entry.content));
+                let source_key = core_store::memory_source_key(&entry.source_refs);
+                Some(core_store::MmrCandidate {
+                    key: f.key,
+                    score: f.score,
+                    lexical_rank: f.lexical_rank,
+                    embedding: None,
+                    tokens,
+                    source_key,
+                })
+            })
+            .collect();
+        core_store::mmr_rerank(
+            &candidates,
+            leg_limit,
+            core_store::MMR_LAMBDA,
+            core_store::MAX_CHUNKS_PER_SOURCE,
+        )
         .into_iter()
-        .map(|(_, entry)| (entry.id, entry))
-        .collect();
-    // The lexical copy of a record found by both legs wins, as before.
-    entries.extend(lexical.into_iter().map(|hit| (hit.entry.id, hit.entry)));
-    core_store::rrf_fuse(lexical_ids, semantic_ids)
-        .into_iter()
-        .take(limit)
-        .filter_map(|fused| entries.remove(&fused.key))
+        .filter_map(|id| entries.remove(&id))
         .collect()
+    };
+
+    let mut out = fuse_leg(TrustTaint::TrustedUser, &lexical, &semantic, limit);
+    let remaining = limit.saturating_sub(out.len());
+    if remaining > 0 {
+        out.extend(fuse_leg(
+            TrustTaint::UntrustedExternal,
+            &lexical,
+            &semantic,
+            remaining,
+        ));
+    }
+    out
 }
 
 pub(super) fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {

@@ -372,6 +372,60 @@ fn recall_fuses_lexical_and_semantic_ranks() {
     assert_eq!(ids(fuse_recall(lexical, Vec::new(), 4)), [a.id, b.id]);
 }
 
+/// Issue #103 (`ADR-065`): `fuse_recall` enforces the strict per-source cap (`MAX_CHUNKS_PER_SOURCE`)
+/// across lexical + semantic legs and isolates `TrustedUser` from `UntrustedExternal`.
+#[test]
+fn fuse_recall_enforces_per_source_cap_and_trust_isolation() {
+    let hit = |entry: &MemoryEntry, vector_rank: Option<usize>| MemorySearchHit {
+        entry: entry.clone(),
+        score: 0.0,
+        bm25_rank: None,
+        vector_rank,
+    };
+    let mut pdf_chunks = Vec::new();
+    for i in 0..4 {
+        let mut e = memory(format!("Report chunk {i} bloodwork findings"));
+        e.id = Uuid::new_v4();
+        e.source_refs = vec![format!("pdf:report.pdf#chunk-{i}")];
+        pdf_chunks.push(e);
+    }
+    let mut standalone = memory("Dentist appointment reminder".to_owned());
+    standalone.id = Uuid::new_v4();
+
+    // Lexical brings chunks 0,1 + standalone; semantic brings chunks 2,3.
+    let lexical = vec![
+        hit(&pdf_chunks[0], None),
+        hit(&pdf_chunks[1], None),
+        hit(&standalone, None),
+    ];
+    let semantic = vec![
+        hit(&pdf_chunks[2], Some(1)),
+        hit(&pdf_chunks[3], Some(2)),
+    ];
+    let out = fuse_recall(lexical, semantic, 4);
+    let from_pdf = out
+        .iter()
+        .filter(|e| pdf_chunks.iter().any(|c| c.id == e.id))
+        .count();
+    assert_eq!(from_pdf, core_store::MAX_CHUNKS_PER_SOURCE);
+    assert!(out.iter().any(|e| e.id == standalone.id));
+
+    // Mixed-trust: UntrustedExternal entries never displace TrustedUser entries.
+    let mut untrusted_top = memory("Allergy newsletter spam".to_owned());
+    untrusted_top.id = Uuid::new_v4();
+    untrusted_top.trust = TrustTaint::UntrustedExternal;
+    let mut trusted_mem = memory("My peanut allergy note".to_owned());
+    trusted_mem.id = Uuid::new_v4();
+    trusted_mem.trust = TrustTaint::TrustedUser;
+    let mixed = fuse_recall(
+        vec![hit(&untrusted_top, None), hit(&trusted_mem, None)],
+        vec![hit(&untrusted_top, Some(1))],
+        1,
+    );
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].id, trusted_mem.id);
+}
+
 /// Issue #21: deleting a thread stops its running turns, and only those, and waits for them
 /// to end.
 #[tokio::test]

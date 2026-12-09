@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod crypto;
 pub mod custom_views;
 pub mod error;
@@ -20,12 +22,16 @@ pub use custom_views::{
 };
 pub use surface_eval::{evaluate_surface, SurfaceEvalError, SurfaceSource, MAX_SURFACE_SCAN_ROWS};
 pub use error::{StoreError, StoreResult};
-pub use fusion::{rrf_fuse, FusedRank, RRF_K};
+pub use fusion::{
+    capture_source_key, document_source_key, episodic_decay_factor, memory_source_key, mmr_rerank,
+    rrf_fuse, task_source_key, FusedRank, MmrCandidate, EPISODIC_HALF_LIFE_DAYS,
+    MAX_CHUNKS_PER_SOURCE, MMR_LAMBDA, RRF_K,
+};
 pub use hardening::{
     ForgetCounts, ForgetStore, PasskeyStore, StoredPasskey, MAX_PASSKEYS,
 };
 pub use recovery::{open_recovery_kit, seal_recovery_kit, RecoveryCode, RECOVERY_CODE_LEN};
-pub use salient::salient_tokens;
+pub use salient::{salient_tokens, stem_token, stemmed_salient_tokens};
 pub use search::{
     MessageSearchHit, ThreadCursor, ThreadPage, MAX_HITS_PER_THREAD, MAX_SEARCH_SCAN_MESSAGES,
     MAX_SEARCH_SCAN_THREADS, SEARCH_SNIPPET_CHARS,

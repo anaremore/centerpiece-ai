@@ -14,14 +14,17 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use core_types::{DomainTag, RawCapture, TaskItem, TaskStatus};
+use core_types::{DomainTag, RawCapture, TaskItem, TaskStatus, TrustTaint};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection};
 use uuid::Uuid;
 
 use crate::crypto::VaultCipher;
 use crate::error::StoreResult;
-use crate::fusion::rrf_fuse;
+use crate::fusion::{
+    capture_source_key, episodic_decay_factor, mmr_rerank, rrf_fuse, task_source_key, FusedRank,
+    MmrCandidate, MAX_CHUNKS_PER_SOURCE, MMR_LAMBDA,
+};
 use crate::salient;
 use crate::traits::{
     CaptureSearchFilter, CaptureSearchHit, QueryEmbedding, TaskSearchFilter, TaskSearchHit,
@@ -29,7 +32,8 @@ use crate::traits::{
 };
 
 use super::memory_search::{
-    is_valid_embedding, is_valid_embedding_model, score_sealed_rows, EmbeddedTable,
+    is_valid_embedding, is_valid_embedding_model, load_candidate_embeddings, score_sealed_rows,
+    EmbeddedTable,
 };
 use super::raw_captures::{read_capture_row, CAPTURE_COLUMNS};
 use super::tasks::{read_task_row, TASK_COLUMNS};
@@ -168,6 +172,55 @@ fn search_captures(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let top_k = semantic_top_k(limit);
+    if filter.trust.is_some() {
+        return search_captures_single_trust(conn, cipher, tokens, query, filter, now, limit, top_k);
+    }
+
+    // Tier A monotonicity & trust isolation (ADR-065): run TrustedUser and UntrustedExternal legs
+    // independently inside one WAL snapshot so untrusted captures never displace or alter the MMR
+    // similarity penalty of TrustedUser captures.
+    let trusted_filter = CaptureSearchFilter {
+        trust: Some(TrustTaint::TrustedUser),
+        ..filter.clone()
+    };
+    let mut combined =
+        search_captures_single_trust(conn, cipher, tokens, query, &trusted_filter, now, limit, top_k)?;
+    let remaining = limit.saturating_sub(combined.len());
+    if remaining > 0 {
+        let untrusted_filter = CaptureSearchFilter {
+            trust: Some(TrustTaint::UntrustedExternal),
+            ..filter.clone()
+        };
+        let untrusted = search_captures_single_trust(
+            conn,
+            cipher,
+            tokens,
+            query,
+            &untrusted_filter,
+            now,
+            remaining,
+            top_k,
+        )?;
+        combined.extend(untrusted);
+    }
+    Ok(combined)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_captures_single_trust(
+    conn: &Connection,
+    cipher: &VaultCipher,
+    tokens: &[String],
+    query: Option<&QueryEmbedding>,
+    filter: &CaptureSearchFilter,
+    now: DateTime<Utc>,
+    limit: usize,
+    top_k: usize,
+) -> StoreResult<Vec<CaptureSearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let need = filter.min_overlap.max(1);
     let mut found: HashMap<Uuid, RawCapture> = HashMap::new();
 
@@ -210,7 +263,7 @@ fn search_captures(
             EmbeddedTable::Captures,
             &clauses,
             p,
-            semantic_top_k(limit),
+            top_k,
         )?;
         let ids = scored.into_iter().map(|(id, _)| id).collect();
         let sql = format!("SELECT {CAPTURE_COLUMNS} FROM raw_captures WHERE id = ?1");
@@ -219,19 +272,56 @@ fn search_captures(
         })?;
     }
 
-    // 3. Reciprocal Rank Fusion. Each hit keeps its own stored domain and trust.
-    let mut hits: Vec<CaptureSearchHit> = rrf_fuse(lexical, semantic)
+    // 3. Reciprocal Rank Fusion + episodic temporal decay (45-day half-life, ADR-065).
+    let fused = rrf_fuse(lexical, semantic);
+    if fused.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_ids: Vec<Uuid> = fused.iter().map(|f| f.key).collect();
+    let embeddings = match query {
+        Some(q) => {
+            load_candidate_embeddings(conn, cipher, EmbeddedTable::Captures, q.model(), &candidate_ids)?
+        }
+        None => HashMap::new(),
+    };
+
+    let mut fused_by_id: HashMap<Uuid, (FusedRank<Uuid>, f64)> = HashMap::with_capacity(fused.len());
+    let mut mmr_candidates: Vec<MmrCandidate<'_, Uuid>> = Vec::with_capacity(fused.len());
+    for f in fused {
+        if let Some(capture) = found.get(&f.key) {
+            let decayed_score = f.score * episodic_decay_factor(capture.captured_at, now);
+            let mmr_tokens = salient::stemmed_salient_tokens(&capture.content);
+            let source_key =
+                capture_source_key(&capture.source, capture.metadata_json.as_deref());
+            let embedding = embeddings.get(&f.key).map(|v| v.as_slice());
+            mmr_candidates.push(MmrCandidate {
+                key: f.key,
+                score: decayed_score,
+                lexical_rank: f.lexical_rank,
+                embedding,
+                tokens: mmr_tokens,
+                source_key,
+            });
+            fused_by_id.insert(f.key, (f, decayed_score));
+        }
+    }
+
+    // 4. Post-RRF MMR diversity & strict per-source/thread cap. Each hit keeps its stored domain and trust.
+    let selected = mmr_rerank(&mmr_candidates, limit, MMR_LAMBDA, MAX_CHUNKS_PER_SOURCE);
+    let hits = selected
         .into_iter()
-        .filter_map(|fused| {
-            found.remove(&fused.key).map(|capture| CaptureSearchHit {
+        .filter_map(|id| {
+            let capture = found.remove(&id)?;
+            let (f, decayed_score) = fused_by_id.remove(&id)?;
+            Some(CaptureSearchHit {
                 capture,
-                score: fused.score,
-                lexical_rank: fused.lexical_rank,
-                vector_rank: fused.vector_rank,
+                score: decayed_score,
+                lexical_rank: f.lexical_rank,
+                vector_rank: f.vector_rank,
             })
         })
         .collect();
-    hits.truncate(limit);
     Ok(hits)
 }
 
@@ -243,6 +333,52 @@ fn search_tasks(
     filter: &TaskSearchFilter,
 ) -> StoreResult<Vec<TaskSearchHit>> {
     let limit = filter.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let top_k = semantic_top_k(limit);
+    if filter.trust.is_some() {
+        return search_tasks_single_trust(conn, cipher, tokens, query, filter, limit, top_k);
+    }
+
+    // Tier A monotonicity & trust isolation (ADR-065): run TrustedUser and UntrustedExternal legs
+    // independently inside one WAL snapshot so untrusted tasks never displace or alter the MMR
+    // similarity penalty of TrustedUser tasks.
+    let trusted_filter = TaskSearchFilter {
+        trust: Some(TrustTaint::TrustedUser),
+        ..filter.clone()
+    };
+    let mut combined =
+        search_tasks_single_trust(conn, cipher, tokens, query, &trusted_filter, limit, top_k)?;
+    let remaining = limit.saturating_sub(combined.len());
+    if remaining > 0 {
+        let untrusted_filter = TaskSearchFilter {
+            trust: Some(TrustTaint::UntrustedExternal),
+            ..filter.clone()
+        };
+        let untrusted = search_tasks_single_trust(
+            conn,
+            cipher,
+            tokens,
+            query,
+            &untrusted_filter,
+            remaining,
+            top_k,
+        )?;
+        combined.extend(untrusted);
+    }
+    Ok(combined)
+}
+
+fn search_tasks_single_trust(
+    conn: &Connection,
+    cipher: &VaultCipher,
+    tokens: &[String],
+    query: Option<&QueryEmbedding>,
+    filter: &TaskSearchFilter,
+    limit: usize,
+    top_k: usize,
+) -> StoreResult<Vec<TaskSearchHit>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -281,7 +417,7 @@ fn search_tasks(
             EmbeddedTable::Tasks,
             &clauses,
             p,
-            semantic_top_k(limit),
+            top_k,
         )?;
         let ids = scored.into_iter().map(|(id, _)| id).collect();
         let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
@@ -290,19 +426,58 @@ fn search_tasks(
         })?;
     }
 
-    // 3. Reciprocal Rank Fusion.
-    let mut hits: Vec<TaskSearchHit> = rrf_fuse(lexical, semantic)
+    // 3. Reciprocal Rank Fusion (evergreen: 1.0 decay for durable tasks).
+    let fused = rrf_fuse(lexical, semantic);
+    if fused.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_ids: Vec<Uuid> = fused.iter().map(|f| f.key).collect();
+    let embeddings = match query {
+        Some(q) => {
+            load_candidate_embeddings(conn, cipher, EmbeddedTable::Tasks, q.model(), &candidate_ids)?
+        }
+        None => HashMap::new(),
+    };
+
+    let mut fused_by_id: HashMap<Uuid, FusedRank<Uuid>> = HashMap::with_capacity(fused.len());
+    let mut mmr_candidates: Vec<MmrCandidate<'_, Uuid>> = Vec::with_capacity(fused.len());
+    for f in fused {
+        if let Some(task) = found.get(&f.key) {
+            let text = match task.notes.as_deref() {
+                Some(notes) => format!("{} {notes}", task.title),
+                None => task.title.clone(),
+            };
+            let mmr_tokens = salient::stemmed_salient_tokens(&text);
+            let source_key = task_source_key(task.source_ref.as_deref());
+            let embedding = embeddings.get(&f.key).map(|v| v.as_slice());
+            mmr_candidates.push(MmrCandidate {
+                key: f.key,
+                score: f.score,
+                lexical_rank: f.lexical_rank,
+                embedding,
+                tokens: mmr_tokens,
+                source_key,
+            });
+            fused_by_id.insert(f.key, f);
+        }
+    }
+
+    // 4. Post-RRF MMR diversity & strict per-source cap (evergreen).
+    let selected = mmr_rerank(&mmr_candidates, limit, MMR_LAMBDA, MAX_CHUNKS_PER_SOURCE);
+    let hits = selected
         .into_iter()
-        .filter_map(|fused| {
-            found.remove(&fused.key).map(|task| TaskSearchHit {
+        .filter_map(|id| {
+            let task = found.remove(&id)?;
+            let f = fused_by_id.remove(&id)?;
+            Some(TaskSearchHit {
                 task,
-                score: fused.score,
-                lexical_rank: fused.lexical_rank,
-                vector_rank: fused.vector_rank,
+                score: f.score,
+                lexical_rank: f.lexical_rank,
+                vector_rank: f.vector_rank,
             })
         })
         .collect();
-    hits.truncate(limit);
     Ok(hits)
 }
 
