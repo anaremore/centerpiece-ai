@@ -3,9 +3,10 @@ use std::collections::BTreeSet;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use core_store::{
-    AuditFilter, AuditStore, HealthMetricFilter, InsightStore, LedgerFilter, LedgerStore,
-    MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SpaceStore, SqliteStore,
-    StoreResult, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    AuditCursor, AuditFilter, AuditStore, HealthMetricFilter, InsightStore, LedgerFilter,
+    LedgerStore, MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SpaceStore,
+    SqliteStore, StoreResult, SyncCursorStore, TaskFilter, TaskStore, ThreadStore,
+    TimeSeriesStore, MAX_AUDIT_QUERY_CHARS,
 };
 use core_types::{
     AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, InsightResolutionReason,
@@ -834,21 +835,53 @@ pub async fn tighten_policy(
 pub struct AuditQuery {
     event_type: Option<String>,
     limit: Option<usize>,
+    /// Issue #117: opaque keyset cursor (`<created_at>~<id>`) from the previous page's `next_cursor`.
+    before: Option<String>,
+    /// Issue #117: optional case-insensitive search string (max 200 chars, never logged).
+    q: Option<String>,
 }
 
+/// Issue #117: keyset-paginated audit log with bounded in-RAM decrypted search.
+///
+/// The search query `q` is never logged or audited.
 pub async fn list_audit(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<AuditQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let events = state
+    let before = query
+        .before
+        .as_deref()
+        .map(|raw| {
+            AuditCursor::decode(raw)
+                .ok_or_else(|| ApiError::invalid("before is not a cursor from this list"))
+        })
+        .transpose()?;
+    let q = match query.q.as_deref().map(str::trim) {
+        Some(q) if q.chars().count() > MAX_AUDIT_QUERY_CHARS => {
+            return Err(ApiError::invalid(format!(
+                "q must have at most {MAX_AUDIT_QUERY_CHARS} characters"
+            )));
+        }
+        Some(q) if !q.is_empty() => Some(q.to_owned()),
+        _ => None,
+    };
+    let page = state
         .store
-        .query_audit_events(&AuditFilter {
+        .query_audit_page(&AuditFilter {
             event_type: query.event_type,
+            before_created_at: before.as_ref().map(|c| c.created_at),
+            before_id: before.as_ref().map(|c| c.id),
+            query: q,
             limit: Some(clamp(query.limit)),
             ..AuditFilter::default()
         })
         .await?;
-    Ok(Json(json!({ "events": events })))
+    let next_cursor = page.next_cursor.as_ref().map(AuditCursor::encode);
+    Ok(Json(json!({
+        "events": page.events,
+        "next_cursor": next_cursor,
+        "has_more": page.has_more,
+    })))
 }
 
 /// Metadata-only sync cursor status for every connector that has synced at least once.
