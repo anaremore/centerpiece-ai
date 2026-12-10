@@ -2866,3 +2866,124 @@ async fn voice_followup_memory_resolves_clarifications_and_enforces_privacy_fire
         );
     }
 }
+
+#[tokio::test]
+async fn satellite_instant_card_respects_vault_access_and_skips_llm() {
+    use core_satellites::SatelliteVaultAccess;
+
+    // Zero-I/O domain matcher checks.
+    assert_eq!(
+        crate::chat::instant_card_domain("which lights are on?"),
+        Some(DomainTag::SmartHome)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("show my tasks"),
+        Some(DomainTag::Tasks)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("whats on the calendar?"),
+        Some(DomainTag::Calendar)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("what's playing?"),
+        Some(DomainTag::Media)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("show my tasks and email bob"),
+        None
+    );
+
+    let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
+    let now = chrono::Utc::now();
+    use core_store::TaskStore;
+    daemon
+        .store
+        .upsert_task(&core_types::TaskItem {
+            id: uuid::Uuid::new_v4(),
+            title: "Water the plants".to_owned(),
+            notes: None,
+            status: core_types::TaskStatus::Open,
+            priority: 0,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: core_types::TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed open task");
+    let brain = StateBrain::new(daemon.state.clone());
+
+    let guest = SatelliteContext {
+        id: "guest".to_owned(),
+        name: "Living Room".to_owned(),
+        room: Some("Living Room".to_owned()),
+        host_ip: lan(57),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Household,
+    };
+    let personal = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(58),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // Household satellites must NEVER touch personal Tasks records (non-vacuous: store has 1 task).
+    assert_eq!(brain.reflex("how many tasks do i have?", &guest).await, None);
+    assert_eq!(brain.reflex("show my tasks", &guest).await, None);
+
+    // Personal satellites get an immediate zero-LLM reply for pure count queries, while non-empty
+    // list queries ("show my tasks") fall through so the local LLM can read the tasks aloud.
+    assert_eq!(
+        brain
+            .reflex("how many tasks do i have?", &personal)
+            .await
+            .as_deref(),
+        Some("You have 1 open task.")
+    );
+    assert_eq!(brain.reflex("show my tasks", &personal).await, None);
+
+    // Media status queries always fall through on satellites so the actual track/artist is spoken.
+    assert_eq!(brain.reflex("what's playing?", &personal).await, None);
+}
+
+#[test]
+fn pcm_cache_excludes_dynamic_clock_and_calculator_replies() {
+    use crate::satellites::is_pcm_cacheable;
+
+    for static_phrase in [
+        "Done.",
+        "Paused.",
+        "You have no open tasks.",
+        "Spotify is currently playing.",
+        "All lights are off.",
+    ] {
+        assert!(
+            is_pcm_cacheable(static_phrase, true),
+            "expected static reflex phrase to be cacheable: {static_phrase}"
+        );
+        assert!(
+            !is_pcm_cacheable(static_phrase, false),
+            "non-reflex turn must never be cached: {static_phrase}"
+        );
+    }
+
+    for dynamic_phrase in [
+        "It's 2:04 PM.",
+        "Today is Thursday, December 10.",
+        "15% of 84 is 12.6.",
+        "72°F is 22.2°C.",
+        "12 × 4 = 48.",
+    ] {
+        assert!(
+            !is_pcm_cacheable(dynamic_phrase, true),
+            "dynamic reply must never pollute PCM cache: {dynamic_phrase}"
+        );
+    }
+}

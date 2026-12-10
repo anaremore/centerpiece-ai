@@ -1899,23 +1899,123 @@ fn is_clarification_cancel(utterance: &str) -> bool {
     )
 }
 
+/// Short static reflex phrases pre-warmed into [`ReflexPcmCache`] in the background once per hub
+/// so even the very first spoken command hits 0 ms TTS latency.
+const PREWARM_PCM_PHRASES: &[&str] = &[
+    "Done.",
+    "Okay.",
+    "Paused.",
+    "Resumed.",
+    "Skipped.",
+    "For how long?",
+    "You have no open tasks.",
+    "All lights are off.",
+];
+
+/// Only cache short static reflex confirmations (never private LLM replies, clock text,
+/// or one-off calculator/unit-conversion answers).
+pub(crate) fn is_pcm_cacheable(sentence: &str, cacheable: bool) -> bool {
+    cacheable
+        && sentence.chars().count() <= MAX_PCM_CACHE_PHRASE_CHARS
+        && !sentence.starts_with("It's ")
+        && !sentence.starts_with("Today is ")
+        && !sentence.contains(['=', '°', '%'])
+}
+
+/// Zero-LLM card status fast-path for voice satellites: checks [`instant_card_domain`] in memory
+/// first (0 I/O on misses), skips `Media` (speakers must name the actual track/artist), enforces
+/// `allow_vault` via [`is_personal_vault_domain`] so Household satellites never touch personal
+/// vault records, hydrates only that single domain, and returns a spoken-complete answer only when
+/// the count or empty status fully answers the question.
+async fn try_satellite_instant_card(
+    state: &AppState,
+    utterance: &str,
+    allow_vault: bool,
+) -> Option<String> {
+    let domain = crate::chat::instant_card_domain(utterance)?;
+    if domain == DomainTag::Media {
+        return None;
+    }
+    if !allow_vault && is_personal_vault_domain(domain) {
+        return None;
+    }
+    let domains = std::collections::BTreeSet::from([domain]);
+    let cards = crate::cards::hydrate_turn_cards(state, utterance, &domains)
+        .await
+        .ok()?;
+    if cards.len() != 1 {
+        return None;
+    }
+    let card = &cards[0];
+    if matches!(
+        card.sync,
+        core_types::DomainSyncState::NotConnected
+            | core_types::DomainSyncState::ReauthRequired { .. }
+            | core_types::DomainSyncState::PendingFirstSync { .. }
+    ) {
+        return None;
+    }
+    crate::chat::satellite_instant_card_reply(utterance, card)
+}
+
 /// The hub's own STT, reflexes, local model and TTS.
 pub(crate) struct StateBrain {
     state: AppState,
     /// One `locked_local` thread per satellite for its local chat turns, made on first use.
     threads: tokio::sync::Mutex<HashMap<String, Uuid>>,
-    pcm_cache: StdMutex<ReflexPcmCache>,
+    pcm_cache: Arc<StdMutex<ReflexPcmCache>>,
     /// RAM-only 60s rolling follow-up & pending-clarification window per satellite.
     followups: StdMutex<HashMap<String, SatelliteFollowupState>>,
 }
 
 impl StateBrain {
+    #[cfg(test)]
     pub(crate) fn new(state: AppState) -> Self {
+        Self::with_pcm_cache(state, Arc::new(StdMutex::new(ReflexPcmCache::default())))
+    }
+
+    fn with_pcm_cache(state: AppState, pcm_cache: Arc<StdMutex<ReflexPcmCache>>) -> Self {
         Self {
             state,
             threads: tokio::sync::Mutex::default(),
-            pcm_cache: StdMutex::default(),
+            pcm_cache,
             followups: StdMutex::default(),
+        }
+    }
+
+    /// Best-effort single-pass background pre-warm of [`PREWARM_PCM_PHRASES`] into the hub-shared
+    /// [`ReflexPcmCache`]. Silently exits if TTS is not configured or if voice settings change
+    /// mid-warm.
+    fn spawn_pcm_prewarm(state: AppState, pcm_cache: Arc<StdMutex<ReflexPcmCache>>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let Some(service) = state.tts_service() else {
+                    return;
+                };
+                let prefs = Self::effective_tts_prefs_for(&state);
+                let voice_key = Self::tts_cache_key(&prefs);
+                for &phrase in PREWARM_PCM_PHRASES {
+                    let Ok(wav) = service
+                        .synthesize_sentence(phrase, prefs.voice.as_deref(), prefs.speed)
+                        .await
+                    else {
+                        return;
+                    };
+                    let Ok(Ok(pcm)) =
+                        tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav)).await
+                    else {
+                        return;
+                    };
+                    let mut cache = pcm_cache.lock().unwrap_or_else(PoisonError::into_inner);
+                    if cache.voice_key.is_empty() {
+                        cache.voice_key.clone_from(&voice_key);
+                    }
+                    if cache.voice_key != voice_key {
+                        return;
+                    }
+                    cache.entries.insert(phrase.to_owned(), pcm);
+                }
+            });
         }
     }
 
@@ -2003,12 +2103,16 @@ impl StateBrain {
         state.pending.take()
     }
 
-    fn effective_tts_prefs(&self) -> crate::setup::TtsPrefs {
-        if self.state.setup.managed.audio {
+    fn effective_tts_prefs_for(state: &AppState) -> crate::setup::TtsPrefs {
+        if state.setup.managed.audio {
             crate::setup::TtsPrefs::default()
         } else {
-            self.state.setup.tts_prefs()
+            state.setup.tts_prefs()
         }
+    }
+
+    fn effective_tts_prefs(&self) -> crate::setup::TtsPrefs {
+        Self::effective_tts_prefs_for(&self.state)
     }
 
     fn tts_cache_key(prefs: &crate::setup::TtsPrefs) -> String {
@@ -2401,6 +2505,11 @@ impl SatelliteBrain for StateBrain {
             crate::timers::try_handle_briefing(&self.state, effective, allow_vault).await
         {
             return Some(briefing_reply);
+        }
+        if let Some(card_reply) =
+            try_satellite_instant_card(&self.state, effective, allow_vault).await
+        {
+            return Some(card_reply);
         }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
@@ -2870,11 +2979,7 @@ impl SatelliteBrain for StateBrain {
     ) -> Result<Zeroizing<Vec<u8>>, TurnError> {
         let prefs = self.effective_tts_prefs();
         let voice_key = Self::tts_cache_key(&prefs);
-        // Only cache short static reflex confirmations (never private LLM replies or clock text).
-        let eligible = cacheable
-            && sentence.chars().count() <= MAX_PCM_CACHE_PHRASE_CHARS
-            && !sentence.starts_with("It's ")
-            && !sentence.starts_with("Today is ");
+        let eligible = is_pcm_cacheable(sentence, cacheable);
         if eligible {
             let mut cache = self.pcm_cache.lock().unwrap_or_else(PoisonError::into_inner);
             if cache.voice_key != voice_key {
@@ -3111,6 +3216,11 @@ pub struct SatelliteManager {
     audio: Arc<SatelliteAudioBridge>,
     /// Optional local `librespot` child supervisor (never auto-downloaded; Issue #116).
     librespot: StdRwLock<Arc<dyn LibrespotBridgeControl>>,
+    /// Hub-shared PCM cache for short static reflex confirmations so N satellites share one warm
+    /// cache instead of synthesizing N× copies.
+    pcm_cache: Arc<StdMutex<ReflexPcmCache>>,
+    /// Ensures background PCM pre-warming runs at most once per hub.
+    pcm_prewarm_started: AtomicBool,
 }
 
 impl std::fmt::Debug for SatelliteManager {
@@ -3138,6 +3248,8 @@ impl SatelliteManager {
             brain: StdRwLock::default(),
             audio: Arc::new(SatelliteAudioBridge::default()),
             librespot: StdRwLock::new(Arc::new(NoopLibrespotBridge)),
+            pcm_cache: Arc::new(StdMutex::new(ReflexPcmCache::default())),
+            pcm_prewarm_started: AtomicBool::new(false),
         }
     }
 
@@ -3265,7 +3377,19 @@ impl SatelliteManager {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| Arc::new(StateBrain::new(state.clone())))
+            .unwrap_or_else(|| {
+                if self
+                    .pcm_prewarm_started
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    StateBrain::spawn_pcm_prewarm(state.clone(), Arc::clone(&self.pcm_cache));
+                }
+                Arc::new(StateBrain::with_pcm_cache(
+                    state.clone(),
+                    Arc::clone(&self.pcm_cache),
+                ))
+            })
     }
 
     /// Starts (or restarts) the supervisor of `config`.

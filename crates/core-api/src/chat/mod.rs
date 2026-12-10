@@ -41,6 +41,7 @@ mod use_tools;
 // What the rest of the crate calls. `lib.rs` mounts the handlers; `jobs.rs` and `satellites.rs`
 // use the rest.
 pub use active_turns::ActiveTurns;
+pub(crate) use reflex_turn::{instant_card_domain, satellite_instant_card_reply};
 pub use retrieval::memory_context;
 pub use routes::{cancel_thread, chat, delete_thread, list_threads, search_threads, update_thread};
 pub use use_tools::tainted_call;

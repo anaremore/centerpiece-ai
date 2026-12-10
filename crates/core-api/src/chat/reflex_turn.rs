@@ -440,100 +440,141 @@ fn normalize_card_query(message: &str) -> Option<String> {
     Some(words.join(" "))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstantCardQuery {
+    SmartHomeLights { count_only: bool },
+    Tasks { count_only: bool },
+    Calendar { today_only: bool },
+    Media,
+}
+
+impl InstantCardQuery {
+    const fn domain(self) -> DomainTag {
+        match self {
+            Self::SmartHomeLights { .. } => DomainTag::SmartHome,
+            Self::Tasks { .. } => DomainTag::Tasks,
+            Self::Calendar { .. } => DomainTag::Calendar,
+            Self::Media => DomainTag::Media,
+        }
+    }
+}
+
+/// Single source of truth classifying an exact zero-LLM status query.
+fn classify_instant_card_query(message: &str) -> Option<InstantCardQuery> {
+    let q = normalize_card_query(message)?;
+    match q.as_str() {
+        "how many lights are on" => Some(InstantCardQuery::SmartHomeLights { count_only: true }),
+        "which lights are on"
+        | "what lights are on"
+        | "are any lights on"
+        | "show my lights"
+        | "show lights"
+        | "light status"
+        | "lights status" => Some(InstantCardQuery::SmartHomeLights { count_only: false }),
+        "how many tasks do i have" | "how many open tasks do i have" => {
+            Some(InstantCardQuery::Tasks { count_only: true })
+        }
+        "what are my open tasks"
+        | "show my tasks"
+        | "show my open tasks"
+        | "list my tasks"
+        | "list my open tasks"
+        | "what tasks do i have"
+        | "my tasks"
+        | "open tasks" => Some(InstantCardQuery::Tasks { count_only: false }),
+        "what's on my calendar today"
+        | "whats on my calendar today"
+        | "what is on my calendar today"
+        | "my calendar today"
+        | "today's schedule"
+        | "what's my schedule today"
+        | "whats my schedule today"
+        | "what is my schedule today" => Some(InstantCardQuery::Calendar { today_only: true }),
+        "what's on the calendar"
+        | "whats on the calendar"
+        | "what is on the calendar"
+        | "what's on my calendar"
+        | "whats on my calendar"
+        | "what is on my calendar"
+        | "what's on the calendar this week"
+        | "whats on the calendar this week"
+        | "what is on the calendar this week"
+        | "what's on my calendar this week"
+        | "whats on my calendar this week"
+        | "what is on my calendar this week" => {
+            Some(InstantCardQuery::Calendar { today_only: false })
+        }
+        "what's playing"
+        | "whats playing"
+        | "what is playing"
+        | "what song is playing"
+        | "what's currently playing"
+        | "whats currently playing" => Some(InstantCardQuery::Media),
+        _ => None,
+    }
+}
+
+/// Fast zero-I/O pre-check returning which single domain `message` targets for the zero-LLM
+/// card fast-path, or `None` if the utterance is not an exact supported status query.
+pub(crate) fn instant_card_domain(message: &str) -> Option<DomainTag> {
+    classify_instant_card_query(message).map(InstantCardQuery::domain)
+}
+
 pub(crate) fn instant_card_reply(
     message: &str,
     hydrated: &core_types::HydratedCard,
 ) -> Option<String> {
-    let q = normalize_card_query(message)?;
-    match &hydrated.card {
-        core_types::ResponseCard::SmartHome {
-            total_on,
-            total_lights,
-            ..
-        } => match q.as_str() {
-            "which lights are on"
-            | "what lights are on"
-            | "are any lights on"
-            | "show my lights"
-            | "show lights"
-            | "light status"
-            | "lights status" => {
-                if *total_lights == 0 {
-                    Some("No lights are configured right now.".to_owned())
-                } else if *total_on == 0 {
-                    Some(format!("All {total_lights} lights are off."))
-                } else if *total_on == 1 {
-                    Some(format!("1 of {total_lights} lights is on."))
+    let query = classify_instant_card_query(message)?;
+    match (query, &hydrated.card) {
+        (
+            InstantCardQuery::SmartHomeLights { .. },
+            core_types::ResponseCard::SmartHome {
+                total_on,
+                total_lights,
+                ..
+            },
+        ) => {
+            if *total_lights == 0 {
+                Some("No lights are configured right now.".to_owned())
+            } else if *total_on == 0 {
+                Some(format!("All {total_lights} lights are off."))
+            } else if *total_on == 1 {
+                Some(format!("1 of {total_lights} lights is on."))
+            } else {
+                Some(format!("{total_on} of {total_lights} lights are on."))
+            }
+        }
+        (
+            InstantCardQuery::Tasks { .. },
+            core_types::ResponseCard::Tasks {
+                total_open,
+                overdue_count,
+                ..
+            },
+        ) => {
+            if *total_open == 0 {
+                Some("You have no open tasks.".to_owned())
+            } else {
+                let word = if *total_open == 1 { "task" } else { "tasks" };
+                if *overdue_count > 0 {
+                    Some(format!(
+                        "You have {total_open} open {word} ({overdue_count} overdue)."
+                    ))
                 } else {
-                    Some(format!("{total_on} of {total_lights} lights are on."))
+                    Some(format!("You have {total_open} open {word}."))
                 }
             }
-            _ => None,
-        },
-        core_types::ResponseCard::Tasks {
-            total_open,
-            overdue_count,
-            ..
-        } => match q.as_str() {
-            "what are my open tasks"
-            | "show my tasks"
-            | "show my open tasks"
-            | "list my tasks"
-            | "list my open tasks"
-            | "what tasks do i have"
-            | "my tasks"
-            | "open tasks" => {
-                if *total_open == 0 {
-                    Some("You have no open tasks.".to_owned())
-                } else {
-                    let word = if *total_open == 1 { "task" } else { "tasks" };
-                    if *overdue_count > 0 {
-                        Some(format!(
-                            "You have {total_open} open {word} ({overdue_count} overdue)."
-                        ))
-                    } else {
-                        Some(format!("You have {total_open} open {word}."))
-                    }
-                }
-            }
-            _ => None,
-        },
-        core_types::ResponseCard::Calendar {
-            window_label,
-            events,
-            total_in_window,
-            ..
-        } => {
-            let requires_today = matches!(
-                q.as_str(),
-                "what's on my calendar today"
-                    | "whats on my calendar today"
-                    | "what is on my calendar today"
-                    | "my calendar today"
-                    | "today's schedule"
-                    | "what's my schedule today"
-                    | "whats my schedule today"
-                    | "what is my schedule today"
-            );
-            let general_or_week = matches!(
-                q.as_str(),
-                "what's on the calendar"
-                    | "whats on the calendar"
-                    | "what is on the calendar"
-                    | "what's on my calendar"
-                    | "whats on my calendar"
-                    | "what is on my calendar"
-                    | "what's on the calendar this week"
-                    | "whats on the calendar this week"
-                    | "what is on the calendar this week"
-                    | "what's on my calendar this week"
-                    | "whats on my calendar this week"
-                    | "what is on my calendar this week"
-            );
-            if !requires_today && !general_or_week {
-                return None;
-            }
-            if window_label.is_empty() || (requires_today && !window_label.starts_with("Today")) {
+        }
+        (
+            InstantCardQuery::Calendar { today_only },
+            core_types::ResponseCard::Calendar {
+                window_label,
+                events,
+                total_in_window,
+                ..
+            },
+        ) => {
+            if window_label.is_empty() || (today_only && !window_label.starts_with("Today")) {
                 return None;
             }
             let count = total_in_window.unwrap_or(events.len());
@@ -546,30 +587,58 @@ pub(crate) fn instant_card_reply(
                 ))
             }
         }
-        core_types::ResponseCard::Media {
-            now_playing,
-            is_playing,
-            ..
-        } => match q.as_str() {
-            "what's playing"
-            | "whats playing"
-            | "what is playing"
-            | "what song is playing"
-            | "what's currently playing"
-            | "whats currently playing" => {
-                // Require a live synced Spotify read so a failed/offline player lookup falls
-                // through instead of claiming nothing is playing.
-                if !matches!(hydrated.sync, core_types::DomainSyncState::Synced { .. }) {
-                    return None;
-                }
-                match now_playing {
-                    Some(_) if *is_playing => Some("Spotify is currently playing.".to_owned()),
-                    Some(_) => Some("Spotify is paused.".to_owned()),
-                    None => Some("Nothing is playing right now.".to_owned()),
-                }
+        (
+            InstantCardQuery::Media,
+            core_types::ResponseCard::Media {
+                now_playing,
+                is_playing,
+                ..
+            },
+        ) => {
+            // Require a live synced Spotify read so a failed/offline player lookup falls
+            // through instead of claiming nothing is playing.
+            if !matches!(hydrated.sync, core_types::DomainSyncState::Synced { .. }) {
+                return None;
             }
-            _ => None,
-        },
+            match now_playing {
+                Some(_) if *is_playing => Some("Spotify is currently playing.".to_owned()),
+                Some(_) => Some("Spotify is paused.".to_owned()),
+                None => Some("Nothing is playing right now.".to_owned()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Spoken-only zero-LLM card fast-path for headless voice satellites (no visual card on screen).
+/// Only short-circuits when a count or empty status completely answers what the user asked:
+/// - Media ("what's playing?") always falls through so the track & artist are named aloud.
+/// - Non-empty list queries ("which lights are on?", "show my tasks", "what's on my calendar?")
+///   fall through so the local LLM can read the specific rooms, tasks, or events aloud.
+pub(crate) fn satellite_instant_card_reply(
+    message: &str,
+    hydrated: &core_types::HydratedCard,
+) -> Option<String> {
+    let query = classify_instant_card_query(message)?;
+    match (query, &hydrated.card) {
+        (
+            InstantCardQuery::SmartHomeLights { count_only },
+            core_types::ResponseCard::SmartHome { total_on, .. },
+        ) if *total_on == 0 || count_only => instant_card_reply(message, hydrated),
+        (
+            InstantCardQuery::Tasks { count_only },
+            core_types::ResponseCard::Tasks { total_open, .. },
+        ) if *total_open == 0 || count_only => instant_card_reply(message, hydrated),
+        (
+            InstantCardQuery::Calendar { .. },
+            core_types::ResponseCard::Calendar {
+                events,
+                total_in_window,
+                ..
+            },
+        ) if total_in_window.unwrap_or(events.len()) == 0 || events.is_empty() => {
+            instant_card_reply(message, hydrated)
+        }
         _ => None,
     }
 }
@@ -718,7 +787,7 @@ mod instant_card_tests {
         SmartHomeRoomItem, TrustTaint,
     };
 
-    use super::instant_card_reply;
+    use super::{instant_card_reply, satellite_instant_card_reply};
 
     fn hydrated(domain: DomainTag, sync: DomainSyncState, card: ResponseCard) -> HydratedCard {
         HydratedCard {
@@ -869,5 +938,48 @@ mod instant_card_tests {
             },
         );
         assert_eq!(instant_card_reply("what's playing?", &media_offline), None);
+
+        // Headless voice satellite rules (`satellite_instant_card_reply`):
+        // - Non-empty list queries fall through so the LLM can name rooms/tasks/events.
+        // - Empty status or pure count queries answer deterministically.
+        // - Media always falls through so the track and artist are spoken.
+        assert_eq!(
+            satellite_instant_card_reply("which lights are on?", &lights),
+            None
+        );
+        assert_eq!(
+            satellite_instant_card_reply("how many lights are on?", &lights).as_deref(),
+            Some("1 of 2 lights is on.")
+        );
+        let lights_off = hydrated(
+            DomainTag::SmartHome,
+            DomainSyncState::LocalOnlyStore,
+            ResponseCard::SmartHome {
+                rooms: Vec::new(),
+                total_on: 0,
+                total_lights: 2,
+            },
+        );
+        assert_eq!(
+            satellite_instant_card_reply("which lights are on?", &lights_off).as_deref(),
+            Some("All 2 lights are off.")
+        );
+        assert_eq!(satellite_instant_card_reply("show my tasks", &tasks), None);
+        assert_eq!(
+            satellite_instant_card_reply("how many tasks do i have?", &tasks).as_deref(),
+            Some("You have 4 open tasks (1 overdue).")
+        );
+        assert_eq!(
+            satellite_instant_card_reply("what's on my calendar today?", &cal_today),
+            None
+        );
+        assert_eq!(
+            satellite_instant_card_reply("whats on the calendar?", &cal_week).as_deref(),
+            Some("Your calendar is clear for Next 7 days (Dec 10–16).")
+        );
+        assert_eq!(
+            satellite_instant_card_reply("what's playing?", &media_synced),
+            None
+        );
     }
 }
