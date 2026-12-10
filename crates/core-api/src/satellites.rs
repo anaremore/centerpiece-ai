@@ -2015,6 +2015,10 @@ impl StateBrain {
                     }
                     cache.entries.insert(phrase.to_owned(), pcm);
                 }
+                info!(
+                    phrases = PREWARM_PCM_PHRASES.len(),
+                    "pre-warmed satellite reflex PCM cache"
+                );
             });
         }
     }
@@ -3372,19 +3376,27 @@ impl SatelliteManager {
         self.net.scan().await
     }
 
+    /// Triggers a single hub-wide background pre-warm of [`PREWARM_PCM_PHRASES`] once both a
+    /// paired satellite supervisor is active and a TTS service is online.
+    pub(crate) fn prewarm_pcm_if_ready(&self, state: &AppState) {
+        if state.tts_service().is_none() || self.running().is_empty() {
+            return;
+        }
+        if self
+            .pcm_prewarm_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            StateBrain::spawn_pcm_prewarm(state.clone(), Arc::clone(&self.pcm_cache));
+        }
+    }
+
     fn brain_for(&self, state: &AppState) -> Arc<dyn SatelliteBrain> {
         self.brain
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| {
-                if self
-                    .pcm_prewarm_started
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    StateBrain::spawn_pcm_prewarm(state.clone(), Arc::clone(&self.pcm_cache));
-                }
                 Arc::new(StateBrain::with_pcm_cache(
                     state.clone(),
                     Arc::clone(&self.pcm_cache),
@@ -3422,6 +3434,7 @@ impl SatelliteManager {
         if let Some(old) = old {
             tokio::spawn(old.close());
         }
+        self.prewarm_pcm_if_ready(state);
     }
 
     /// Stops the supervisor of `id` and waits until its session said goodbye and closed (bounded
