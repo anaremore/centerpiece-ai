@@ -503,32 +503,49 @@ pub(crate) fn instant_card_reply(
             events,
             total_in_window,
             ..
-        } => match q.as_str() {
-            "what's on my calendar today"
-            | "whats on my calendar today"
-            | "what is on my calendar today"
-            | "my calendar today"
-            | "today's schedule"
-            | "what's my schedule today"
-            | "whats my schedule today"
-            | "what is my schedule today" => {
-                // Only answer when `cards.rs` actually hydrated the Today window (prevents a
-                // fallback 7-day or filtered window from being misreported as today).
-                if !window_label.starts_with("Today") {
-                    return None;
-                }
-                let count = total_in_window.unwrap_or(events.len());
-                if count == 0 || events.is_empty() {
-                    Some(format!("Your calendar is clear for {window_label}."))
-                } else {
-                    let word = if count == 1 { "event" } else { "events" };
-                    Some(format!(
-                        "You have {count} {word} on your calendar for {window_label}."
-                    ))
-                }
+        } => {
+            let requires_today = matches!(
+                q.as_str(),
+                "what's on my calendar today"
+                    | "whats on my calendar today"
+                    | "what is on my calendar today"
+                    | "my calendar today"
+                    | "today's schedule"
+                    | "what's my schedule today"
+                    | "whats my schedule today"
+                    | "what is my schedule today"
+            );
+            let general_or_week = matches!(
+                q.as_str(),
+                "what's on the calendar"
+                    | "whats on the calendar"
+                    | "what is on the calendar"
+                    | "what's on my calendar"
+                    | "whats on my calendar"
+                    | "what is on my calendar"
+                    | "what's on the calendar this week"
+                    | "whats on the calendar this week"
+                    | "what is on the calendar this week"
+                    | "what's on my calendar this week"
+                    | "whats on my calendar this week"
+                    | "what is on my calendar this week"
+            );
+            if !requires_today && !general_or_week {
+                return None;
             }
-            _ => None,
-        },
+            if window_label.is_empty() || (requires_today && !window_label.starts_with("Today")) {
+                return None;
+            }
+            let count = total_in_window.unwrap_or(events.len());
+            if count == 0 || events.is_empty() {
+                Some(format!("Your calendar is clear for {window_label}."))
+            } else {
+                let word = if count == 1 { "event" } else { "events" };
+                Some(format!(
+                    "You have {count} {word} on your calendar for {window_label}."
+                ))
+            }
+        }
         core_types::ResponseCard::Media {
             now_playing,
             is_playing,
@@ -800,6 +817,15 @@ mod instant_card_tests {
         assert_eq!(
             instant_card_reply("what's on my calendar today?", &cal_week),
             None
+        );
+        // General and "this week" calendar queries match the hydrated week window.
+        assert_eq!(
+            instant_card_reply("whats on the calendar?", &cal_week).as_deref(),
+            Some("Your calendar is clear for Next 7 days (Dec 10–16).")
+        );
+        assert_eq!(
+            instant_card_reply("whats on the calendar this week?", &cal_week).as_deref(),
+            Some("Your calendar is clear for Next 7 days (Dec 10–16).")
         );
 
         let media_synced = hydrated(
