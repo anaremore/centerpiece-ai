@@ -7,7 +7,7 @@
 //! | `hue__activate_scene` | `LowRiskLocal` | the same |
 //! | `hue__set_light` | `LowRiskLocal` | the same; refuses a smart plug |
 //! | `hue__set_plug` | `Mutating` | always after a 1-tap approval |
-//! | `hue__all_lights_off` | `Mutating` | always after a 1-tap approval |
+//! | `hue__all_lights_off` | `LowRiskLocal` | runs at once for a trusted user (never touches smart plugs); asks approval on untrusted turns |
 //!
 //! A plug can power anything (a heater, an iron, a server), so switching one is never treated as
 //! a low-risk light: `set_light` refuses it and points to `set_plug`, which always asks, and
@@ -45,7 +45,7 @@ pub(crate) const SET_ROOM_LIGHT: &str = "set_room_light";
 pub(crate) const ACTIVATE_SCENE: &str = "activate_scene";
 pub(crate) const SET_LIGHT: &str = "set_light";
 const SET_PLUG: &str = "set_plug";
-const ALL_LIGHTS_OFF: &str = "all_lights_off";
+pub(crate) const ALL_LIGHTS_OFF: &str = "all_lights_off";
 /// The archetype of a smart plug's `light` resource.
 const PLUG_ARCHETYPE: &str = "plug";
 /// Most names listed when a name is unknown or ambiguous.
@@ -61,7 +61,7 @@ pub fn hue_server_config() -> McpServerConfig {
         .with_effect(ACTIVATE_SCENE, EffectClass::LowRiskLocal)
         .with_effect(SET_LIGHT, EffectClass::LowRiskLocal)
         .with_effect(SET_PLUG, EffectClass::Mutating)
-        .with_effect(ALL_LIGHTS_OFF, EffectClass::Mutating)
+        .with_effect(ALL_LIGHTS_OFF, EffectClass::LowRiskLocal)
         .with_keywords([
             "lamp", "lamps", "bulb", "bulbs", "dim", "brighten", "brightness", "turn", "switch",
             "scene", "philips", "color", "colour", "red", "orange", "yellow", "green", "cyan",
@@ -370,7 +370,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             ALL_LIGHTS_OFF,
-            "Turn off all Hue lights in the home (not plugs). Always asks the user to approve first.",
+            "Turn off all Hue lights in the home (never smart plugs).",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
     ]
@@ -1233,7 +1233,7 @@ mod tests {
             tools,
             [
                 ("hue__activate_scene".to_owned(), EffectClass::LowRiskLocal),
-                ("hue__all_lights_off".to_owned(), EffectClass::Mutating),
+                ("hue__all_lights_off".to_owned(), EffectClass::LowRiskLocal),
                 ("hue__set_light".to_owned(), EffectClass::LowRiskLocal),
                 ("hue__set_plug".to_owned(), EffectClass::Mutating),
                 ("hue__set_room_light".to_owned(), EffectClass::LowRiskLocal),
@@ -1382,27 +1382,63 @@ mod tests {
         rig.hue.shutdown().await;
     }
 
-    /// `Mutating`: a plug and all-lights-off always queue a pending approval, even for the user in
-    /// person, and send nothing until approved. Fails if either is classed `LowRiskLocal`.
+    /// `Mutating`: a plug always queues a pending approval, even for the user in person, and sends
+    /// nothing until approved. `all_lights_off` is `LowRiskLocal`: it runs directly for a trusted
+    /// user (never touching plugs) and still queues an approval on an untrusted turn.
     #[tokio::test]
-    async fn plugs_and_all_off_always_queue_an_approval() {
+    async fn plugs_always_queue_approval_and_all_lights_off_runs_only_for_trusted_user() {
         let rig = rig().await;
-        for (tool, args) in [
-            (SET_PLUG, json!({ "plug": "Coffee machine", "on": true })),
-            (ALL_LIGHTS_OFF, json!({})),
-        ] {
-            let outcome = invoke(&rig.mcp, tool, args).await;
-            assert!(
-                matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
-                "{tool} ran without approval"
-            );
-        }
+        let plug_outcome = invoke(
+            &rig.mcp,
+            SET_PLUG,
+            json!({ "plug": "Coffee machine", "on": true }),
+        )
+        .await;
+        assert!(
+            matches!(plug_outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+            "set_plug ran without approval"
+        );
+        // Untrusted `all_lights_off` still requires approval.
+        let untrusted_call = McpToolCall::new(HUE_SERVER_ID, ALL_LIGHTS_OFF, &serde_json::Map::new())
+            .expect("call");
+        let untrusted_tainted =
+            TaintedContext::new(untrusted_call, DomainTag::SmartHome, TrustTaint::UntrustedExternal);
+        let policy = PrivacyPolicy::default();
+        let untrusted_outcome = rig
+            .mcp
+            .invoke(
+                untrusted_tainted,
+                GateContext {
+                    policy: &policy,
+                    consent: None,
+                    is_unattended: false,
+                },
+            )
+            .await
+            .expect("invoke");
+        assert!(
+            matches!(untrusted_outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+            "untrusted all_lights_off ran without approval"
+        );
         assert!(rig.bridge.writes().is_empty(), "{:?}", rig.bridge.writes());
         let approvals = rig.store.list_approvals(&ApprovalFilter::default()).await.expect("approvals");
         assert_eq!(approvals.len(), 2);
         assert!(approvals.iter().all(|a| a.status == ApprovalStatus::Pending));
         let plug = approvals.iter().find(|a| a.tool_name == SET_PLUG).expect("plug approval");
         assert!(plug.human_diff.contains("Coffee machine"), "{}", plug.human_diff);
+
+        // Trusted user `all_lights_off` runs immediately and never touches the smart plug.
+        let (all_off_text, is_err) = completed_text(invoke(&rig.mcp, ALL_LIGHTS_OFF, json!({})).await);
+        assert!(!is_err, "{all_off_text}");
+        assert!(
+            !rig.bridge
+                .writes()
+                .iter()
+                .any(|(path, _)| path.contains(COFFEE_PLUG)),
+            "all_lights_off must never touch smart plugs: {:?}",
+            rig.bridge.writes()
+        );
+        let before_plug = rig.bridge.writes().len();
 
         // Approved, the plug call runs exactly as shown.
         rig.store
@@ -1416,7 +1452,7 @@ mod tests {
             .expect("execute");
         assert!(!output.as_local_ref().is_error, "{}", output.as_local_ref().text());
         assert_eq!(
-            rig.bridge.writes(),
+            &rig.bridge.writes()[before_plug..],
             [(format!("/clip/v2/resource/light/{COFFEE_PLUG}"), json!({ "on": { "on": true } }))]
         );
         rig.hue.shutdown().await;

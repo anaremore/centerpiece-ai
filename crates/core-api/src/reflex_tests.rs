@@ -179,7 +179,6 @@ fn anything_uncertain_falls_through_to_the_model() {
         "turn off the office light",
         // Unknown.
         "turn off the attic lights",
-        "turn off all the lights",
         "lights off",
         // Relax is in two rooms.
         "activate relax",
@@ -962,6 +961,10 @@ fn hue_echo_parity_reflexes_and_status_replies() {
             SET_ROOM_LIGHT,
             json!({"room": "Office", "brightness": 50, "color": "purple"}),
         ),
+        // Whole-home all-lights-off (smart plugs strictly excluded).
+        ("all lights off", ALL_LIGHTS_OFF, json!({})),
+        ("turn off all the lights", ALL_LIGHTS_OFF, json!({})),
+        ("lights out", ALL_LIGHTS_OFF, json!({})),
         // Natural scene triggers (resolved against live HueSnapshot scenes only)
         ("set living room to relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
         ("put living room on relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
@@ -1104,4 +1107,31 @@ fn hue_echo_parity_reflexes_and_status_replies() {
             "expected color: {color}"
         );
     }
+
+    // Unique whole-word fallback: `"office lights purple"` resolves to `"Home Office"` when no
+    // exact `"Office"` room exists, while partial-word `"off lights purple"` does not match.
+    let mut home_office = HueSnapshot::default();
+    home_office.rooms.insert(
+        "r-ho".to_owned(),
+        HueGroup {
+            id: "r-ho".to_owned(),
+            name: "Home Office".to_owned(),
+            archetype: None,
+            children: Vec::new(),
+            grouped_light: None,
+        },
+    );
+    let ho_snaps = [home_office];
+    let ho_src = ReflexSources {
+        hue: Some(&ho_snaps),
+        spotify: false,
+    };
+    let ho_action =
+        match_reflex("office lights purple", &ho_src).expect("office -> Home Office");
+    assert_eq!(ho_action.tool, SET_ROOM_LIGHT);
+    assert_eq!(
+        ho_action.arguments,
+        args(json!({"room": "Home Office", "color": "purple"}))
+    );
+    assert_eq!(match_reflex("off lights purple", &ho_src), None);
 }

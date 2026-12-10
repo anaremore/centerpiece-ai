@@ -24,7 +24,7 @@ use chrono::{DateTime, Local};
 use core_connectors::{hue::parse_hue_color, HueSnapshot};
 use serde_json::{json, Map, Value};
 
-use crate::hue_tools::{ACTIVATE_SCENE, HUE_SERVER_ID, SET_LIGHT, SET_ROOM_LIGHT};
+use crate::hue_tools::{ACTIVATE_SCENE, ALL_LIGHTS_OFF, HUE_SERVER_ID, SET_LIGHT, SET_ROOM_LIGHT};
 use crate::spotify_tools::{CONTROL, PLAY, SPOTIFY_SERVER_ID};
 use crate::AppState;
 
@@ -580,6 +580,24 @@ enum HueParse {
 }
 
 fn hue_action(utterance: &str, snapshots: &[HueSnapshot]) -> Option<ReflexAction> {
+    if matches!(
+        utterance,
+        "all lights off"
+            | "turn off all lights"
+            | "turn off all the lights"
+            | "shut off all lights"
+            | "shut off all the lights"
+            | "switch off all lights"
+            | "switch off all the lights"
+            | "lights out"
+    ) {
+        return Some(ReflexAction {
+            server: HUE_SERVER_ID,
+            tool: ALL_LIGHTS_OFF,
+            arguments: Map::new(),
+            confirmation: "All lights are off.".to_owned(),
+        });
+    }
     let mut found: Vec<ReflexAction> = Vec::new();
     for parse in hue_parses(utterance) {
         if let Some(action) = resolve(&parse, snapshots) {
@@ -939,8 +957,17 @@ enum Entity {
     Light { bridge: usize, id: String, name: String, is_plug: bool },
 }
 
-/// The one room, zone or light `phrase` names exactly, on any paired bridge, or `None` if it
-/// names nothing or more than one thing.
+/// Returns `true` when `haystack` contains `needle` as a contiguous whole-word sequence
+/// (e.g. `"home office"` contains `"office"`, while `"office"` does NOT contain `"off"`).
+fn contains_whole_words(haystack: &str, needle: &str) -> bool {
+    let hay: Vec<&str> = haystack.split_whitespace().collect();
+    let ned: Vec<&str> = needle.split_whitespace().collect();
+    !ned.is_empty() && hay.windows(ned.len()).any(|w| w == ned.as_slice())
+}
+
+/// The one room, zone or light `phrase` names (exact normalized match first, else a unique
+/// whole-word room/zone/light match across all paired bridges), or `None` if it names nothing or
+/// more than one thing.
 fn resolve_entity(phrase: &str, snapshots: &[HueSnapshot]) -> Option<Entity> {
     let full = normalize_name(phrase);
     let mut variants = vec![full.clone()];
@@ -950,29 +977,69 @@ fn resolve_entity(phrase: &str, snapshots: &[HueSnapshot]) -> Option<Entity> {
         }
     }
     let mut found: Vec<Entity> = Vec::new();
-    let mut add = |entity: Entity| {
-        if !found.contains(&entity) {
-            found.push(entity);
+    let push_unique = |list: &mut Vec<Entity>, entity: Entity| {
+        if !list.contains(&entity) {
+            list.push(entity);
         }
     };
     for (bridge, snapshot) in snapshots.iter().enumerate() {
         for group in snapshot.rooms.values().chain(snapshot.zones.values()) {
             if variants.contains(&normalize_name(&group.name)) {
-                add(Entity::Group {
-                    bridge,
-                    id: group.id.clone(),
-                    name: group.name.clone(),
-                });
+                push_unique(
+                    &mut found,
+                    Entity::Group {
+                        bridge,
+                        id: group.id.clone(),
+                        name: group.name.clone(),
+                    },
+                );
             }
         }
         for light in snapshot.lights.values() {
             if variants.contains(&normalize_name(&light.name)) {
-                add(Entity::Light {
-                    bridge,
-                    id: light.id.clone(),
-                    name: light.name.clone(),
-                    is_plug: light.is_plug(),
-                });
+                push_unique(
+                    &mut found,
+                    Entity::Light {
+                        bridge,
+                        id: light.id.clone(),
+                        name: light.name.clone(),
+                        is_plug: light.is_plug(),
+                    },
+                );
+            }
+        }
+    }
+    if found.is_empty() {
+        // Unique whole-word fallback so `"office lights purple"` resolves to `"Home Office"`
+        // when no exact `"Office"` room exists.
+        let fallback_target = variants.last().map(String::as_str).unwrap_or("");
+        if !fallback_target.is_empty() {
+            for (bridge, snapshot) in snapshots.iter().enumerate() {
+                for group in snapshot.rooms.values().chain(snapshot.zones.values()) {
+                    if contains_whole_words(&normalize_name(&group.name), fallback_target) {
+                        push_unique(
+                            &mut found,
+                            Entity::Group {
+                                bridge,
+                                id: group.id.clone(),
+                                name: group.name.clone(),
+                            },
+                        );
+                    }
+                }
+                for light in snapshot.lights.values() {
+                    if contains_whole_words(&normalize_name(&light.name), fallback_target) {
+                        push_unique(
+                            &mut found,
+                            Entity::Light {
+                                bridge,
+                                id: light.id.clone(),
+                                name: light.name.clone(),
+                                is_plug: light.is_plug(),
+                            },
+                        );
+                    }
+                }
             }
         }
     }
