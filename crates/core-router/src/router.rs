@@ -41,10 +41,10 @@ use crate::local_models::{
 use crate::breadcrumb::with_action_breadcrumbs;
 use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 use crate::prompt::{
-    build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
-    message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
-    space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest,
-    ProjectedHistory, PromptMessage, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
+    build_three_zone_prompt, compile_cloud_zone1, compile_zone1, history_turns,
+    message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
+    select_goals_for_turn, space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient,
+    PreparedRequest, ProjectedHistory, PromptMessage, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -477,8 +477,11 @@ impl RouteRequest {
 /// The profile-derived parts of one turn's prompt (Issue #12d), loaded once per turn.
 #[derive(Clone)]
 struct TurnProfile {
-    /// Zone 1: the request's own system prompt, or the compiled OS self-awareness manifest.
+    /// Zone 1 for local turns: the request's own system prompt, or the compiled OS manifest.
     system_prompt: String,
+    /// Zone 1 for frontier cloud turns: the request's own system prompt, or the slim ~55-token
+    /// cloud prompt plus user-approved style directives.
+    cloud_system_prompt: String,
     /// Every active goal. `build_three_zone_prompt` keeps only those in the turn's domains.
     goals: Vec<ActiveGoal>,
     /// The turn's resolved reasoning effort, decided once before routing (Issue #12e).
@@ -1588,7 +1591,7 @@ impl ModelRouter {
     /// Zone 1 as compiled now from the topology, the live policy's preset and the approved style,
     /// plus every active goal. A profile that cannot be read leaves both out rather than failing
     /// the turn: less context is never less private.
-    async fn turn_profile(&self, policy: &PrivacyPolicy) -> (String, Vec<ActiveGoal>) {
+    async fn turn_profile(&self, policy: &PrivacyPolicy) -> (String, String, Vec<ActiveGoal>) {
         let preset = PrivacyPreset::ALL
             .into_iter()
             .find(|preset| policy.matches_preset(*preset));
@@ -1624,14 +1627,18 @@ impl ModelRouter {
                 }
             }
         };
-        (compile_zone1(&self.os_topology(), preset, &style), goals)
+        (
+            compile_zone1(&self.os_topology(), preset, &style),
+            compile_cloud_zone1(&style),
+            goals,
+        )
     }
 
     /// What prompts would carry now: Zone 1 and, per domain with active goals, Zone 3's
     /// `<active_goals>` block. Read-only.
     pub async fn prompt_preview(&self) -> PromptPreview {
         let policy = self.policy.read().await.clone();
-        let (zone1, goals) = self.turn_profile(&policy).await;
+        let (zone1, _cloud_zone1, goals) = self.turn_profile(&policy).await;
         let domains: BTreeSet<DomainTag> = goals.iter().map(|g| g.domain).collect();
         let zone3 = domains
             .into_iter()
@@ -2081,7 +2088,7 @@ impl ModelRouter {
             trust: turn_trust,
         };
 
-        let (zone1, goals) = self.turn_profile(&policy).await;
+        let (zone1, cloud_zone1, goals) = self.turn_profile(&policy).await;
         // Decided once, before routing, so a failover or a local fallback keeps the same level.
         // Only a `TrustedUser` message is read for cues; retrieved context is only counted.
         let effort = resolve_effort(&EffortSignals::new(
@@ -2095,6 +2102,7 @@ impl ModelRouter {
         ));
         let profile = TurnProfile {
             system_prompt: req.system_prompt.clone().unwrap_or(zone1),
+            cloud_system_prompt: req.system_prompt.clone().unwrap_or(cloud_zone1),
             goals,
             effort,
         };
@@ -2239,7 +2247,7 @@ impl ModelRouter {
                 // evaluation. Not one stored message that may not leave is in it.
                 let cloud_prepared = build_three_zone_prompt(BuildPromptParams {
                     model: cloud_info.model.clone(),
-                    system_prompt: Some(&profile.system_prompt),
+                    system_prompt: Some(&profile.cloud_system_prompt),
                     history: &clean.history,
                     retrieved_memories: &req.retrieved_memories,
                     user_message: &req.user_message,

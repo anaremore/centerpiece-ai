@@ -513,7 +513,20 @@ async fn anthropic_effort_joins_the_format_and_falls_back_on_400() {
     assert_eq!(body["thinking"], json!({"type": "adaptive"}));
     assert!(body.get("temperature").is_none());
 
-    // `off` is `low`, without adaptive thinking switched on.
+    // Sonnet: `off` is `low`, without adaptive thinking switched on.
+    let (url, bodies) = cloud("/v1/messages", ANTHROPIC_SSE.to_owned(), false).await;
+    let config =
+        CloudProviderConfig::new(CloudProviderKind::Anthropic, url, "claude-sonnet-5-5", "k");
+    let request = cloud_request(Some(EffectiveEffort::Off), ResponseFormat::Text);
+    dispatch_cloud_anthropic(&client, &config, cleared(request))
+        .await
+        .expect("sent");
+    let body = bodies.lock().await[0].clone();
+    assert_eq!(body["output_config"], json!({"effort": "low"}));
+    assert!(body.get("thinking").is_none());
+
+    // Opus: `off` / `low` omit effort entirely (measured empty-reply bug on Opus `--effort low`),
+    // and still omit `temperature` so Anthropic does not reject the request with 400.
     let (url, bodies) = cloud("/v1/messages", ANTHROPIC_SSE.to_owned(), false).await;
     let config =
         CloudProviderConfig::new(CloudProviderKind::Anthropic, url, "claude-opus-5-5", "k");
@@ -522,8 +535,9 @@ async fn anthropic_effort_joins_the_format_and_falls_back_on_400() {
         .await
         .expect("sent");
     let body = bodies.lock().await[0].clone();
-    assert_eq!(body["output_config"], json!({"effort": "low"}));
+    assert!(body.pointer("/output_config/effort").is_none());
     assert!(body.get("thinking").is_none());
+    assert!(body.get("temperature").is_none());
 
     // Haiku: nothing about effort, sampling as before.
     let (url, bodies) = cloud("/v1/messages", ANTHROPIC_SSE.to_owned(), false).await;

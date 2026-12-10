@@ -191,7 +191,7 @@ struct Daemon {
     _dir: TempDir,
 }
 
-const INSTALLED: &str = "qwen2.5:7b";
+const INSTALLED: &str = "qwen3:8b";
 
 fn tags() -> Value {
     json!({"models": [

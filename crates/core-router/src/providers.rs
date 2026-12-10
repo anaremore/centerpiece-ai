@@ -21,7 +21,8 @@ use crate::config::{
 };
 use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
 use crate::effort::{
-    claude_model_takes_effort, local_reasoning_effort, ollama_think, openai_cloud_reasoning_effort,
+    claude_effort_level, claude_model_takes_effort, local_reasoning_effort, ollama_think,
+    openai_cloud_reasoning_effort,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::ledger::{parse_rate_limit_headers, RateLimitBook};
@@ -1066,9 +1067,11 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
             }),
         );
     }
-    let effort = request.effort.filter(|_| anthropic_effort_applies(request));
-    if let Some(effort) = effort {
-        output_config.insert("effort".to_owned(), Value::from(effort.as_level()));
+    let claude_level = request
+        .effort
+        .and_then(|eff| claude_effort_level(Some(&request.model), eff));
+    if let (Some(effort), Some(level)) = (request.effort, claude_level) {
+        output_config.insert("effort".to_owned(), Value::from(level));
         if matches!(effort, EffectiveEffort::Medium | EffectiveEffort::High) {
             map.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
         }
@@ -1077,17 +1080,21 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
         map.insert("output_config".to_owned(), Value::Object(output_config));
     }
 
-    // Models that take an effort think, and thinking refuses sampling parameters.
-    if let Some(temp) = request.temperature.filter(|_| effort.is_none()) {
+    // Models that support effort/thinking refuse sampling parameters even when effort is omitted.
+    let drop_temp = request.effort.is_some() && claude_model_takes_effort(Some(&request.model));
+    if let Some(temp) = request.temperature.filter(|_| !drop_temp) {
         map.insert("temperature".to_owned(), json!(temp));
     }
 
     Value::Object(map)
 }
 
-/// Whether the Anthropic request carries an effort: one was resolved and the model is not Haiku.
+/// Whether the Anthropic request carries an effort (false for Haiku, and for Opus at Off/Low).
 fn anthropic_effort_applies(request: &PreparedRequest) -> bool {
-    request.effort.is_some() && claude_model_takes_effort(Some(&request.model))
+    request
+        .effort
+        .and_then(|eff| claude_effort_level(Some(&request.model), eff))
+        .is_some()
 }
 
 fn parse_openai_sse_stream(

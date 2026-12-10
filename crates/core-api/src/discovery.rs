@@ -1033,7 +1033,7 @@ mod tests {
         // Issue #53: the 2026 dedicated-GPU tiers, at and around each boundary.
         let top = ["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"];
         let mid = ["qwen3:14b", "qwen3:8b"];
-        let base = ["qwen3:8b", "qwen2.5:7b"];
+        let base = ["qwen3:8b", "qwen2.5:3b"];
         assert_eq!(recommended_models(&gpu(48.0, false)), top);
         assert_eq!(recommended_models(&gpu(24.0, false)), top, "RTX 3090/4090");
         assert_eq!(recommended_models(&gpu(23.9, false)), mid);
@@ -1058,7 +1058,7 @@ mod tests {
         // Unknown hardware keeps the safe small defaults.
         assert_eq!(
             recommended_models(&Hardware::default()),
-            ["qwen2.5:3b", "qwen2.5:7b"]
+            ["qwen2.5:3b", "qwen3:8b"]
         );
         for tags in [
             recommended_models(&gpu(40.0, false)),

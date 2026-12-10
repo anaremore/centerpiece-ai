@@ -468,7 +468,7 @@ mod tests {
 
         let top = ["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"];
         let mid = ["qwen3:14b", "qwen3:8b"];
-        let base = ["qwen3:8b", "qwen2.5:7b"];
+        let base = ["qwen3:8b", "qwen2.5:3b"];
 
         // Dedicated & unified usable-memory tiers: < 8, 8, 12, 14, 24, 48+ GiB.
         assert_eq!(catalog.recommended_chat_models(Some(48.0)), top);
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(catalog.recommended_chat_models(Some(0.0)), ["qwen2.5:3b"]);
         assert_eq!(
             catalog.recommended_chat_models(None),
-            ["qwen2.5:3b", "qwen2.5:7b"]
+            ["qwen2.5:3b", "qwen3:8b"]
         );
         // Defensive non-finite / negative memory falls back to baseline tier.
         assert_eq!(catalog.recommended_chat_models(Some(-1.0)), ["qwen2.5:3b"]);
