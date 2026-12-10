@@ -744,3 +744,66 @@ fn spotify_play_reflex_matches_queries_and_rejects_non_playback_idioms() {
     assert_eq!(down.tool, "control");
     assert_eq!(down.arguments.get("volume_change"), Some(&json!(-15)));
 }
+
+
+#[test]
+fn quick_calc_and_unit_conversions_match_deterministically() {
+    assert_eq!(
+        match_local_reply("15% of 84").as_deref(),
+        Some("15% of 84 is 12.6.")
+    );
+    assert_eq!(
+        match_local_reply("what is 20% of $150?").as_deref(),
+        Some("20% of $150 is $30.00.")
+    );
+    assert_eq!(
+        match_local_reply("72 F to C").as_deref(),
+        Some("72°F is 22.2°C.")
+    );
+    assert_eq!(
+        match_local_reply("convert 22°C to F").as_deref(),
+        Some("22°C is 71.6°F.")
+    );
+    assert_eq!(
+        match_local_reply("48 * 12").as_deref(),
+        Some("48 × 12 = 576.")
+    );
+    assert_eq!(
+        match_local_reply("1250 / 4").as_deref(),
+        Some("1250 ÷ 4 = 312.5.")
+    );
+    // Division by zero, extreme magnitudes, sub-1e-4 precision, decimal commas, year ranges,
+    // scientific notation, multi-step expressions, and non-math fall through to the model.
+    assert_eq!(match_local_reply("0 * -1").as_deref(), Some("0 × -1 = 0."));
+    for fallthrough in [
+        "10 / 0",
+        "2 + 2 * 3",
+        "what is 15% of my budget?",
+        "hello",
+        "0.00001 * 3",
+        "1 / 3000000",
+        "1 - 1.00000001",
+        "99999999999999999 + 1",
+        "1.7e308 c to f",
+        "1e300 * 2",
+        "4,5 + 1",
+        "2024 - 2025",
+    ] {
+        assert_eq!(match_local_reply(fallthrough), None, "{fallthrough}");
+    }
+}
+
+/// Clock, date, and quick arithmetic reflexes run in Lane 0 on `POST /chat` with zero model calls.
+#[tokio::test]
+async fn text_chat_local_reflexes_bypass_the_model() {
+    let rig = rig_without_devices().await;
+    let thread = rig.thread().await;
+    for msg in ["what time is it?", "15% of 84", "72 F to C"] {
+        let events = rig.chat(thread, msg).await;
+        assert_eq!(rig.model_calls(), 0, "{msg}: {events:?}");
+        assert!(
+            !data(&events, "delta")["text"].as_str().unwrap_or("").is_empty(),
+            "{msg}: {events:?}"
+        );
+    }
+}

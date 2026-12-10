@@ -107,6 +107,10 @@ pub async fn chat(
         && body.target != RouteTarget::ForceCloud
     {
         let instant_reply = if let Some(reply) =
+            crate::reflex::match_local_reply(&body.message)
+        {
+            Some(reply)
+        } else if let Some(reply) =
             crate::timers::try_handle_timer(&state, &body.message, None)
         {
             Some(reply)

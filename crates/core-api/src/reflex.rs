@@ -695,6 +695,9 @@ pub(crate) fn match_local_reply_at(message: &str, now: DateTime<Local>) -> Optio
     if trimmed.is_empty() || trimmed.chars().count() > MAX_REFLEX_CHARS {
         return None;
     }
+    if let Some(calc) = match_quick_calc_or_unit(trimmed) {
+        return Some(calc);
+    }
     let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
     let body = lower.trim_end_matches(['.', '!', '?']).trim_end();
     if body.is_empty()
@@ -740,6 +743,166 @@ pub(crate) fn match_local_reply_at(message: &str, now: DateTime<Local>) -> Optio
             Some(format!("Today is {formatted}."))
         }
         _ => None,
+    }
+}
+
+/// Maximum magnitude handled by the zero-LLM quick calculator (well inside exact `f64` integer
+/// precision and everyday assistant queries; anything larger falls through to the model).
+const MAX_CALC_MAGNITUDE: f64 = 1e12;
+/// Minimum non-zero magnitude kept exact under 4-decimal formatting.
+const MIN_CALC_NONZERO: f64 = 1e-4;
+
+/// Parses an everyday decimal number without scientific notation or ambiguous decimal commas
+/// (commas are accepted only as standard 3-digit thousands separators like `1,250.50`).
+fn parse_safe_num(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(['e', 'E']) {
+        return None;
+    }
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if unsigned.contains(',') {
+        let int_part = unsigned.split('.').next().unwrap_or("");
+        let mut groups = int_part.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+    }
+    let cleaned = s.replace(',', "");
+    let v: f64 = cleaned.parse().ok()?;
+    if !v.is_finite() || v.abs() > MAX_CALC_MAGNITUDE {
+        return None;
+    }
+    if v != 0.0 && v.abs() < MIN_CALC_NONZERO {
+        return None;
+    }
+    Some(v)
+}
+
+fn check_safe_result(v: f64) -> Option<f64> {
+    if !v.is_finite() || v.abs() > MAX_CALC_MAGNITUDE {
+        return None;
+    }
+    if v != 0.0 && v.abs() < MIN_CALC_NONZERO {
+        return None;
+    }
+    Some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Deterministic zero-LLM arithmetic and temperature conversions (`< 1 ms`, exact within everyday
+/// bounds; scientific notation, extreme magnitudes, or sub-`1e-4` results fall through to the LLM):
+/// - Percentage: `"15% of 84"`, `"what is 20% of $150?"`
+/// - Temperature: `"72 F to C"`, `"22°C to F"`, `"convert 98.6 f to c"`
+/// - Simple binary arithmetic: `"48 * 12"`, `"1250 / 4"`, `"184 + 97"`, `"500 - 137"`
+fn match_quick_calc_or_unit(trimmed: &str) -> Option<String> {
+    let lower = trimmed
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .replace('°', " ");
+    let mut s = lower.trim().trim_end_matches(['?', '!', '.']).trim();
+    for prefix in ["what is ", "what's ", "whats ", "calculate ", "convert "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+
+    // 1. Percentage: "<pct>% of <base>"
+    if let Some((pct_raw, base_raw)) = s.split_once("% of ") {
+        let pct = parse_safe_num(pct_raw)?;
+        let base_trimmed = base_raw.trim();
+        let currency = base_trimmed.starts_with('$');
+        let base_num_str = base_trimmed.strip_prefix('$').unwrap_or(base_trimmed);
+        let base = parse_safe_num(base_num_str)?;
+        if currency && (pct < 0.0 || base < 0.0) {
+            return None;
+        }
+        let res = check_safe_result(pct * base / 100.0)?;
+        return Some(if currency {
+            format!("{}% of {} is ${:.2}.", fmt_num(pct), base_trimmed, res)
+        } else {
+            format!("{}% of {} is {}.", fmt_num(pct), fmt_num(base), fmt_num(res))
+        });
+    }
+
+    // 2. Temperature: "<val> <f|c> to/in <c|f>"
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.len() == 4 && matches!(tokens[2], "to" | "in") {
+        if let Some(val) = parse_safe_num(tokens[0]) {
+            if val.abs() > 1e6 {
+                return None;
+            }
+            let from = parse_temp_unit(tokens[1]);
+            let to = parse_temp_unit(tokens[3]);
+            match (from, to) {
+                (Some('F'), Some('C')) => {
+                    let c = (val - 32.0) * 5.0 / 9.0;
+                    let c = if c.abs() < 0.05 { 0.0 } else { c };
+                    return Some(format!("{}°F is {:.1}°C.", fmt_num(val), c));
+                }
+                (Some('C'), Some('F')) => {
+                    let f = val * 9.0 / 5.0 + 32.0;
+                    let f = if f.abs() < 0.05 { 0.0 } else { f };
+                    return Some(format!("{}°C is {:.1}°F.", fmt_num(val), f));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Simple binary arithmetic: "<a> <op> <b>" (strictly 3 tokens, no variables/parens)
+    if tokens.len() == 3 {
+        let a = parse_safe_num(tokens[0])?;
+        let b = parse_safe_num(tokens[2])?;
+        // Avoid misreading year ranges like "2024 - 2025" as subtraction.
+        if tokens[1] == "-"
+            && (1900.0..=2100.0).contains(&a)
+            && (1900.0..=2100.0).contains(&b)
+            && a.fract() == 0.0
+            && b.fract() == 0.0
+        {
+            return None;
+        }
+        let (sym, raw_res) = match tokens[1] {
+            "+" => ("+", a + b),
+            "-" => ("-", a - b),
+            "*" | "x" | "×" => ("×", a * b),
+            "/" | "÷" if b != 0.0 => ("÷", a / b),
+            _ => return None,
+        };
+        let res = check_safe_result(raw_res)?;
+        return Some(format!("{} {sym} {} = {}.", fmt_num(a), fmt_num(b), fmt_num(res)));
+    }
+
+    None
+}
+
+fn parse_temp_unit(token: &str) -> Option<char> {
+    match token {
+        "f" | "fahrenheit" => Some('F'),
+        "c" | "celsius" | "centigrade" => Some('C'),
+        _ => None,
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    let mut rounded = (v * 10_000.0).round() / 10_000.0;
+    if rounded == 0.0 {
+        rounded = 0.0;
+    }
+    if (rounded - rounded.trunc()).abs() < 1e-9 {
+        format!("{:.0}", rounded)
+    } else {
+        let s = format!("{rounded:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
 }
 

@@ -1002,7 +1002,7 @@ fn openai_tools(request: &PreparedRequest) -> Value {
 }
 
 pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
-    let messages: Vec<Value> = request
+    let mut messages: Vec<Value> = request
         .messages
         .iter()
         .filter(|m| m.role != ChatRole::System)
@@ -1017,6 +1017,25 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
             })
         })
         .collect();
+
+    // Multi-turn Zone 2 prompt-cache breakpoint: when a thread has prior turns (`len >= 3`),
+    // mark the last Zone 2 history message with `cache_control: { "type": "ephemeral" }` so
+    // Anthropic reuses the entire Zone 1 + Zone 2 conversation prefix across turns.
+    if messages.len() >= 3 {
+        let penult_idx = messages.len() - 2;
+        if let Some(text) = messages[penult_idx]
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+        {
+            messages[penult_idx]["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": { "type": "ephemeral" },
+            }]);
+        }
+    }
 
     let mut map = serde_json::Map::new();
     map.insert("model".to_owned(), Value::String(request.model.clone()));
@@ -1632,6 +1651,36 @@ mod tests {
         );
         let empty = build_anthropic_request_body(&bare_request("claude-sonnet-5-5"));
         assert_eq!(empty["system"], json!(""));
+    }
+
+    #[test]
+    fn anthropic_zone2_history_breakpoint_is_cached_on_multi_turn() {
+        let mut request = bare_request("claude-sonnet-5-5");
+        request.messages = vec![
+            crate::PromptMessage {
+                role: ChatRole::User,
+                content: "first question".to_owned(),
+            },
+            crate::PromptMessage {
+                role: ChatRole::Assistant,
+                content: "first answer".to_owned(),
+            },
+            crate::PromptMessage {
+                role: ChatRole::User,
+                content: "follow-up".to_owned(),
+            },
+        ];
+        let body = build_anthropic_request_body(&request);
+        assert_eq!(body["messages"][0]["content"], json!("first question"));
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{
+                "type": "text",
+                "text": "first answer",
+                "cache_control": { "type": "ephemeral" },
+            }])
+        );
+        assert_eq!(body["messages"][2]["content"], json!("follow-up"));
     }
 
     #[test]

@@ -141,27 +141,26 @@ pub(crate) async fn build_request_with_stage3(
         let pinned_sources: &[String] = active_space
             .as_ref()
             .map_or(&[], |s| s.pinned_sources.as_slice());
-        request.retrieved_memories = retrieve_turn_context_with_pinned(
+        // Issue #17a / #52 / #57: retrieval and card hydration are independent (`hydrate_turn_cards`
+        // only depends on `own_domains`, never on retrieved records), so run them concurrently.
+        let recall_fut = retrieve_turn_context_with_pinned(
             state,
             &body.message,
             &carried,
             &domains,
             recall_mode,
             pinned_sources,
-        )
-        .await?;
-        // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
-        // and trust are merged by the router before it decides anything, and a consent question
-        // keeps them with the request, so nothing about them is sent before consent. Issue #52:
-        // only the turn's own domains choose cards; the records retrieved above taint the turn
-        // (each keeps its own domain and trust in `retrieved_memories`) but never add a card.
-        // Issue #57: nor does a topic carried by a short follow-up. "umlah?" after "show me my
-        // hue lights" keeps `smart_home` for its route, taint and tool offer, but does not show
-        // the same card again (with its grounding directive, the model re-summarized the lights
-        // instead of answering). A tool that changes the home still refreshes its card.
+        );
         if recall_mode != RecallMode::PublicOnly {
-            request.verified_cards = hydrate_turn_cards(state, &body.message, &own_domains).await?;
+            let (memories_res, cards_res) = tokio::join!(
+                recall_fut,
+                hydrate_turn_cards(state, &body.message, &own_domains),
+            );
+            request.retrieved_memories = memories_res?;
+            request.verified_cards = cards_res?;
             wants_ambient = true;
+        } else {
+            request.retrieved_memories = recall_fut.await?;
         }
     }
     // Issue #107 (`ADR-072`): inject the active Space's non-empty project brief into Zone 3
@@ -276,20 +275,25 @@ pub(crate) async fn auto_routing(
     if floor.iter().any(|d| *d != DomainTag::Public) {
         floor.remove(&DomainTag::Public);
     }
-    let entities = state.entities.matches(state, &body.message).await?;
     let concrete = floor.iter().any(|d| *d != DomainTag::Public);
-    let stage3 = if concrete || has_attachments {
-        Stage3::Skipped
+    let (entities_res, stage3) = if concrete || has_attachments {
+        (state.entities.matches(state, &body.message).await, Stage3::Skipped)
     } else {
         let input = IntentInput {
             utterance: body.message.clone(),
             prior_domain: typed.carried.first().copied(),
         };
-        match state.intent.classify(&input).await {
+        let (ent, verdict) = tokio::join!(
+            state.entities.matches(state, &body.message),
+            state.intent.classify(&input),
+        );
+        let stage3 = match verdict {
             Some(verdict) => Stage3::Answered(verdict),
             None => Stage3::Unavailable,
-        }
+        };
+        (ent, stage3)
     };
+    let entities = entities_res?;
     let merged = monotonic_merge(
         StageInputs {
             message: &body.message,
