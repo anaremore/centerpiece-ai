@@ -445,3 +445,329 @@ async fn satellite_e2e_scenario_eval() {
     }
     println!("================ TOTAL: {pass_count}/{} PASSED ================\n", results.len());
 }
+
+/// Real-stack end-to-end live audit: runs your ACTUAL `claude` CLI (with `WebSearch`), ACTUAL
+/// Ollama `qwen3:8b`, and ACTUAL `centerpieced.exe voice-serve` (Piper VITS ONNX + Parakeet STT)
+/// against both Voice (`StateBrain` + `SatelliteChunker`) and Chat (`POST /api/v1/chat`) on a
+/// clean in-memory SQLite DB (zero personal data touched).
+///
+/// Run manually with:
+/// ```powershell
+/// cargo test -p core-api real_stack_voice_and_chat_live_audit -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses real claude CLI + Ollama qwen3:8b + Piper/Parakeet voice-serve"]
+async fn real_stack_voice_and_chat_live_audit() {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request};
+    use core_router::{
+        SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
+    };
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::{MemoryStore, ThreadStore};
+    use core_types::{ChatThread, FactKey, MemoryEntry, TaskItem, TaskStatus, TrustTaint};
+    use tower::ServiceExt;
+
+    let sidecar = VoiceSidecar::spawn().expect("voice-serve sidecar must start");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let store = Arc::new(
+        SqliteStore::open_in_memory(StoreKey::from_bytes([88; 32])).expect("store"),
+    );
+    let now = chrono::Utc::now();
+    store
+        .upsert_task(&TaskItem {
+            id: uuid::Uuid::new_v4(),
+            title: "Buy milk".to_owned(),
+            notes: Some("Shopping".to_owned()),
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: Some("local".to_owned()),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed task");
+    let gate_mem = MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Home gate code".to_owned(),
+        content: "The home gate code is 4829.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec!["user:note".to_owned()],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let gate_key = FactKey::exact("Home gate code", "The home gate code is 4829.").expect("key");
+    store.remember_memory(&gate_mem, &gate_key).await.expect("seed mem");
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Audio, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::Health, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::Finance, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::Activity, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::Vision, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::Email, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::Calendar, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::Notes, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::Tasks, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    policy.allow_cloud_web_search = true;
+
+    let router_cfg = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::Ollama,
+            base_url: "http://127.0.0.1:11434".to_owned(),
+            model: "qwen3:8b".to_owned(),
+            ollama_num_ctx: 12_288,
+            ..LocalProviderConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let claude = SubscriptionCliCloudDispatcher::new(SubscriptionCliConfig::new(
+        SubscriptionCliProvider::Claude,
+    ))
+    .expect("claude cli dispatcher");
+    let router = ModelRouter::new(
+        router_cfg,
+        policy,
+        Arc::clone(&store) as _,
+        Arc::clone(&store) as _,
+    )
+    .expect("router")
+    .with_cloud_dispatcher(Arc::new(claude));
+
+    let pairing = PairingConfig {
+        app_url: "http://127.0.0.1:8420".to_owned(),
+        relay_url: None,
+    };
+    let devices = DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+    let token = "0123456789abcdef0123456789abcdef";
+    let access = AccessPolicy::new(token, "127.0.0.1:8420".parse().unwrap()).unwrap();
+
+    let web = FakeSpotifyWeb::new();
+    web.on("PUT", "/v1/me/player/pause", 204, "");
+    web.on("POST", "/v1/me/player/next", 204, "");
+    web.on("PUT", "/v1/me/player/volume", 204, "");
+    web.on("PUT", "/v1/me/player/play", 204, "");
+    web.on(
+        "GET",
+        "/v1/me/player",
+        200,
+        r#"{"is_playing":true,"device":{"id":"devOffice1","name":"Office Speaker","volume_percent":60},"item":{"name":"Dreams","artists":[{"name":"Fleetwood Mac"}]}}"#,
+    );
+    web.on(
+        "GET",
+        "/v1/me/player/devices",
+        200,
+        r#"{"devices":[{"id":"devOffice1","is_active":true,"is_restricted":false,"name":"Office Speaker","type":"Speaker","volume_percent":60}]}"#,
+    );
+    web.on(
+        "GET",
+        "/v1/search",
+        200,
+        r#"{"tracks":{"items":[{"id":"trk1","name":"Dreams","uri":"spotify:track:trk1","artists":[{"name":"Fleetwood Mac"}],"album":{"name":"Rumours"}}]}}"#,
+    );
+
+    let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web) as _)
+        .with_weather_net(Arc::new(MockHoustonWeather));
+
+    let asr_cfg = LocalHttpAsrConfig::new(&sidecar.base_url, "parakeet-tdt-0.6b-v3");
+    let asr_engine = Arc::new(LocalHttpAsrEngine::new(&asr_cfg).expect("asr"));
+    let audio_svc = AudioMemoService::new(
+        AudioPipelineConfig::default(),
+        core_audio::EnergyVad::default(),
+        asr_engine,
+        Arc::clone(&store) as _,
+        None,
+    )
+    .expect("audio");
+    state.set_audio_service(Some(audio_svc));
+    let tts_cfg = LocalHttpTtsConfig::new(&sidecar.base_url);
+    let tts_engine = LocalHttpTtsEngine::new(&tts_cfg).expect("tts");
+    state.set_tts_service(Some(TtsService::new(tts_engine)));
+
+    let settings = VaultSettings {
+        weather_location: Some(WeatherLocation {
+            label: "Houston, Texas, United States".to_owned(),
+            latitude: 29.7633,
+            longitude: -95.3633,
+            units: TemperatureUnit::Fahrenheit,
+        }),
+        ..VaultSettings::default()
+    };
+    store
+        .put_secret(VAULT_SETTINGS_KEY, &serde_json::to_vec(&settings).unwrap())
+        .await
+        .expect("save weather");
+    connect_account(state.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state).await;
+    let _ = crate::weather::start_weather_tools(&state).await;
+    crate::os_tools::start_personal_tools(&state).await;
+
+    let app = crate::app(state.clone());
+    let brain = StateBrain::new(state.clone());
+    let office_personal = SatelliteContext {
+        id: "office".into(),
+        name: "Office".into(),
+        room: Some("Office".into()),
+        host_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 197)),
+        spotify_device_id: None,
+        spotify_bridge_enabled: true,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+    let living_household = SatelliteContext {
+        id: "living-room".into(),
+        name: "Living Room".into(),
+        room: Some("Living Room".into()),
+        host_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 198)),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Household,
+    };
+
+    // (id, satellite_is_personal, prompt, run_chat, run_tts_check)
+    let cases: &[(&str, bool, &str, bool, bool)] = &[
+        ("01_rockets_cloud", true, "When do the Houston Rockets play next?", true, true),
+        ("02_nvda_stock_cloud", true, "What is NVIDIA stock trading at right now?", true, true),
+        ("03_tokyo_wx_cloud", true, "What's the weather in Tokyo right now?", true, false),
+        ("04_costco_hrs_cloud", true, "What time does Costco close tonight?", true, false),
+        ("05_timer_set", true, "Set a pasta timer for 8 minutes", false, true),
+        ("06_timer_status_chat", true, "How much time is left on the pasta timer?", true, false),
+        ("07_timer_cancel", true, "Cancel the pasta timer", false, false),
+        ("08_vault_blocked_hh", false, "What's my gate code?", false, false),
+        ("09_vault_allowed_pers", true, "What's my gate code?", false, true),
+        ("10_wx_home_local", true, "What's the weather?", true, true),
+        ("11_spot_vol_up", true, "Turn the volume up", true, false),
+        ("12_spot_now_playing", true, "What song is playing right now?", true, false),
+        ("13_spot_ambig_play", true, "Play that song", false, false),
+        ("14_task_add", true, "Add buy coffee beans to my tasks", false, false),
+        ("15_health_local_only", true, "My A1C is 6.2 — is that prediabetic?", true, false),
+        ("16_time_reflex", true, "What time is it?", false, true),
+    ];
+
+    println!("\n==================== REAL-STACK LIVE AUDIT (CLAUDE CLI + OLLAMA + PIPER) ====================");
+    for &(id, is_personal, prompt, run_chat, run_tts) in cases {
+        let sat = if is_personal { &office_personal } else { &living_household };
+        let t0 = Instant::now();
+        let (v_lane, v_raw) = if let Some(r) = brain.reflex(prompt, sat).await {
+            ("reflex", r)
+        } else {
+            let (tx, mut rx) = mpsc::channel::<String>(1024);
+            let drain = tokio::spawn(async move {
+                let mut full = String::new();
+                while let Some(d) = rx.recv().await {
+                    full.push_str(&d);
+                }
+                full
+            });
+            let res = tokio::time::timeout(
+                Duration::from_secs(30),
+                brain.chat_local_stream(prompt, sat, tx),
+            )
+            .await;
+            let full = drain.await.unwrap_or_default();
+            match res {
+                Ok(Ok(())) => ("stream", full),
+                Ok(Err(e)) => ("err", format!("<ERR:{}>", e.code())),
+                Err(_) => ("timeout", format!("<TIMEOUT> {full}")),
+            }
+        };
+        let v_ms = t0.elapsed().as_millis();
+
+        // Run through SatelliteChunker to see EXACTLY what gets spoken (e.g. Sources stripped!).
+        let mut chunker = SatelliteChunker::new(MAX_SPOKEN_CHARS);
+        let mut chunks: Vec<String> = chunker
+            .push(&v_raw)
+            .into_iter()
+            .chain(chunker.finish())
+            .map(|z| z.to_string())
+            .collect();
+        chunks.retain(|s| !s.is_empty());
+        let spoken = chunks.join(" ");
+        let followup = crate::satellites::reply_asks_followup(&spoken);
+
+        let mut tts1_ms = 0u128;
+        let mut heard = String::new();
+        if run_tts && !chunks.is_empty() {
+            let ts = Instant::now();
+            if let Ok(pcm) = brain.synthesize_pcm(&chunks[0], v_lane == "reflex").await {
+                tts1_ms = ts.elapsed().as_millis();
+                let wav = pcm16_16k_wav(&pcm);
+                if let Ok(h) = brain.transcribe(wav).await {
+                    heard = h.to_string();
+                }
+            }
+        }
+
+        println!(
+            "[{id:21}] q={prompt:?}\n  VOICE [{v_lane:6} {v_ms:5}ms tts1={tts1_ms:3}ms followup={followup}]: {spoken}"
+        );
+        if !heard.is_empty() {
+            println!("  HEARD_BACK: {heard}");
+        }
+
+        if run_chat {
+            let thread_id = uuid::Uuid::new_v4();
+            store
+                .create_thread(&ChatThread {
+                    id: thread_id,
+                    title: format!("live-{id}"),
+                    taint_domains: std::collections::BTreeSet::new(),
+                    trust: TrustTaint::TrustedUser,
+                    locked_local: false,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    archived_at: None,
+                    space_id: None,
+                })
+                .await
+                .expect("thread");
+            let tc = Instant::now();
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/chat")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "thread_id": thread_id, "message": prompt }).to_string(),
+                ))
+                .expect("req");
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 55555)),
+            ));
+            let resp = app.clone().oneshot(req).await.expect("resp");
+            let body_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            let sse = String::from_utf8_lossy(&body_bytes);
+            let c_ms = tc.elapsed().as_millis();
+            let mut c_text = String::new();
+            let mut c_backend = String::new();
+            for line in sse.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(d) = val.get("delta").and_then(|x| x.as_str()) {
+                            c_text.push_str(d);
+                        }
+                        if let Some(b) = val.get("backend").and_then(|x| x.as_str()) {
+                            c_backend = b.to_owned();
+                        }
+                    }
+                }
+            }
+            let c_one_line = c_text.replace(['\n', '\r'], " ");
+            let c_short: String = c_one_line.trim().chars().take(180).collect();
+            println!("  CHAT  [{c_backend:6} {c_ms:5}ms]: {c_short}");
+        }
+    }
+    println!("===========================================================================================\n");
+}
