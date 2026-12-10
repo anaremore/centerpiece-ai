@@ -399,7 +399,7 @@ pub(crate) fn room_hinted(transcript: &str, room: &str) -> Option<String> {
     let room = room.trim().to_lowercase();
     let room_words: Vec<&str> = room.split_whitespace().collect();
     let lower = transcript.trim().to_lowercase().replace('\u{2019}', "'");
-    let body = lower.trim_end_matches(['.', '!']).trim_end();
+    let body = lower.trim_end_matches(['.', '!']).trim_end().replace(',', " ");
     let words: Vec<&str> = body.split_whitespace().collect();
     if words.is_empty() || room_words.is_empty() {
         return None;

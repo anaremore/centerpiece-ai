@@ -218,6 +218,21 @@ fn anything_uncertain_falls_through_to_the_model() {
     }
     let long = format!("turn off the office lights {}", "x".repeat(MAX_REFLEX_CHARS));
     assert_eq!(match_reflex(&long, &sources(&home)), None);
+
+    // ASR pause commas in verbless commands ("Office lights, purple.") match cleanly, while
+    // multi-clause comma sentences still fall through to the model.
+    for (msg, expected_color) in [
+        ("Office lights purple.", "purple"),
+        ("Office lights, purple.", "purple"),
+        ("Office lights to purple.", "purple"),
+    ] {
+        let action = match_reflex(msg, &sources(&home)).expect(msg);
+        assert_eq!(action.arguments["color"], json!(expected_color), "{msg}");
+    }
+    assert_eq!(
+        match_reflex("turn off the office lights, play jazz", &sources(&home)),
+        None
+    );
 }
 
 /// No paired bridge, no built-in Hue tools, or no Spotify tools: no reflex for that device.

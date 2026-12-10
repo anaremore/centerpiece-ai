@@ -111,16 +111,19 @@ fn utterance(message: &str) -> Option<String> {
     }
     let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
     let body = lower.trim_end_matches(['.', '!']).trim_end();
-    // Letters, digits, spaces, apostrophes, hyphens and `%` only: no `?`, no clause separators,
-    // no markup, and no `.` inside (a decimal, an abbreviation, a second sentence).
+    // Letters, digits, spaces, commas (ASR pause punctuation like "Office lights, purple."),
+    // apostrophes, hyphens and `%` only: no `?`, no colons/semicolons, no markup, and no `.`
+    // inside (a decimal, an abbreviation, a second sentence). Multi-clause sentences with commas
+    // are still rejected by `NOT_SINGLE_INTENT` and the closed per-command grammar.
     if body.is_empty()
         || !body
             .chars()
-            .all(|c| c.is_alphanumeric() || c == ' ' || matches!(c, '\'' | '-' | '%'))
+            .all(|c| c.is_alphanumeric() || c == ' ' || matches!(c, ',' | '\'' | '-' | '%'))
     {
         return None;
     }
-    let mut words: Vec<&str> = body.split_whitespace().collect();
+    let normalized = body.replace(',', " ");
+    let mut words: Vec<&str> = normalized.split_whitespace().collect();
     if words.first() == Some(&"please") {
         words.remove(0);
     }
@@ -444,8 +447,11 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
             .and_then(|after| after.strip_suffix(" to"))
         {
             out.push(light(target, LightOp::Color(color.clone())));
-        } else if ends_with_light_word(rest) {
-            out.push(light(rest, LightOp::Color(color.clone())));
+        } else if ends_with_light_word(rest.strip_suffix(" to").unwrap_or(rest)) {
+            out.push(light(
+                rest.strip_suffix(" to").unwrap_or(rest),
+                LightOp::Color(color.clone()),
+            ));
         }
     }
 
