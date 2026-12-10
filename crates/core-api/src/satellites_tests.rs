@@ -2352,3 +2352,78 @@ async fn satellite_public_cloud_fallback_enforces_strict_privacy_isolation() {
     );
     assert_eq!(local_daemon.local.requests().len(), 1);
 }
+
+/// Regression test: with built-in Spotify + Personal (`os_tools`) registered (just like the live
+/// daemon), common words like "the" or "in" in pure `Public` questions ("What's the NVIDIA stock
+/// price?", "What's the weather in Tokyo?") must NOT match Spotify/Personal tools, must NOT offer
+/// music, and MUST route to the isolated `Public` cloud fallback when `Public = CloudAllowed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_public_cloud_not_hijacked_by_spotify_or_personal_tool_stopwords() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    // Register real built-in Personal (`os_tools`) and Spotify MCP servers — the exact setup that
+    // previously caused `"the"` in `"What's the NVIDIA stock price?"` to match Spotify/Personal
+    // descriptions and block `try_public_cloud_stream()`.
+    crate::os_tools::register_personal_tools(&daemon.state.mcp, daemon.state.store.clone())
+        .await
+        .expect("personal tools");
+    crate::spotify_tools::register_spotify_tools(
+        &daemon.state.mcp,
+        daemon.state.spotify.api.clone(),
+        daemon.state.store.clone(),
+    )
+    .await
+    .expect("spotify tools");
+    daemon
+        .state
+        .spotify
+        .tools_registered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(52),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+    };
+
+    for (prompt, expected_reply) in [
+        (
+            "What's the NVIDIA stock price?",
+            "NVIDIA is trading at 135 dollars.",
+        ),
+        (
+            "What's the weather in Tokyo?",
+            "It is 62 degrees and clear in Tokyo.",
+        ),
+    ] {
+        daemon.cloud.clear_requests();
+        daemon.local.clear_requests();
+        daemon.cloud.will_say(expected_reply);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        brain
+            .chat_local_stream(prompt, &satellite, tx)
+            .await
+            .expect("public cloud stream");
+        let mut spoken = String::new();
+        while let Some(chunk) = rx.recv().await {
+            spoken.push_str(&chunk);
+        }
+        assert_eq!(spoken, expected_reply, "prompt={prompt}");
+        assert_eq!(
+            daemon.cloud.requests().len(),
+            1,
+            "pure public prompt `{prompt}` must reach cloud even with Spotify + Personal registered"
+        );
+        assert!(
+            daemon.local.requests().is_empty(),
+            "pure public prompt `{prompt}` must not fall back to local with Spotify tools"
+        );
+    }
+}

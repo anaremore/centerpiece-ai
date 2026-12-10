@@ -43,6 +43,7 @@ mod use_tools;
 pub use active_turns::ActiveTurns;
 pub use retrieval::memory_context;
 pub use routes::{cancel_thread, chat, delete_thread, list_threads, search_threads, update_thread};
+pub(crate) use tool_offer::builtin_server_offered;
 pub use use_tools::tainted_call;
 
 // What only the crate's tests call, on the paths they have always used.

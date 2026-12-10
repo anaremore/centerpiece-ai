@@ -1820,17 +1820,25 @@ impl StateBrain {
 
         let outcome = async {
             let _foreground_guard = self.state.router.begin_foreground_turn();
-            let mut stream = self
-                .state
-                .router
-                .route_stream(request)
-                .await
-                .map_err(|_| ())?;
+            let mut stream = match self.state.router.route_stream(request).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "satellite public cloud fallback unavailable; falling back to local"
+                    );
+                    return Err(());
+                }
+            };
             if stream.decision.backend != SelectedBackend::Cloud {
                 // No cloud backend selected; let the caller run on the normal local satellite
                 // thread so local history and tools stay intact.
                 return Err(());
             }
+            info!(
+                backend = ?stream.decision.backend,
+                "satellite public cloud fallback streaming"
+            );
             let mut sent_any = false;
             while let Some(chunk) = stream.next_chunk().await {
                 match chunk {
@@ -1840,7 +1848,14 @@ impl StateBrain {
                     }
                     Ok(StreamChunk::Done) => break,
                     Ok(_) => {}
-                    Err(_) => return if sent_any { Ok(()) } else { Err(()) },
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            sent_any,
+                            "satellite public cloud stream error"
+                        );
+                        return if sent_any { Ok(()) } else { Err(()) };
+                    }
                 }
             }
             stream.settle_usage().await;
@@ -2029,7 +2044,20 @@ impl SatelliteBrain for StateBrain {
             let policy = self.state.router.policy().await;
             let allow_spotify = policy.policy_for(DomainTag::Media)
                 == core_types::DomainPolicy::CloudAllowed;
+            let builtin =
+                crate::chat::builtin_server_offered(&self.state, transcript, &base_domains);
             let offered = crate::tools::offer(&self.state.mcp, transcript, |tool| {
+                // Never offer built-in Hue, Spotify, or Schedule tools unless the utterance
+                // actually asked for them (Issue #59 / ADR-036). Without this, common words like
+                // "the" in a public question match tool descriptions and pull Spotify/Hue into
+                // unrelated turns (blocking Public cloud fallback and causing music offers).
+                if !builtin(&tool.server_id) {
+                    return false;
+                }
+                // Voice satellites have no uploaded CSV/spreadsheet attachments.
+                if tool.server_id == crate::tabular::DATA_SERVER_ID {
+                    return false;
+                }
                 // Only offer on-device local tools (tasks, reminders, calendar, Hue) plus Spotify
                 // when Media is CloudAllowed. Never offer arbitrary remote cloud servers on voice
                 // satellites (ADR-057).
@@ -2037,7 +2065,31 @@ impl SatelliteBrain for StateBrain {
                     == Some(McpServerLocality::LocalStdio);
                 let is_allowed_spotify =
                     allow_spotify && tool.server_id == crate::spotify_tools::SPOTIFY_SERVER_ID;
-                is_local || is_allowed_spotify
+                if !(is_local || is_allowed_spotify) {
+                    return false;
+                }
+                // Built-in Hue/Spotify/Schedules were already explicitly matched by `builtin`.
+                // `personal` serves both Tasks and Notes (reminders/notes/tasks).
+                // For every other local personal tool (calendar, email), require its domain to be
+                // present in `base_domains` so stopword overlap ("the", "in") never leaks personal
+                // tools into pure `DomainTag::Public` queries.
+                let is_explicit_builtin = matches!(
+                    tool.server_id.as_str(),
+                    crate::hue_tools::HUE_SERVER_ID
+                        | crate::spotify_tools::SPOTIFY_SERVER_ID
+                        | crate::schedule_tools::SCHEDULES_SERVER_ID
+                );
+                if is_explicit_builtin {
+                    return true;
+                }
+                if tool.server_id == crate::os_tools::PERSONAL_SERVER_ID {
+                    return base_domains.contains(&DomainTag::Tasks)
+                        || base_domains.contains(&DomainTag::Notes);
+                }
+                self.state
+                    .mcp
+                    .domain(&tool.server_id)
+                    .is_some_and(|d| base_domains.contains(&d))
             });
 
             // Isolated `DomainTag::Public` cloud voice fallback (ADR-057 Public amendment):
