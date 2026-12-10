@@ -361,7 +361,7 @@ fn ordinal_to_words(n: u64) -> String {
         8 => "eighth".to_owned(),
         9 => "ninth".to_owned(),
         12 => "twelfth".to_owned(),
-        20..=99 if n % 10 != 0 => {
+        20..=99 if !n.is_multiple_of(10) => {
             let tens = number_to_words((n / 10) * 10);
             format!("{tens} {}", ordinal_to_words(n % 10))
         }

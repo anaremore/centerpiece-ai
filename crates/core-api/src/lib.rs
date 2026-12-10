@@ -1384,6 +1384,9 @@ mod usage_tests;
 mod satellites_tests;
 
 #[cfg(test)]
+mod satellites_eval_tests;
+
+#[cfg(test)]
 mod diagnostics_tests;
 
 #[cfg(test)]

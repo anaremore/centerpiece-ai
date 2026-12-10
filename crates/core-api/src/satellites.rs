@@ -73,8 +73,8 @@ use chrono::Utc;
 use core_audio::{
     EndpointState, EndpointerConfig, SentenceChunker, SpeechEndpointer, DEFAULT_SENTENCE_MAX_CHARS,
 };
-use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
-use core_router::{RouteRequest, RouteTarget, SelectedBackend, StreamChunk};
+use core_mcp::{GateContext, McpInvokeOutcome, McpServerLocality, McpToolCall};
+use core_router::{RouteRequest, RouteTarget, SelectedBackend, StreamChunk, ToolCallDelta};
 use core_satellites::{
     audio::{
         pcm16_16k_wav, pcm_chunks, test_chime_pcm, thinking_cue_pcm, tts_wav_to_satellite_pcm,
@@ -1659,6 +1659,26 @@ async fn play_chime(parts: &TurnParts) {
 // The production brain
 // ---------------------------------------------------------------------------------------------
 
+/// Tools whose plain-text output is already a crisp spoken confirmation, so we can skip Round 2
+/// LLM synthesis (~540 ms saved) on voice satellites.
+fn is_direct_confirmation_tool(server: &str, tool: &str) -> bool {
+    matches!(
+        (server, tool),
+        ("personal", "create_task" | "complete_task" | "schedule_reminder" | "create_note")
+            | ("spotify", "play" | "control")
+            | ("hue", "set_room_light" | "set_light" | "activate_scene")
+    )
+}
+
+fn first_text_content(content: &[Value]) -> Option<String> {
+    content
+        .iter()
+        .find_map(|item| item.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// What a satellite says aloud when a reflex's tool call is refused or fails. Spoken in the room,
 /// so it is short and never repeats internal error text. A privacy-gate refusal does not send the
 /// listener to `Settings → Privacy`: satellite turns are local-only whatever the policy says, so
@@ -1914,29 +1934,175 @@ impl SatelliteBrain for StateBrain {
             request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
             let request = crate::weather::with_satellite_weather_card(&self.state, request).await;
+            let policy = self.state.router.policy().await;
+            let allow_spotify = policy.policy_for(DomainTag::Media)
+                == core_types::DomainPolicy::CloudAllowed;
+            let offered = crate::tools::offer(&self.state.mcp, transcript, |tool| {
+                // Only offer on-device local tools (tasks, reminders, calendar, Hue) plus Spotify
+                // when Media is CloudAllowed. Never offer arbitrary remote cloud servers on voice
+                // satellites (ADR-057).
+                let is_local = self.state.mcp.locality(&tool.server_id)
+                    == Some(McpServerLocality::LocalStdio);
+                let is_allowed_spotify =
+                    allow_spotify && tool.server_id == crate::spotify_tools::SPOTIFY_SERVER_ID;
+                is_local || is_allowed_spotify
+            });
+            let mut request = request;
+            if !offered.is_empty() {
+                request.on_device_tools =
+                    crate::tools::on_device_tools(&self.state.mcp, &offered);
+                request.tools = offered;
+            }
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
                 .state
                 .router
-                .route_stream(request)
+                .route_stream(request.clone())
                 .await
                 .map_err(|_| TurnError::ChatFailed)?;
             // Fail closed if the router ever decided otherwise: nothing is read, stored or spoken.
             if stream.decision.backend != SelectedBackend::Local || !stream.decision.pinned_local {
                 return Err(TurnError::NotLocal);
             }
+            let prompt_time = stream.decision.prompt_time;
+            let mut tool_deltas: Vec<ToolCallDelta> = Vec::new();
             while let Some(chunk) = stream.next_chunk().await {
                 match chunk {
-                    Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                    Ok(StreamChunk::TextDelta(delta))
+                        if !delta.is_empty() && tool_deltas.is_empty() =>
+                    {
                         let _ = deltas.send(delta).await;
+                    }
+                    Ok(StreamChunk::ToolCallDelta(td)) => {
+                        tool_deltas.push(td);
                     }
                     Ok(StreamChunk::Done) => break,
                     Ok(_) => {}
                     Err(_) => return Err(TurnError::ChatFailed),
                 }
             }
-            drop(deltas);
             stream.settle_usage().await;
+
+            // Phase 2: execute requested local/allowed MCP tool calls instead of hallucinating.
+            if !tool_deltas.is_empty() {
+                let calls = crate::tools::requested_calls(&tool_deltas, &request.tools);
+                let mut results = Vec::new();
+                let mut needs_approval = false;
+                let mut direct_confirmations: Vec<String> = Vec::new();
+                let mut all_direct_write = true;
+
+                for call_res in calls {
+                    let Ok(call) = call_res else {
+                        all_direct_write = false;
+                        continue;
+                    };
+                    let mut call_domains = context.domains().clone();
+                    if let Some(d) = self.state.mcp.domain(call.server_id()) {
+                        call_domains.insert(d);
+                    }
+                    let mut tainted = TaintedContext::new_multi(
+                        call.clone(),
+                        call_domains,
+                        TrustTaint::TrustedUser,
+                    )
+                    .with_thread_id(thread_id);
+                    if call.server_id() != crate::spotify_tools::SPOTIFY_SERVER_ID {
+                        tainted = tainted.force_local();
+                    }
+                    let gate = GateContext {
+                        policy: &policy,
+                        consent: None,
+                        is_unattended: false,
+                    };
+                    match self.state.mcp.invoke(tainted, gate).await {
+                        Ok(McpInvokeOutcome::Completed { output }) => {
+                            let is_direct = !output.as_local_ref().is_error
+                                && is_direct_confirmation_tool(call.server_id(), call.tool_name());
+                            if is_direct {
+                                if let Some(text) = first_text_content(&output.as_local_ref().content)
+                                {
+                                    direct_confirmations.push(text);
+                                } else {
+                                    all_direct_write = false;
+                                }
+                            } else {
+                                all_direct_write = false;
+                            }
+                            results.push((call, output));
+                        }
+                        Ok(McpInvokeOutcome::ApprovalRequired { .. }) => {
+                            needs_approval = true;
+                            all_direct_write = false;
+                        }
+                        Err(_) => {
+                            all_direct_write = false;
+                        }
+                    }
+                }
+
+                if needs_approval && results.is_empty() {
+                    let _ = deltas
+                        .send("That needs your approval in the app first.".to_owned())
+                        .await;
+                    drop(deltas);
+                    return Ok(());
+                }
+
+                // If the model requested tools but none succeeded (e.g. invalid args or refused),
+                // fail cleanly with a spoken notice rather than an opaque `intent-failed` error.
+                if results.is_empty() {
+                    let _ = deltas.send("That could not be done.".to_owned()).await;
+                    drop(deltas);
+                    return Ok(());
+                }
+
+                // Skip Round 2 LLM synthesis for fast deterministic write/control tool calls
+                // (saves ~540 ms).
+                if all_direct_write && !direct_confirmations.is_empty() {
+                    let _ = deltas.send(direct_confirmations.join(" ")).await;
+                    drop(deltas);
+                    return Ok(());
+                }
+
+                if !results.is_empty() {
+                    let mut follow = crate::tools::follow_up(
+                        &self.state.mcp,
+                        &request,
+                        prompt_time,
+                        results,
+                    );
+                    follow.effort = ReasoningEffort::Off;
+                    let mut stream2 = self
+                        .state
+                        .router
+                        .route_stream(follow)
+                        .await
+                        .map_err(|_| TurnError::ChatFailed)?;
+                    if stream2.decision.backend != SelectedBackend::Local
+                        || !stream2.decision.pinned_local
+                    {
+                        return Err(TurnError::NotLocal);
+                    }
+                    while let Some(chunk) = stream2.next_chunk().await {
+                        match chunk {
+                            Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                                let _ = deltas.send(delta).await;
+                            }
+                            Ok(StreamChunk::Done) => break,
+                            Ok(_) => {}
+                            Err(_) => return Err(TurnError::ChatFailed),
+                        }
+                    }
+                    drop(deltas);
+                    stream2.settle_usage().await;
+                    if let Err(err) = stream2.persist_turn().await {
+                        warn!(error = %err, "could not store a satellite follow-up turn");
+                    }
+                    return Ok(());
+                }
+            }
+
+            drop(deltas);
             let answer = stream.accumulated_text().trim().to_owned();
             if answer.is_empty() {
                 return Err(TurnError::ChatFailed);
