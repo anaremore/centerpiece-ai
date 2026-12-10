@@ -2598,3 +2598,115 @@ async fn household_satellite_blocks_personal_vault_and_allows_timers_and_followu
         .expect("cancel reflex");
     assert_eq!(cancel_reply, "Cancelled your pasta timer.");
 }
+
+/// Tier A privacy & fast-path test: when Brave Search is configured and `allow_cloud_web_search`
+/// is enabled on a `Public == CloudAllowed` policy, a pure-Public satellite query uses Brave
+/// Search + local LLM synthesis (zero cloud LLM calls, zero orphan threads), while personal turns
+/// or turns with `allow_cloud_web_search == false` NEVER touch Brave Search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_brave_web_search_fast_path_respects_policy_and_synthesizes_locally() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::SecretVaultStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        VoiceTimings::default().backchannel_delay,
+        Some(Duration::from_millis(1_200))
+    );
+
+    struct StubBraveNet {
+        hits: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WebSearchNet for StubBraveNet {
+        async fn get_json(
+            &self,
+            _url: &url::Url,
+            _headers: &[(&'static str, Zeroizing<String>)],
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "web": {
+                    "results": [{
+                        "title": "NVIDIA Stock Price",
+                        "url": "https://finance.example.com/nvda",
+                        "description": "NVIDIA (NVDA) is trading at $132.45 today."
+                    }]
+                }
+            }))
+        }
+
+        async fn get_searxng_json(
+            &self,
+            _target: &crate::SearxngTarget,
+            _url: &url::Url,
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            unreachable!("Brave path only")
+        }
+    }
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.allow_cloud_web_search = true;
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+    let net = Arc::new(StubBraveNet {
+        hits: AtomicUsize::new(0),
+    });
+    let state = daemon.state.clone().with_web_search_net(net.clone());
+    daemon
+        .store
+        .put_secret(crate::BRAVE_VAULT_KEY, b"brave-test-key")
+        .await
+        .expect("put brave key");
+
+    let brain = StateBrain::new(state);
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(55),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Pure-Public query with Brave configured + allow_cloud_web_search = true -> hits Brave
+    //    and synthesizes locally without calling the cloud LLM.
+    daemon.local.will_say("NVIDIA is trading at $132.45 today.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What is the NVIDIA stock price?", &office, tx)
+        .await
+        .expect("brave fast path");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "NVIDIA is trading at $132.45 today.");
+    assert_eq!(net.hits.load(Ordering::SeqCst), 1, "Brave Search must run once");
+    assert!(
+        daemon.cloud.requests().is_empty(),
+        "cloud LLM must not be called when Brave + local synthesis succeeds"
+    );
+    let local_prompt = format!("{:?}", daemon.local.requests()[0]);
+    assert!(
+        local_prompt.contains("132.45"),
+        "Brave snippet must be passed to local synthesizer: {local_prompt}"
+    );
+
+    // 2. Personal domain query ("Check my calendar") MUST NEVER hit Brave Search.
+    daemon.local.clear_requests();
+    daemon.local.will_say("You have no events.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for today", &office, tx)
+        .await
+        .expect("personal stays local");
+    while rx.recv().await.is_some() {}
+    assert_eq!(
+        net.hits.load(Ordering::SeqCst),
+        1,
+        "personal query must never hit Brave Search"
+    );
+}

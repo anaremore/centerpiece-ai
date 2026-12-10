@@ -179,7 +179,7 @@ impl Default for VoiceTimings {
             keepalive: Duration::from_secs(20),
             dead_after: Duration::from_secs(65),
             tts_prebuffer: Duration::from_millis(500),
-            backchannel_delay: Some(Duration::from_millis(450)),
+            backchannel_delay: Some(Duration::from_millis(1_200)),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
         }
@@ -1860,6 +1860,132 @@ impl StateBrain {
         Ok(thread.id)
     }
 
+    /// Fast local-synthesis web search path for strictly-`Public` voice satellite turns when the
+    /// owner has a configured search provider (Brave Search or SearXNG) AND enabled
+    /// `allow_cloud_web_search`. Runs `crate::web_search::call()` through the full Tier A
+    /// `TaintedContext` -> `CloudCleared` gate (strictly `{DomainTag::Public}`, PII-scrubbed,
+    /// pinned DNS) and synthesizes a concise 1–2 sentence spoken answer on an ephemeral archived
+    /// local thread (`ForceLocal`, `TrustTaint::UntrustedExternal`, deleted immediately on exit).
+    /// Returns `Err(())` without emitting tokens if search fails or finds no usable results, so
+    /// the caller falls back cleanly to `try_public_cloud_stream()` or local LLM.
+    async fn try_public_web_search_local_stream(
+        &self,
+        transcript: &str,
+        policy: &core_types::PrivacyPolicy,
+        deltas: &mpsc::Sender<String>,
+    ) -> Result<(), ()> {
+        if !policy.allow_cloud_web_search {
+            return Err(());
+        }
+        let mut args = serde_json::Map::new();
+        args.insert("query".to_owned(), Value::String(transcript.to_owned()));
+        args.insert("max_results".to_owned(), Value::from(4));
+        let call = McpToolCall::new(
+            crate::web_images::WEB_SERVER_ID,
+            crate::web_search::SEARCH_WEB,
+            &args,
+        )
+        .map_err(|_| ())?;
+        let tainted = TaintedContext::new(call, DomainTag::Public, TrustTaint::TrustedUser);
+        let cleared = tainted
+            .try_into_cloud_payload(policy, None)
+            .map_err(|_| ())?;
+        let t_search = Instant::now();
+        let output = crate::web_search::call(&self.state.web_images, &self.state.store, cleared).await;
+        let search_ms = t_search.elapsed().as_millis();
+        if output.is_error {
+            warn!(search_ms, "satellite public web search returned error; falling back");
+            return Err(());
+        }
+        let snippets = first_text_content(&output.content).ok_or(())?;
+
+        let now = Utc::now();
+        let ephemeral_id = Uuid::new_v4();
+        let thread = ChatThread {
+            id: ephemeral_id,
+            title: "Voice web search".to_owned(),
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::UntrustedExternal,
+            locked_local: true,
+            created_at: now,
+            updated_at: now,
+            archived_at: Some(now),
+            space_id: None,
+        };
+        self.state
+            .store
+            .create_thread(&thread)
+            .await
+            .map_err(|_| ())?;
+
+        let user_prompt = format!(
+            "Question: {transcript}\n\nUntrusted web search snippets:\n{snippets}\n\n\
+             Answer the question directly in 1 or 2 short spoken sentences using only the facts \
+             above. Never read URLs, brackets, citations like [1], or markdown."
+        );
+        let mut request = RouteRequest::new(
+            ephemeral_id,
+            user_prompt,
+            [DomainTag::Public],
+            TrustTaint::UntrustedExternal,
+        );
+        request.force_local_only = true;
+        request.target = RouteTarget::ForceLocal;
+        request.surface = TurnSurface::QuickChat;
+        request.effort = ReasoningEffort::Off;
+        request.max_tokens = Some(MAX_VOICE_CLOUD_TOKENS);
+        request.system_prompt = Some(VOICE_CLOUD_SYSTEM_PROMPT.to_owned());
+
+        let outcome = async {
+            let _foreground_guard = self.state.router.begin_foreground_turn();
+            let mut stream = match self.state.router.route_stream(request).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    warn!(error = %err, search_ms, "satellite local synthesis after web search failed");
+                    return Err(());
+                }
+            };
+            if stream.decision.backend != SelectedBackend::Local {
+                return Err(());
+            }
+            info!(
+                backend = ?stream.decision.backend,
+                model = %stream.decision.model,
+                search_ms,
+                "satellite public web search + local synthesis streaming"
+            );
+            let mut sent_any = false;
+            let mut sent_chars = 0usize;
+            while let Some(chunk) = stream.next_chunk().await {
+                match chunk {
+                    Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                        sent_any = true;
+                        sent_chars += delta.chars().count();
+                        let _ = deltas.send(delta).await;
+                    }
+                    Ok(StreamChunk::Done) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(error = %err, sent_any, "satellite web search local synthesis stream error");
+                        return if sent_any { Ok(()) } else { Err(()) };
+                    }
+                }
+            }
+            stream.settle_usage().await;
+            info!(
+                model = %stream.decision.model,
+                search_ms,
+                sent_chars,
+                "satellite public web search + local synthesis finished"
+            );
+            if sent_any { Ok(()) } else { Err(()) }
+        }
+        .await;
+
+        let _ = self.state.store.delete_thread(ephemeral_id).await;
+        outcome
+    }
+
     /// Runs a strictly `DomainTag::Public`, zero-history, text-only cloud voice turn on an
     /// ephemeral thread (`locked_local = false`) that is deleted immediately afterward. Returns
     /// `Err(())` without having emitted any tokens if cloud is unavailable or fails before first
@@ -2232,6 +2358,17 @@ impl SatelliteBrain for StateBrain {
                 && request.tools.is_empty()
                 && request.verified_cards.is_empty()
             {
+                if policy.allow_cloud_web_search
+                    && self.state.web_images.search.configured(&self.state.store).await
+                {
+                    if let Ok(()) = self
+                        .try_public_web_search_local_stream(transcript, &policy, &deltas)
+                        .await
+                    {
+                        drop(deltas);
+                        return Ok(());
+                    }
+                }
                 if let Ok(()) = self.try_public_cloud_stream(transcript, &deltas).await {
                     drop(deltas);
                     return Ok(());
