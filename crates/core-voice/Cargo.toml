@@ -19,9 +19,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-# Pure-Rust English G2P for Kokoro (misaki's dictionaries, embedded). Its espeak-ng fallback is
-# disabled in code; see `kokoro::g2p`.
+# Pure-Rust English G2P for Kokoro/Piper (misaki's dictionaries, embedded). Its espeak-ng fallback
+# is disabled in code; see `kokoro::g2p`, which layers the BSD-licensed CMUdict OOV diff on top.
 voice-g2p = "=0.2.2"
+# Inflates the embedded CMUdict OOV diff (`data/cmudict_oov.tsv.zlib`) in pure Rust (zlib-rs).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # Reads the `.npz` voice pack. Pure Rust (zlib-rs), no C.
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zeroize.workspace = true

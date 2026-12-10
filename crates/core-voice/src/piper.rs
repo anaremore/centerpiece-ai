@@ -228,14 +228,12 @@ mod tests {
 
         let cases = [
             "It's 6:40 PM.",
-            "It's overcast in Houston with a high of 57°F and a low of 48°F.",
+            "It's overcast in Houston with winds at 15 mph and a high of 57°F.",
             "Playing Paint It Black by The Rolling Stones on Office Speaker.",
-            "Added Buy milk to your tasks.",
-            "Use water around 195°F for the best extraction.",
-            "NVIDIA is trading at $132.45 today.",
-            "It costs $132.",
-            "The Rockets play next in Los Angeles.",
-            "Flights to San Jose, San Diego, San Antonio, and Las Vegas.",
+            "NVIDIA is trading at $132.45 today, up +2.4%.",
+            "It costs $132, €50, or £19.99.",
+            "The Rockets play next in Los Angeles at 9:30 p.m.",
+            "Flights to San Jose, San Diego, San Antonio, Las Vegas, Des Moines, and Yosemite.",
         ];
         for (i, text) in cases.iter().enumerate() {
             let t = Instant::now();

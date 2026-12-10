@@ -1000,6 +1000,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "core-audio",
+ "flate2",
  "ort",
  "serde",
  "serde_json",

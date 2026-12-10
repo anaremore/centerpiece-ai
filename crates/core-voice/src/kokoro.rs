@@ -7,8 +7,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    io::Read,
     path::Path,
 };
+
+use flate2::read::ZlibDecoder;
 
 use ort::{
     session::{builder::GraphOptimizationLevel, Session},
@@ -63,27 +66,37 @@ impl KokoroEngine {
     }
 }
 
-/// Phoneme overrides (misaki IPA notation) for high-frequency proper nouns missing from
-/// `voice-g2p`'s embedded `us_gold`/`us_silver` lexicons whose morphological stemmer otherwise
-/// mangles them (for example, `"Los Angeles"` -> `"lo+s angel+es"` = *"Lowe's Angels"*).
+/// Compressed TSV (`word\t<misaki IPA>`) of the 76,946 BSD-licensed CMUdict pronunciations
+/// missing from `voice-g2p`'s embedded `us_gold`/`us_silver` lexicons. See `data/CMUDICT_LICENSE`.
+const CMUDICT_OOV_ZLIB: &[u8] = include_bytes!("../data/cmudict_oov.tsv.zlib");
+
+/// Curated phoneme overrides (misaki IPA notation) applied on top of CMUdict OOV for modern brands
+/// and preferred US pronunciations (e.g., `"Los"` as `lˈɔs` rather than CMUdict's primary `lˈOs`).
 const G2P_LEXICON_OVERRIDES: &[(&str, &str)] = &[
     ("los", "lˈɔs"),
-    ("angeles", "ˈænʤələs"),
-    ("las", "lˈɑs"),
-    ("jose", "hOzˈA"),
-    ("diego", "diˈAgO"),
-    ("antonio", "æntˈOniO"),
     ("spotify", "spˈɑɾəfˌI"),
     ("nvidia", "ɛnvˈɪdiə"),
+    ("chatgpt", "ʧˈætʤˌipitˈi"),
 ];
 
 /// The G2P with its `espeak-ng` fallback disabled: a path with a NUL byte can never be spawned, so
-/// an unknown word is skipped instead of running a program found on `PATH`.
+/// an unknown word is skipped instead of running a program found on `PATH`. Layers the BSD-licensed
+/// CMUdict OOV diff (only words absent from `voice-g2p`, so POS homograph disambiguation is
+/// preserved) plus curated overrides.
 pub(crate) fn g2p() -> voice_g2p::G2P {
-    let overrides: HashMap<String, String> = G2P_LEXICON_OVERRIDES
-        .iter()
-        .map(|(word, ipa)| ((*word).to_owned(), (*ipa).to_owned()))
-        .collect();
+    let mut overrides = HashMap::with_capacity(80_000);
+    let mut decoder = ZlibDecoder::new(CMUDICT_OOV_ZLIB);
+    let mut raw = String::new();
+    if decoder.read_to_string(&mut raw).is_ok() {
+        for line in raw.lines() {
+            if let Some((word, ipa)) = line.split_once('\t') {
+                overrides.insert(word.to_owned(), ipa.to_owned());
+            }
+        }
+    }
+    for (word, ipa) in G2P_LEXICON_OVERRIDES {
+        overrides.insert((*word).to_owned(), (*ipa).to_owned());
+    }
     voice_g2p::G2P::with_config(voice_g2p::G2PConfig {
         espeak_path: "\0".to_owned(),
     })
@@ -173,24 +186,28 @@ pub(crate) fn normalize_for_speech(text: &str) -> String {
     let mut i = 0;
 
     while i < chars.len() {
-        // Negative sign directly before a digit (e.g. "-5°F" or "-10") when not after an alnum.
+        // Signed prefix directly before a digit or currency symbol (`-5°F`, `+$1.50`, `+2.4%`).
         let prev_is_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
-        if chars[i] == '-'
+        if matches!(chars[i], '-' | '+')
             && !prev_is_alnum
             && i + 1 < chars.len()
             && (chars[i + 1].is_ascii_digit()
-                || (chars[i + 1] == '$'
+                || (matches!(chars[i + 1], '$' | '€' | '£')
                     && i + 2 < chars.len()
                     && chars[i + 2].is_ascii_digit()))
         {
-            out.push_str("minus ");
+            out.push_str(if chars[i] == '-' { "minus " } else { "plus " });
             i += 1;
             continue;
         }
 
-        // Currency: `$132`, `$132.45`, `$1,234.56`, `$1`, `$2.5 billion`.
-        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
-            i = consume_currency(&chars, i + 1, &mut out);
+        // Currency: `$132`, `$132.45`, `$1,234.56`, `$2.5 billion`, `€50`, `£19.99`.
+        if matches!(chars[i], '$' | '€' | '£')
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+        {
+            let symbol = chars[i];
+            i = consume_currency(&chars, i + 1, symbol, &mut out);
             continue;
         }
 
@@ -333,8 +350,13 @@ fn consume_grouped_digits(chars: &[char], mut i: usize) -> (String, usize) {
     (digits, i)
 }
 
-/// Consumes a US-dollar amount starting at the first digit after `$`.
-fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
+/// Consumes a currency amount (`$`, `€`, `£`) starting at the first digit after the symbol.
+fn consume_currency(chars: &[char], start: usize, symbol: char, out: &mut String) -> usize {
+    let (major_sg, major_pl, minor_sg, minor_pl) = match symbol {
+        '€' => ("euro", "euros", "cent", "cents"),
+        '£' => ("pound", "pounds", "penny", "pence"),
+        _ => ("dollar", "dollars", "cent", "cents"),
+    };
     let (int_str, mut i) = consume_grouped_digits(chars, start);
     let mut frac_str: Option<String> = None;
     if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
@@ -364,7 +386,8 @@ fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
 
     let Ok(whole) = int_str.parse::<u64>() else {
         out.push_str(&int_str);
-        out.push_str(" dollars");
+        out.push(' ');
+        out.push_str(major_pl);
         return i;
     };
 
@@ -379,7 +402,8 @@ fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
         }
         out.push(' ');
         out.push_str(&trailing_word);
-        out.push_str(" dollars");
+        out.push(' ');
+        out.push_str(major_pl);
         return look;
     }
 
@@ -388,14 +412,17 @@ fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
             let cents = frac.parse::<u64>().unwrap_or(0);
             if whole == 0 && cents > 0 {
                 out.push_str(&number_to_words(cents));
-                out.push_str(if cents == 1 { " cent" } else { " cents" });
+                out.push(' ');
+                out.push_str(if cents == 1 { minor_sg } else { minor_pl });
             } else {
                 out.push_str(&number_to_words(whole));
-                out.push_str(if whole == 1 { " dollar" } else { " dollars" });
+                out.push(' ');
+                out.push_str(if whole == 1 { major_sg } else { major_pl });
                 if cents > 0 {
                     out.push_str(" and ");
                     out.push_str(&number_to_words(cents));
-                    out.push_str(if cents == 1 { " cent" } else { " cents" });
+                    out.push(' ');
+                    out.push_str(if cents == 1 { minor_sg } else { minor_pl });
                 }
             }
         }
@@ -406,17 +433,19 @@ fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
                 out.push(' ');
                 out.push_str(&number_to_words(u64::from(b - b'0')));
             }
-            out.push_str(" dollars");
+            out.push(' ');
+            out.push_str(major_pl);
         }
         None => {
             out.push_str(&number_to_words(whole));
-            out.push_str(if whole == 1 { " dollar" } else { " dollars" });
+            out.push(' ');
+            out.push_str(if whole == 1 { major_sg } else { major_pl });
         }
     }
     i
 }
 
-fn consume_unit_suffix(chars: &[char], mut i: usize, out: &mut String) -> usize {
+fn consume_unit_suffix(chars: &[char], i: usize, out: &mut String) -> usize {
     // Allow optional single space before `°` (e.g. `72 °F`).
     let mut look = i;
     if look < chars.len() && chars[look] == ' ' && look + 1 < chars.len() && chars[look + 1] == '°' {
@@ -439,7 +468,31 @@ fn consume_unit_suffix(chars: &[char], mut i: usize, out: &mut String) -> usize 
     }
     if i < chars.len() && chars[i] == '%' {
         out.push_str(" percent");
-        i += 1;
+        return i + 1;
+    }
+    // Spoken speed units: `15 mph`, `100 km/h`, `80 kph`.
+    let unit_start = if i < chars.len() && chars[i] == ' ' {
+        i + 1
+    } else {
+        i
+    };
+    let tail: String = chars[unit_start..]
+        .iter()
+        .take(5)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    for (abbr, spoken) in [
+        ("km/h", " kilometers per hour"),
+        ("mph", " miles per hour"),
+        ("kph", " kilometers per hour"),
+    ] {
+        let len = abbr.len();
+        let after = chars.get(unit_start + len).copied();
+        let boundary = after.is_none_or(|c| !c.is_ascii_alphanumeric());
+        if tail.starts_with(abbr) && boundary {
+            out.push_str(spoken);
+            return unit_start + len;
+        }
     }
     i
 }
@@ -696,16 +749,28 @@ mod tests {
             "three point two trillion dollars"
         );
         assert_eq!(normalize_for_speech("-$5"), "minus five dollars");
+        assert_eq!(normalize_for_speech("+2.4%"), "plus two point four percent");
+        assert_eq!(
+            normalize_for_speech("€50 and £19.99"),
+            "fifty euros and nineteen pounds and ninety nine pence"
+        );
+        assert_eq!(
+            normalize_for_speech("Winds at 15 mph or 24 km/h."),
+            "Winds at fifteen miles per hour or twenty four kilometers per hour."
+        );
     }
 
     #[test]
     fn g2p_overrides_pronounce_missing_us_cities_and_brands() {
         let g2p = g2p();
-        let la = g2p.convert("Los Angeles").expect("g2p");
-        assert_eq!(la, "lˈɔs ˈænʤələs");
-        let sj = g2p.convert("San Jose").expect("g2p");
-        assert_eq!(sj, "sˈæn hOzˈA");
-        let nv = g2p.convert("Nvidia").expect("g2p");
-        assert_eq!(nv, "ɛnvˈɪdiə");
+        assert_eq!(g2p.convert("Los Angeles").expect("g2p"), "lˈɔs ˈænʤəlɪs");
+        assert_eq!(g2p.convert("San Jose").expect("g2p"), "sˈæn hˌOzˈA");
+        assert_eq!(g2p.convert("Yosemite").expect("g2p"), "jOsˈɛmɪti");
+        assert_eq!(g2p.convert("Des Moines").expect("g2p"), "dˈɛs mˈYnz");
+        assert_eq!(g2p.convert("Nvidia").expect("g2p"), "ɛnvˈɪdiə");
+        // Verify CMUdict OOV never clobbers voice-g2p's POS homograph disambiguation.
+        let live_verb = g2p.convert("I live in Houston.").expect("g2p");
+        let live_adj = g2p.convert("Live weather data.").expect("g2p");
+        assert_ne!(live_verb, live_adj);
     }
 }
