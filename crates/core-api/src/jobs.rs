@@ -103,6 +103,8 @@ pub struct JobRunner {
     pub spotify: Arc<SpotifyOAuth>,
     /// Open-Meteo weather client, for morning briefings when configured (Issue #109).
     pub weather: Arc<crate::weather::WeatherService>,
+    /// Paired voice satellites, for spoken reminder/alarm announcements on Personal speakers.
+    pub satellites: Arc<crate::satellites::SatelliteManager>,
     /// Announces a finished briefing, redacted by the privacy gate (Issue #31). `None` without
     /// push.
     pub push: Option<Arc<PushDispatcher>>,
@@ -380,6 +382,12 @@ impl JobRunner {
         if owners && !prefs_disabled {
             self.push_metadata_only(&insight, REMINDER_PUSH_TITLE, REMINDER_PUSH_BODY)
                 .await;
+            let spoken = if insight.title.eq_ignore_ascii_case("alarm") {
+                "Your alarm is going off.".to_owned()
+            } else {
+                format!("Reminder: {}", insight.title)
+            };
+            self.satellites.announce_personal(&spoken);
         }
         let delivery = if prefs_disabled {
             DeliveryOutcome::SuppressedPrefs

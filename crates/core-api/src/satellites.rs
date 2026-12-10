@@ -2390,6 +2390,18 @@ impl SatelliteBrain for StateBrain {
         {
             return Some(timer_reply);
         }
+        let allow_vault =
+            satellite.vault_access == core_satellites::SatelliteVaultAccess::Personal;
+        if let Some(alarm_reply) =
+            crate::timers::try_handle_alarm_or_reminder(&self.state, effective, allow_vault).await
+        {
+            return Some(alarm_reply);
+        }
+        if let Some(briefing_reply) =
+            crate::timers::try_handle_briefing(&self.state, effective, allow_vault).await
+        {
+            return Some(briefing_reply);
+        }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
             let action = crate::reflex::match_for_state(&self.state, effective)?;
@@ -3329,6 +3341,24 @@ impl SatelliteManager {
     pub(crate) fn announce(&self, id: &str, text: String) {
         if let Some((control, true)) = self.control(id) {
             let _ = control.try_send(Control::Announce(text));
+        }
+    }
+
+    /// Plays a chime + spoken TTS announcement on every connected satellite with
+    /// [`SatelliteVaultAccess::Personal`] (never on shared `Household` speakers).
+    pub(crate) fn announce_personal(&self, text: &str) {
+        let targets: Vec<mpsc::Sender<Control>> = self
+            .running()
+            .values()
+            .filter(|r| {
+                r.connected.load(Ordering::SeqCst)
+                    && r.context.borrow().vault_access
+                        == core_satellites::SatelliteVaultAccess::Personal
+            })
+            .map(|r| r.control.clone())
+            .collect();
+        for control in targets {
+            let _ = control.try_send(Control::Announce(text.to_owned()));
         }
     }
 }

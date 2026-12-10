@@ -388,6 +388,7 @@ impl AppState {
         ));
         let hue = Arc::new(hue::HueManager::new(hue::HueNet::default()));
         let weather = Arc::new(weather::WeatherService::production());
+        let satellites: Arc<satellites::SatelliteManager> = Arc::default();
         let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
             store: &store,
             router: &router,
@@ -398,6 +399,7 @@ impl AppState {
             hue: &hue,
             spotify: &spotify,
             weather: &weather,
+            satellites: &satellites,
             push: None,
         });
         let passkeys = match passkey::PasskeyService::new(&access) {
@@ -445,7 +447,7 @@ impl AppState {
             web_images: Arc::new(web_images::WebImages::production()),
             weather,
             memory_embeddings,
-            satellites: Arc::default(),
+            satellites,
             timers: Arc::default(),
             quota_probe: None,
             entities: Arc::default(),
@@ -608,6 +610,7 @@ impl AppState {
     #[must_use]
     pub(crate) fn with_satellites(mut self, manager: satellites::SatelliteManager) -> Self {
         self.satellites = Arc::new(manager);
+        self.rebuild_jobs();
         self
     }
 
@@ -646,6 +649,7 @@ impl AppState {
             hue: &self.hue,
             spotify: &self.spotify,
             weather: &self.weather,
+            satellites: &self.satellites,
             push: self.push.clone(),
         });
         self.heartbeat = heartbeat;
@@ -947,6 +951,7 @@ struct JobParts<'a> {
     spotify: &'a Arc<SpotifyOAuth>,
     /// For a morning briefing's optional `weather` card (Issue #109).
     weather: &'a Arc<weather::WeatherService>,
+    satellites: &'a Arc<satellites::SatelliteManager>,
     push: Option<Arc<PushDispatcher>>,
 }
 
@@ -971,6 +976,7 @@ fn heartbeat_and_scheduler(
         hue: Arc::clone(parts.hue),
         spotify: Arc::clone(parts.spotify),
         weather: Arc::clone(parts.weather),
+        satellites: Arc::clone(parts.satellites),
         push: parts.push,
         running: Arc::default(),
     });

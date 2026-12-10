@@ -493,6 +493,351 @@ pub fn try_handle_timer(
     }
 }
 
+/// Parsed persistent alarm or clock-time reminder command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AlarmOrReminderCommand {
+    pub message: String,
+    pub is_alarm: bool,
+    pub hour_24: u32,
+    pub minute: u32,
+}
+
+/// Parses `"6:30 am"`, `"7 am"`, `"3:15 p.m."`, `"12 pm"` into `(hour_24, minute)`.
+fn parse_clock_time_12h(raw: &str) -> Option<(u32, u32)> {
+    let cleaned = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace("a.m.", "am")
+        .replace("p.m.", "pm")
+        .replace("a.m", "am")
+        .replace("p.m", "pm");
+    let (time_part, is_pm) = if let Some(rest) = cleaned.strip_suffix("am") {
+        (rest.trim(), false)
+    } else {
+        let rest = cleaned.strip_suffix("pm")?;
+        (rest.trim(), true)
+    };
+    let (h, m) = if let Some((hs, ms)) = time_part.split_once(':') {
+        (hs.trim().parse::<u32>().ok()?, ms.trim().parse::<u32>().ok()?)
+    } else {
+        (time_part.parse::<u32>().ok()?, 0)
+    };
+    if !(1..=12).contains(&h) || m > 59 {
+        return None;
+    }
+    let hour_24 = match (h, is_pm) {
+        (12, false) => 0,
+        (12, true) => 12,
+        (h, false) => h,
+        (h, true) => h + 12,
+    };
+    Some((hour_24, m))
+}
+
+fn format_clock_time_12h(hour_24: u32, minute: u32) -> String {
+    let (h12, suffix) = match hour_24 {
+        0 => (12, "AM"),
+        1..=11 => (hour_24, "AM"),
+        12 => (12, "PM"),
+        _ => (hour_24 - 12, "PM"),
+    };
+    if minute == 0 {
+        format!("{h12} {suffix}")
+    } else {
+        format!("{h12}:{minute:02} {suffix}")
+    }
+}
+
+/// Parses `"wake me up at 6:30 am"`, `"set an alarm for 7 am"`, `"remind me at 3 pm to call the dentist"`,
+/// or `"remind me to call the dentist at 3:30 pm"`.
+pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOrReminderCommand> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let low = low
+        .strip_prefix("please ")
+        .unwrap_or(&low)
+        .strip_suffix(" please")
+        .unwrap_or(&low)
+        .trim();
+
+    // 1. Alarms: "wake me up at 6:30 am", "set an alarm for 7 am", "set alarm for 6:45 am".
+    for prefix in [
+        "wake me up at ",
+        "wake me at ",
+        "set an alarm for ",
+        "set an alarm at ",
+        "set alarm for ",
+        "set alarm at ",
+        "alarm for ",
+    ] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let time_str = rest
+                .strip_suffix(" tomorrow")
+                .or_else(|| rest.strip_suffix(" today"))
+                .unwrap_or(rest)
+                .trim();
+            if let Some((hour_24, minute)) = parse_clock_time_12h(time_str) {
+                return Some(AlarmOrReminderCommand {
+                    message: "Alarm".to_owned(),
+                    is_alarm: true,
+                    hour_24,
+                    minute,
+                });
+            }
+        }
+    }
+
+    // 2. Reminders: "remind me at 3 pm to call the dentist" or "remind me to call the dentist at 3:30 pm".
+    if let Some(rest) = low.strip_prefix("remind me ") {
+        if let Some(after_at) = rest.strip_prefix("at ") {
+            if let Some((time_part, task_part)) = after_at.split_once(" to ") {
+                let task = task_part.trim();
+                if !task.is_empty() {
+                    if let Some((hour_24, minute)) = parse_clock_time_12h(time_part) {
+                        return Some(AlarmOrReminderCommand {
+                            message: capitalize_first(task),
+                            is_alarm: false,
+                            hour_24,
+                            minute,
+                        });
+                    }
+                }
+            }
+        } else if let Some(after_to) = rest.strip_prefix("to ") {
+            if let Some((task_part, time_part)) = after_to.rsplit_once(" at ") {
+                let task = task_part.trim();
+                let time_str = time_part
+                    .strip_suffix(" tomorrow")
+                    .or_else(|| time_part.strip_suffix(" today"))
+                    .unwrap_or(time_part)
+                    .trim();
+                if !task.is_empty() {
+                    if let Some((hour_24, minute)) = parse_clock_time_12h(time_str) {
+                        return Some(AlarmOrReminderCommand {
+                            message: capitalize_first(task),
+                            is_alarm: false,
+                            hour_24,
+                            minute,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Computes the next local occurrence of `(hour_24, minute)` strictly after `now_local`.
+fn next_local_clock_utc(hour_24: u32, minute: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Local, TimeZone};
+    let now_local = Local::now();
+    let today = now_local.date_naive();
+    let naive_today = today.and_hms_opt(hour_24, minute, 0)?;
+    let cand_today = Local
+        .from_local_datetime(&naive_today)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive_today).latest())?;
+    let chosen = if cand_today > now_local {
+        cand_today
+    } else {
+        let tomorrow = today.succ_opt()?;
+        let naive_tom = tomorrow.and_hms_opt(hour_24, minute, 0)?;
+        Local
+            .from_local_datetime(&naive_tom)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive_tom).latest())?
+    };
+    Some(chosen.with_timezone(&chrono::Utc))
+}
+
+/// Persists a clock-time alarm or reminder via the existing `personal__schedule_reminder` MCP tool
+/// (SQLite `TaskItem` + one-shot `ScheduledJob::Notify` — survives restarts and announces aloud).
+pub(crate) async fn try_handle_alarm_or_reminder(
+    state: &crate::AppState,
+    utterance: &str,
+    allow_vault: bool,
+) -> Option<String> {
+    let cmd = parse_alarm_or_reminder_command(utterance)?;
+    if !allow_vault {
+        return Some("Personal vault access isn't enabled on this speaker.".to_owned());
+    }
+    let due_utc = next_local_clock_utc(cmd.hour_24, cmd.minute)?;
+    let spoken_time = format_clock_time_12h(cmd.hour_24, cmd.minute);
+    let mut args = serde_json::Map::new();
+    args.insert("message".to_owned(), serde_json::Value::String(cmd.message.clone()));
+    args.insert(
+        "remind_at".to_owned(),
+        serde_json::Value::String(due_utc.to_rfc3339()),
+    );
+    let Ok(call) = core_mcp::McpToolCall::new(
+        crate::os_tools::PERSONAL_SERVER_ID,
+        crate::os_tools::SCHEDULE_REMINDER,
+        &args,
+    ) else {
+        return Some("I couldn't schedule that right now.".to_owned());
+    };
+    let tainted = core_types::TaintedContext::new(
+        call,
+        core_types::DomainTag::Tasks,
+        core_types::TrustTaint::TrustedUser,
+    );
+    let policy = state.router.policy().await;
+    let gate = core_mcp::GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+    match state.mcp.invoke(tainted, gate).await {
+        Ok(core_mcp::McpInvokeOutcome::Completed { output }) if !output.as_local_ref().is_error => {
+            if cmd.is_alarm {
+                Some(format!("Alarm set for {spoken_time}."))
+            } else {
+                Some(format!("Reminder set for {spoken_time}: {}.", cmd.message))
+            }
+        }
+        _ => Some("I couldn't save that reminder right now.".to_owned()),
+    }
+}
+
+/// Returns `true` when the user asked for a one-phrase morning/daily briefing.
+pub(crate) fn is_morning_briefing_utterance(utterance: &str) -> bool {
+    let low = utterance
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_owned();
+    matches!(
+        low.as_str(),
+        "good morning"
+            | "morning briefing"
+            | "daily briefing"
+            | "give me my morning briefing"
+            | "what's my morning briefing"
+            | "whats my morning briefing"
+            | "what is my morning briefing"
+            | "give me my daily briefing"
+    )
+}
+
+/// Builds a concise 2–3 sentence spoken morning briefing (weather + optional Personal calendar &
+/// open tasks/reminders). Strictly respects `allow_vault`: `Household` speakers never read
+/// personal calendar events or tasks aloud.
+pub(crate) async fn try_handle_briefing(
+    state: &crate::AppState,
+    utterance: &str,
+    allow_vault: bool,
+) -> Option<String> {
+    if !is_morning_briefing_utterance(utterance) {
+        return None;
+    }
+    use chrono::{Local, TimeZone};
+    use core_store::{CalendarEventFilter, CalendarEventStore, TaskFilter, TaskStore};
+    use core_types::{ResponseCard, TaskStatus};
+
+    let now_local = Local::now();
+    let day_str = now_local.format("%A, %B %-d").to_string();
+    let mut parts = vec![format!("Good morning! It's {day_str}.")];
+
+    // 1. Local weather (if configured)
+    let policy = state.router.policy().await;
+    if let Some(card) =
+        crate::weather::hydrate_morning_briefing_card(&state.weather, &state.store, &policy, true)
+            .await
+    {
+        if let ResponseCard::Weather {
+            location,
+            current_temp,
+            condition,
+            high,
+            low,
+            ..
+        } = card.card
+        {
+            let city = location.split(',').next().unwrap_or(&location).trim();
+            if !high.is_empty() && !low.is_empty() {
+                parts.push(format!(
+                    "In {city}, it's {current_temp} and {}, with a high of {high} and a low of {low}.",
+                    condition.to_ascii_lowercase(),
+                ));
+            } else {
+                parts.push(format!(
+                    "In {city}, it's {current_temp} and {}.",
+                    condition.to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+
+    // 2. Personal calendar + open tasks (ONLY when `allow_vault` is true)
+    if allow_vault {
+        let start_naive = now_local.date_naive().and_hms_opt(0, 0, 0);
+        let end_naive = now_local.date_naive().and_hms_opt(23, 59, 59);
+        if let (Some(s), Some(e)) = (start_naive, end_naive) {
+            if let (Some(from_l), Some(to_l)) = (
+                Local.from_local_datetime(&s).earliest(),
+                Local.from_local_datetime(&e).latest(),
+            ) {
+                let cal_filter = CalendarEventFilter {
+                    from: Some(from_l.with_timezone(&chrono::Utc)),
+                    to: Some(to_l.with_timezone(&chrono::Utc)),
+                    limit: Some(5),
+                    ..CalendarEventFilter::default()
+                };
+                if let Ok(events) = state.store.list_calendar_events(&cal_filter).await {
+                    if let Some(next) = events.first() {
+                        let when = next
+                            .starts_at
+                            .with_timezone(&Local)
+                            .format("%-I:%M %p")
+                            .to_string();
+                        if events.len() == 1 {
+                            parts.push(format!("You have 1 event today: {} at {when}.", next.title));
+                        } else {
+                            parts.push(format!(
+                                "You have {} events today, starting with {} at {when}.",
+                                events.len(),
+                                next.title
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let task_filter = TaskFilter {
+            status: Some(TaskStatus::Open),
+            limit: Some(5),
+            ..TaskFilter::default()
+        };
+        if let Ok(tasks) = state.store.list_tasks(&task_filter).await {
+            if tasks.len() == 1 {
+                parts.push(format!("You have 1 open task: {}.", tasks[0].title));
+            } else if tasks.len() > 1 {
+                parts.push(format!(
+                    "You have {} open tasks, including {}.",
+                    tasks.len(),
+                    tasks[0].title
+                ));
+            }
+        }
+    }
+
+    Some(parts.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +911,124 @@ mod tests {
         let cancelled = reg.cancel(Some("pasta"), false);
         assert_eq!(cancelled, vec!["pasta".to_owned()]);
         assert!(reg.list().is_empty());
+    }
+
+    #[test]
+    fn parses_alarm_and_clock_reminder_commands() {
+        assert_eq!(
+            parse_alarm_or_reminder_command("Wake me up at 6:30 AM."),
+            Some(AlarmOrReminderCommand {
+                message: "Alarm".to_owned(),
+                is_alarm: true,
+                hour_24: 6,
+                minute: 30,
+            })
+        );
+        assert_eq!(
+            parse_alarm_or_reminder_command("Set an alarm for 7 a.m."),
+            Some(AlarmOrReminderCommand {
+                message: "Alarm".to_owned(),
+                is_alarm: true,
+                hour_24: 7,
+                minute: 0,
+            })
+        );
+        assert_eq!(
+            parse_alarm_or_reminder_command("Remind me at 3 PM to call the dentist"),
+            Some(AlarmOrReminderCommand {
+                message: "Call the dentist".to_owned(),
+                is_alarm: false,
+                hour_24: 15,
+                minute: 0,
+            })
+        );
+        assert_eq!(
+            parse_alarm_or_reminder_command("Remind me to take out the trash at 8:15 p.m."),
+            Some(AlarmOrReminderCommand {
+                message: "Take out the trash".to_owned(),
+                is_alarm: false,
+                hour_24: 20,
+                minute: 15,
+            })
+        );
+        assert_eq!(parse_alarm_or_reminder_command("What time is it?"), None);
+        assert!(is_morning_briefing_utterance("Good morning!"));
+        assert!(is_morning_briefing_utterance("Give me my morning briefing."));
+        assert!(!is_morning_briefing_utterance("Good night"));
+    }
+
+    #[tokio::test]
+    async fn alarms_and_briefings_persist_in_sqlite_and_respect_vault_access() {
+        use core_store::{TaskFilter, TaskStore};
+        use core_types::{DomainTag, PrivacyPolicy, TaskItem, TaskStatus, TrustTaint};
+
+        let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
+        crate::os_tools::start_personal_tools(&daemon.state).await;
+
+        // 1. Household satellite cannot set personal reminders/alarms.
+        let refused =
+            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", false).await;
+        assert_eq!(
+            refused.as_deref(),
+            Some("Personal vault access isn't enabled on this speaker.")
+        );
+
+        // 2. Personal satellite persists alarm & reminder in SQLite via `personal__schedule_reminder`.
+        let set_alarm =
+            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", true).await;
+        assert_eq!(set_alarm.as_deref(), Some("Alarm set for 6:30 AM."));
+        let set_rem = try_handle_alarm_or_reminder(
+            &daemon.state,
+            "Remind me at 3 PM to call the dentist",
+            true,
+        )
+        .await;
+        assert_eq!(
+            set_rem.as_deref(),
+            Some("Reminder set for 3 PM: Call the dentist.")
+        );
+        let tasks = daemon
+            .store
+            .list_tasks(&TaskFilter::default())
+            .await
+            .expect("list tasks");
+        assert_eq!(tasks.len(), 2);
+
+        // 3. Morning briefing includes personal tasks ONLY when `allow_vault` is true.
+        let now = chrono::Utc::now();
+        daemon
+            .store
+            .upsert_task(&TaskItem {
+                id: uuid::Uuid::new_v4(),
+                title: "Secret tax filing".to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 1,
+                due_at: None,
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: Some("local".to_owned()),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("seed task");
+
+        let hh_brief = try_handle_briefing(&daemon.state, "Good morning", false)
+            .await
+            .expect("household briefing");
+        assert!(hh_brief.starts_with("Good morning!"));
+        assert!(
+            !hh_brief.contains("open task") && !hh_brief.contains("Secret tax"),
+            "Household briefing must never leak personal tasks: {hh_brief}"
+        );
+
+        let pers_brief = try_handle_briefing(&daemon.state, "Good morning", true)
+            .await
+            .expect("personal briefing");
+        assert!(
+            pers_brief.contains("open tasks"),
+            "Personal briefing should mention open tasks: {pers_brief}"
+        );
     }
 }

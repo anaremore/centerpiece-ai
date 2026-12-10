@@ -181,7 +181,13 @@ impl TextToSpeech for KokoroEngine {
 /// Because `voice-g2p`'s `espeak-ng` fallback is disabled, raw digits attached to punctuation
 /// (`5:36`, `72°F`) are otherwise dropped by G2P / `KOKORO_VOCAB` ("It's 5:36 PM" -> "It's 36 PM").
 pub(crate) fn normalize_for_speech(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            _ => c,
+        })
+        .collect();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
 
@@ -772,5 +778,14 @@ mod tests {
         let live_verb = g2p.convert("I live in Houston.").expect("g2p");
         let live_adj = g2p.convert("Live weather data.").expect("g2p");
         assert_ne!(live_verb, live_adj);
+        // Possessives with straight or curly apostrophes stem cleanly instead of dropping.
+        let straight = g2p
+            .convert(&normalize_for_speech("Houston's weather"))
+            .expect("g2p");
+        let curly = g2p
+            .convert(&normalize_for_speech("Houston\u{2019}s weather"))
+            .expect("g2p");
+        assert_eq!(straight, curly);
+        assert!(straight.starts_with("hjˈust"), "unexpected IPA: {straight}");
     }
 }

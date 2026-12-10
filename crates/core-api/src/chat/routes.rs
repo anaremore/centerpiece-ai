@@ -106,7 +106,18 @@ pub async fn chat(
         && body.domains.is_none()
         && body.target != RouteTarget::ForceCloud
     {
-        if let Some(timer_reply) = crate::timers::try_handle_timer(&state, &body.message, None) {
+        let instant_reply = if let Some(reply) =
+            crate::timers::try_handle_timer(&state, &body.message, None)
+        {
+            Some(reply)
+        } else if let Some(reply) =
+            crate::timers::try_handle_alarm_or_reminder(&state, &body.message, true).await
+        {
+            Some(reply)
+        } else {
+            crate::timers::try_handle_briefing(&state, &body.message, true).await
+        };
+        if let Some(timer_reply) = instant_reply {
             let thread = state
                 .store
                 .get_thread(body.thread_id)
