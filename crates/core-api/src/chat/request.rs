@@ -47,6 +47,7 @@ pub(crate) async fn build_request_with_stage3(
     body: &ChatRequest,
     attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
 ) -> Result<(RouteRequest, DateTime<Utc>, Stage3), ApiError> {
+    let t_total = std::time::Instant::now();
     let thread = state
         .store
         .get_thread(body.thread_id)
@@ -77,10 +78,12 @@ pub(crate) async fn build_request_with_stage3(
             typed = typed_turn_domains(state, body, capabilities).await?;
         }
     }
+    let t_routing = std::time::Instant::now();
     let routing = match &body.domains {
         Some(_) => explicit_routing(&typed.own),
         None => auto_routing(state, body, &thread, attachments.is_some(), &typed).await?,
     };
+    let stage_routing_ms = t_routing.elapsed().as_millis() as u64;
     let policy = state.router.policy().await;
     let mut domains = routing.domains.clone();
     let own_domains = routing.own.clone();
@@ -119,7 +122,9 @@ pub(crate) async fn build_request_with_stage3(
         request.image_query = routing.image_query.clone();
     }
     let mut wants_ambient = false;
+    let mut stage_recall_and_cards_ms: u64 = 0;
     if body.use_memory {
+        let t_recall = std::time::Instant::now();
         // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
         // read only from turns it may see. All of them only if it certainly stays on this device.
         let may_read_local = thread.locked_local
@@ -162,6 +167,7 @@ pub(crate) async fn build_request_with_stage3(
         } else {
             request.retrieved_memories = recall_fut.await?;
         }
+        stage_recall_and_cards_ms = t_recall.elapsed().as_millis() as u64;
     }
     // Issue #107 (`ADR-072`): inject the active Space's non-empty project brief into Zone 3
     // (escaped via `sanitize_context_data`, never touching Zone 1).
@@ -169,7 +175,9 @@ pub(crate) async fn build_request_with_stage3(
         request.retrieved_memories.push(brief_ctx);
     }
     request.attachments = attachments;
+    let t_tools = std::time::Instant::now();
     let offer = offered_tools(state, body, &request, &domains, &thread).await;
+    let stage_tools_ms = t_tools.elapsed().as_millis() as u64;
     request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
     // Issue #97 (`ADR-059`) & Issue #109: a turn offered `web__search` or `weather__get_forecast`
@@ -179,7 +187,9 @@ pub(crate) async fn build_request_with_stage3(
         tool.name == crate::web_search::tool_definition().name
             || tool.name == crate::weather::tool_definition().name
     });
+    let mut stage_ambient_ms: u64 = 0;
     if wants_ambient && !offers_public_remote_tool {
+        let t_ambient = std::time::Instant::now();
         // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the turn's
         // taint, so it cannot decide the route; the router renders it into a local prompt only,
         // after the turn was decided to run on this device. Built after the tool offer (Issue
@@ -191,6 +201,7 @@ pub(crate) async fn build_request_with_stage3(
             !request.tools.is_empty(),
         )
         .await;
+        stage_ambient_ms = t_ambient.elapsed().as_millis() as u64;
     }
     if offer.pin_local {
         request.target = RouteTarget::ForceLocal;
@@ -198,6 +209,17 @@ pub(crate) async fn build_request_with_stage3(
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;
+    tracing::info!(
+        stage_routing_ms,
+        stage_recall_and_cards_ms,
+        stage_tools_ms,
+        stage_ambient_ms,
+        total_prepare_ms = t_total.elapsed().as_millis() as u64,
+        cards = request.verified_cards.len(),
+        memories = request.retrieved_memories.len(),
+        tools = request.tools.len(),
+        "prepared chat turn"
+    );
     Ok((request, thread.updated_at, routing.stage3))
 }
 

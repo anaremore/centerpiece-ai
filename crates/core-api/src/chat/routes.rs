@@ -36,7 +36,7 @@ use crate::{
 
 use super::{
     active_turns::{run_cancellable, ActiveTurns},
-    reflex_turn::{not_connected_guide, run_guide_turn, run_reflex_turn, Guide},
+    reflex_turn::{instant_card_guide, not_connected_guide, run_guide_turn, run_reflex_turn, Guide},
     request::build_request_with,
     stream::{run_cancellable_turn, TurnGuards},
     ChatRequest,
@@ -231,8 +231,15 @@ pub async fn chat(
 
     // Issue #66: a read-only question whose every card is not connected (or needs signing in
     // again), with nothing else to answer from, gets one plain sentence: no model, no consent.
+    // Otherwise, an unambiguous single-intent status query backed by one hydrated card (lights,
+    // open tasks, today's calendar, now playing) answers deterministically with 0 LLM calls.
     if body.consent_token.is_none() {
-        if let Some(guide) = not_connected_guide(&state, &request, body.use_memory).await? {
+        let guide = if let Some(g) = not_connected_guide(&state, &request, body.use_memory).await? {
+            Some(g)
+        } else {
+            instant_card_guide(&state, &request).await?
+        };
+        if let Some(guide) = guide {
             state.touch();
             let (events, receiver) = mpsc::channel(32);
             let guard = ActiveTurns::start(&state.turns, request.thread_id);

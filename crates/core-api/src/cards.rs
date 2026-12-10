@@ -1921,27 +1921,28 @@ async fn health_card(
     let mut stored = store.list_health_metric_types().await?;
     stored.truncate(MAX_HEALTH_TYPES_SCANNED);
     let focused = focused_metric_types(message, &stored);
-    // The newest reading of every stored type: one indexed query each, so a flood of one type
-    // (phone step samples) can never hide the others.
-    let mut latest = Vec::new();
-    for metric_type in &stored {
+    // The newest reading of every stored type: one indexed query each, run concurrently so a
+    // vault with dozens of metric types does not serialize up to 64 awaits.
+    let metric_futs = stored.iter().map(|metric_type| async move {
         let filter = HealthMetricFilter {
             metric_type: Some(metric_type.clone()),
             domain: Some(DomainTag::Health),
             limit: Some(1),
             ..HealthMetricFilter::default()
         };
-        if let Some(reading) = store
+        let reading = store
             .query_health_metrics(&filter)
             .await?
             .into_iter()
             .next()
-        {
-            if reading.domain == DomainTag::Health {
-                latest.push(reading);
-            }
-        }
-    }
+            .filter(|r| r.domain == DomainTag::Health);
+        Ok::<Option<_>, ApiError>(reading)
+    });
+    let mut latest: Vec<_> = futures_util::future::try_join_all(metric_futs)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     // What was asked about first, in that order; then the rest, newest first, without the
     // nutrition details nobody asked for (they would crowd out sleep and steps).
     let rank = |metric_type: &str| focused.iter().position(|f| f == metric_type);
