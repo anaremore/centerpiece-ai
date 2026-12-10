@@ -38,6 +38,15 @@ pub(crate) async fn build_request_with(
     body: &ChatRequest,
     attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
 ) -> Result<(RouteRequest, DateTime<Utc>), ApiError> {
+    let (request, updated_at, _) = build_request_with_stage3(state, body, attachments).await?;
+    Ok((request, updated_at))
+}
+
+pub(crate) async fn build_request_with_stage3(
+    state: &AppState,
+    body: &ChatRequest,
+    attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
+) -> Result<(RouteRequest, DateTime<Utc>, Stage3), ApiError> {
     let thread = state
         .store
         .get_thread(body.thread_id)
@@ -190,7 +199,7 @@ pub(crate) async fn build_request_with(
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;
-    Ok((request, thread.updated_at))
+    Ok((request, thread.updated_at, routing.stage3))
 }
 
 /// A turn's domains and recall, decided by [`explicit_routing`] or [`auto_routing`].

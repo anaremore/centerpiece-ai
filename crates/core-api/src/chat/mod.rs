@@ -144,10 +144,16 @@ pub(crate) async fn prepare_voice_request(
     thread_id: Uuid,
     transcript: &str,
     allow_vault: bool,
-) -> Result<core_router::RouteRequest, crate::error::ApiError> {
+) -> Result<(core_router::RouteRequest, bool), crate::error::ApiError> {
     let body = ChatRequest::for_voice(thread_id, transcript.to_owned(), allow_vault);
-    let (req, _) = request::build_request_with(state, &body, None).await?;
-    Ok(req)
+    let (req, _, stage3) = request::build_request_with_stage3(state, &body, None).await?;
+    let needs_web_search = match stage3 {
+        intent::Stage3::Answered(verdict) => {
+            verdict.intent == intent::Intent::World && verdict.needs_web_search
+        }
+        intent::Stage3::Skipped | intent::Stage3::Unavailable => true,
+    };
+    Ok((req, needs_web_search))
 }
 
 const fn yes() -> bool {

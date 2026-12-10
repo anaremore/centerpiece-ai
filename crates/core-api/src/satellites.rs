@@ -122,10 +122,12 @@ pub const MAX_SATELLITES: usize = 16;
 pub const MAX_CAPTURE_BYTES: usize = 30 * SATELLITE_BYTES_PER_SECOND;
 /// Longest reply a satellite speaks, in characters (longer replies are cut).
 pub const MAX_SPOKEN_CHARS: usize = 1200;
-/// Bound on a local chat answer for a satellite.
-const MAX_CHAT_TOKENS: u32 = 400;
+/// Bound on a local chat answer for a satellite (brief spoken answers so clause 1 starts TTS fast).
+const MAX_CHAT_TOKENS: u32 = 180;
 /// Bound on an isolated `DomainTag::Public` cloud voice answer (1-2 crisp spoken sentences).
 const MAX_VOICE_CLOUD_TOKENS: u32 = 120;
+/// Concise spoken-output system prompt for local voice satellite turns.
+const VOICE_LOCAL_SYSTEM_PROMPT: &str = "You are answering aloud on a home voice speaker. Reply in 1 to 2 short spoken sentences with the direct answer in the first clause. Plain English only: no markdown, no bullets, no URLs, and no filler.";
 /// Strict spoken-output system prompt for isolated `DomainTag::Public` cloud voice queries
 /// (stocks, sports schedules, foreign-city weather, store hours, open-world facts).
 const VOICE_CLOUD_SYSTEM_PROMPT: &str = "You are answering aloud on a home voice speaker. Use web search whenever the question asks for live or current facts (stock prices, sports schedules or scores, store hours, weather, news). Reply in 1 to 2 short spoken sentences (under 35 words). Put the direct answer in the first clause. Plain English only: no markdown, no bullets, no URLs, no Sources section, no citations, and no disclaimers.";
@@ -560,8 +562,8 @@ struct CaptureStep {
 
 /// Satellite room-mic endpointer parameters:
 /// - `min_speech_ms = 180`: ignore brief clicks/pops.
-/// - `trailing_silence_ms = 700`: crisp endpointing for voice commands (saves 400 ms per turn vs
-///   the previous 1 100 ms while staying comfortably above natural intra-word pauses).
+/// - `trailing_silence_ms = 550`: crisp endpointing for voice commands (saves 150 ms per turn vs
+///   the previous 700 ms and 550 ms vs 1 100 ms while staying above natural intra-word pauses).
 /// - `max_utterance_ms = 30_000`: aligns with `MAX_CAPTURE_BYTES` (30 s at 16 kHz i16).
 /// - `max_initial_silence_ms = 5_000`: cleanly close false wake-word triggers in 5 s.
 /// - `min_rms_threshold = 0.0025`: far-field ES7210 room-mic floor (`~82` / `32768`, ~4–5× above
@@ -571,7 +573,7 @@ fn satellite_endpointer() -> SpeechEndpointer {
     let config = EndpointerConfig {
         sample_rate_hz: 16_000,
         min_speech_ms: 180,
-        trailing_silence_ms: 700,
+        trailing_silence_ms: 550,
         max_utterance_ms: 30_000,
         max_initial_silence_ms: 5_000,
         min_rms_threshold: 0.0025,
@@ -2473,6 +2475,9 @@ impl SatelliteBrain for StateBrain {
             request.surface = TurnSurface::QuickChat;
             request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
+            if request.system_prompt.is_none() {
+                request.system_prompt = Some(VOICE_LOCAL_SYSTEM_PROMPT.to_owned());
+            }
             let request = crate::weather::with_satellite_weather_card(&self.state, request).await;
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
@@ -2519,7 +2524,7 @@ impl SatelliteBrain for StateBrain {
             // vault entity index + Stage 3 local intent + Layer B memory/task/calendar/email
             // retrieval + verified cards + shared tool offering + local ambient context).
             // On `Household` satellites (`allow_vault == false`), `use_memory` is forced false.
-            let request =
+            let (request, needs_web_search) =
                 crate::chat::prepare_voice_request(&self.state, thread_id, transcript, allow_vault)
                     .await
                     .map_err(|_| TurnError::ChatFailed)?;
@@ -2618,6 +2623,7 @@ impl SatelliteBrain for StateBrain {
                 .iter()
                 .all(|m| m.domain == DomainTag::Public);
             if pure_public
+                && needs_web_search
                 && no_private_memories
                 && !request.force_local_only
                 && !request.public_search_blocked
@@ -2668,6 +2674,9 @@ impl SatelliteBrain for StateBrain {
             request.surface = TurnSurface::QuickChat;
             request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
+            if request.system_prompt.is_none() {
+                request.system_prompt = Some(VOICE_LOCAL_SYSTEM_PROMPT.to_owned());
+            }
 
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
