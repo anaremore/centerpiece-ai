@@ -41,8 +41,8 @@ use crate::{
     },
     decode_wav_16k, encode_wav_pcm16_mono,
     layout::{VoiceComponent, VoiceLayout},
-    parse_voice_mix, KokoroEngine, ParakeetEngine, SpeechToText, TextToSpeech, VoiceError,
-    VoiceResult, DEFAULT_TTS_VOICE,
+    parse_voice_mix, KokoroEngine, ParakeetEngine, PiperEngine, SpeechToText, TextToSpeech,
+    VoiceError, VoiceResult, DEFAULT_TTS_VOICE, PIPER_DEFAULT_VOICE,
 };
 
 /// The speech-to-text model id in `/v1/models` (`discovery` counts `parakeet` as speech-to-text).
@@ -72,10 +72,13 @@ type SharedTts = Arc<StdMutex<Box<dyn TextToSpeech>>>;
 pub struct VoiceServerState {
     stt: Option<SharedStt>,
     tts: Option<SharedTts>,
+    fast_tts: Option<SharedTts>,
     voices: Arc<Vec<String>>,
     tts_rate: u32,
+    fast_tts_rate: u32,
     stt_permit: Arc<Semaphore>,
     tts_permit: Arc<Semaphore>,
+    fast_tts_permit: Arc<Semaphore>,
 }
 
 impl VoiceServerState {
@@ -86,11 +89,32 @@ impl VoiceServerState {
         Self {
             stt: stt.map(|stt| Arc::new(StdMutex::new(stt))),
             tts: tts.map(|tts| Arc::new(StdMutex::new(tts))),
+            fast_tts: None,
             voices: Arc::new(voices),
             tts_rate,
+            fast_tts_rate: 0,
             stt_permit: Arc::new(Semaphore::new(1)),
             tts_permit: Arc::new(Semaphore::new(1)),
+            fast_tts_permit: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Attaches an optional fast CPU TTS engine (e.g. Piper VITS ONNX) used for the default voice
+    /// and `piper_lessac` requests (~30-40x faster than CPU Kokoro, 0 MB GPU VRAM).
+    #[must_use]
+    pub fn with_fast_tts(mut self, fast_tts: Option<Box<dyn TextToSpeech>>) -> Self {
+        if let Some(engine) = fast_tts {
+            let mut voices = (*self.voices).clone();
+            for v in engine.voices() {
+                if !voices.contains(&v) {
+                    voices.push(v);
+                }
+            }
+            self.voices = Arc::new(voices);
+            self.fast_tts_rate = engine.sample_rate_hz();
+            self.fast_tts = Some(Arc::new(StdMutex::new(engine)));
+        }
+        self
     }
 }
 
@@ -384,13 +408,13 @@ fn validate_speech(
 }
 
 async fn speech(State(state): State<VoiceServerState>, body: Bytes) -> Response {
-    let Some(tts) = state.tts.clone() else {
+    if state.tts.is_none() && state.fast_tts.is_none() {
         return error(
             StatusCode::NOT_FOUND,
             "not_installed",
             "text-to-speech is not installed",
         );
-    };
+    }
     let Ok(request) = serde_json::from_slice::<SpeechRequest>(&body) else {
         return invalid("the body must be {model, input, voice, response_format, speed} JSON");
     };
@@ -401,16 +425,35 @@ async fn speech(State(state): State<VoiceServerState>, body: Bytes) -> Response 
     };
     drop(Zeroizing::new(request.input));
     let text = Zeroizing::new(text);
-    let Ok(Ok(permit)) =
-        tokio::time::timeout(QUEUE_WAIT, Arc::clone(&state.tts_permit).acquire_owned()).await
-    else {
+
+    // Prefer the fast CPU Piper engine when installed for the default voice or explicit
+    // `piper_lessac`, while preserving Kokoro for any explicitly chosen Kokoro voice.
+    let use_fast = state.fast_tts.is_some()
+        && (voice == PIPER_DEFAULT_VOICE || voice == DEFAULT_TTS_VOICE || state.tts.is_none());
+    let (tts, permit_sem, rate) = if use_fast {
+        (
+            state.fast_tts.clone().expect("checked above"),
+            Arc::clone(&state.fast_tts_permit),
+            state.fast_tts_rate,
+        )
+    } else {
+        let Some(tts) = state.tts.clone() else {
+            return error(
+                StatusCode::NOT_FOUND,
+                "not_installed",
+                "text-to-speech is not installed",
+            );
+        };
+        (tts, Arc::clone(&state.tts_permit), state.tts_rate)
+    };
+
+    let Ok(Ok(permit)) = tokio::time::timeout(QUEUE_WAIT, permit_sem.acquire_owned()).await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
             "text-to-speech is busy",
         );
     };
-    let rate = state.tts_rate;
     let result = tokio::task::spawn_blocking(move || -> VoiceResult<Zeroizing<Vec<u8>>> {
         let _permit = permit;
         let mut engine = tts
@@ -486,12 +529,14 @@ pub async fn serve_voice(
         } else {
             None
         };
-        Ok((stt, tts))
+        let fast_tts: Option<Box<dyn TextToSpeech>> = PiperEngine::load_optional(layout.root())?
+            .map(|engine| Box::new(engine) as Box<dyn TextToSpeech>);
+        Ok((stt, tts, fast_tts))
     })
     .await
     .map_err(|_| VoiceError::Runtime("loading the models panicked".to_owned()))??;
-    let (stt, tts) = loaded;
-    if stt.is_none() && tts.is_none() {
+    let (stt, tts, fast_tts) = loaded;
+    if stt.is_none() && tts.is_none() && fast_tts.is_none() {
         return Err(VoiceError::Missing(
             "no voice model is installed".to_owned(),
         ));
@@ -499,6 +544,7 @@ pub async fn serve_voice(
     info!(
         stt = stt.is_some(),
         tts = tts.is_some(),
+        fast_tts = fast_tts.is_some(),
         "voice models loaded"
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -508,10 +554,25 @@ pub async fn serve_voice(
         stdout.write_all(ready_line(addr).as_bytes())?;
         stdout.flush()?;
     }
-    let state = VoiceServerState::new(stt, tts);
-    // Warm up Kokoro's G2P dictionary and ONNX Runtime arena in the background right after `READY`
+    let state = VoiceServerState::new(stt, tts).with_fast_tts(fast_tts);
+    // Warm up fast Piper TTS (if installed) or Kokoro in the background right after `READY`
     // so the first live wake-word turn pays zero cold-start penalty without delaying startup.
-    if let (Some(tts_engine), Some(voice)) = (
+    if let Some(fast_engine) = state.fast_tts.clone() {
+        let permit_sem = Arc::clone(&state.fast_tts_permit);
+        tokio::spawn(async move {
+            let Ok(permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut engine = fast_engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = engine.synthesize("Hi.", PIPER_DEFAULT_VOICE, DEFAULT_KOKORO_SPEED);
+            })
+            .await;
+        });
+    } else if let (Some(tts_engine), Some(voice)) = (
         state.tts.clone(),
         state
             .voices

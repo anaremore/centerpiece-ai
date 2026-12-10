@@ -22,6 +22,7 @@ mod layout;
 mod mix;
 mod npy;
 mod parakeet;
+mod piper;
 mod server;
 mod wav;
 
@@ -39,6 +40,7 @@ pub use layout::{ort_dylib_name, VoiceComponent, VoiceLayout, STT_FILES, TTS_FIL
 pub use mix::{parse_voice_mix, VoiceMix, MAX_VOICE_MIX_PARTS};
 pub use npy::{read_voice_pack, read_voice_pack_names};
 pub use parakeet::{decode_tokens, parse_vocab, ParakeetEngine, PARAKEET_SAMPLE_RATE_HZ};
+pub use piper::{PiperEngine, PIPER_CONFIG_FILE, PIPER_DEFAULT_VOICE, PIPER_MODEL_FILE};
 pub use server::{
     loopback_bind, ready_line, router, serve_voice, VoiceServerState, KOKORO_MODEL_ID,
     MAX_SPEECH_BODY_BYTES, MAX_TRANSCRIPTION_BYTES, PARAKEET_MODEL_ID, READY_PREFIX,

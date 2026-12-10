@@ -2246,3 +2246,109 @@ fn satellite_chunker_splits_first_clause_early_and_never_packs() {
     spoken.retain(|s| !s.is_empty());
     assert_eq!(spoken, vec!["Here is the explanation."]);
 }
+
+/// Tier A privacy invariants for isolated `DomainTag::Public` cloud voice fallback:
+/// 1. Pure `Public` utterance with `Public = CloudAllowed` routes ONLY the isolated question to
+///    cloud on a zero-history ephemeral thread that is deleted immediately afterward.
+/// 2. Any personal-domain utterance (e.g. Calendar, Tasks, Finance, Email) NEVER reaches cloud
+///    even when `Public = CloudAllowed` (and even with `open_policy()`).
+/// 3. Pure `Public` utterance with `Public = LocalOnly` NEVER reaches cloud and falls back to
+///    local.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_public_cloud_fallback_enforces_strict_privacy_isolation() {
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(51),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+    };
+
+    // --- Case 1: Pure Public + Public=CloudAllowed -> isolated ephemeral cloud turn ---
+    let mut public_only_cloud = PrivacyPolicy::default();
+    public_only_cloud.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(public_only_cloud).await;
+    let brain = StateBrain::new(daemon.state.clone());
+
+    // Seed prior personal satellite history first to prove it is NOT leaked to cloud.
+    daemon.local.will_say("You have a dentist appointment at 3 PM.");
+    let _ = brain
+        .chat_local("what is on my calendar today", &satellite)
+        .await
+        .expect("local calendar turn");
+    assert!(daemon.cloud.requests().is_empty(), "calendar turn must stay local");
+    daemon.local.clear_requests();
+    daemon.cloud.clear_requests();
+
+    // Now ask a pure Public open-world question via streaming satellite turn.
+    daemon.cloud.will_say("NVIDIA is trading around 135 dollars.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("what is nvidia trading at right now", &satellite, tx)
+        .await
+        .expect("public cloud stream");
+    let mut spoken = String::new();
+    while let Some(chunk) = rx.recv().await {
+        spoken.push_str(&chunk);
+    }
+    assert_eq!(spoken, "NVIDIA is trading around 135 dollars.");
+    assert_eq!(daemon.cloud.requests().len(), 1, "pure public turn uses cloud");
+    assert!(daemon.local.requests().is_empty(), "local model was not invoked");
+
+    // Verify zero prior satellite history leaked into the cloud request body.
+    let cloud_req = format!("{:?}", daemon.cloud.requests()[0]);
+    assert!(
+        !cloud_req.contains("dentist"),
+        "ephemeral cloud turn must NOT include prior satellite thread history: {cloud_req}"
+    );
+
+    // Verify ephemeral thread was deleted immediately after the turn.
+    let threads = daemon.store.list_threads(50).await.expect("threads");
+    assert!(
+        !threads.iter().any(|t| t.title == "Voice public lookup"),
+        "ephemeral public lookup thread must be deleted after turn"
+    );
+
+    // --- Case 2: Personal domain utterance NEVER goes to cloud even when Public=CloudAllowed ---
+    daemon.cloud.clear_requests();
+    daemon.local.clear_requests();
+    daemon.local.will_say("Your next meeting is at 2 PM.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("check my calendar for meetings", &satellite, tx)
+        .await
+        .expect("personal turn stays local");
+    let mut personal_reply = String::new();
+    while let Some(chunk) = rx.recv().await {
+        personal_reply.push_str(&chunk);
+    }
+    assert_eq!(personal_reply, "Your next meeting is at 2 PM.");
+    assert!(
+        daemon.cloud.requests().is_empty(),
+        "personal calendar turn must NEVER hit cloud"
+    );
+    assert_eq!(daemon.local.requests().len(), 1);
+
+    // --- Case 3: Pure Public with Public=LocalOnly NEVER reaches cloud ---
+    let mut strict_local = PrivacyPolicy::default();
+    strict_local.set_policy(DomainTag::Public, DomainPolicy::LocalOnly);
+    let local_daemon = crate::test_support::TestDaemon::with_policy(strict_local).await;
+    let local_brain = StateBrain::new(local_daemon.state.clone());
+    local_daemon.local.will_say("Paris is the capital of France.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    local_brain
+        .chat_local_stream("what is the capital of france", &satellite, tx)
+        .await
+        .expect("strict local stream");
+    let mut local_reply = String::new();
+    while let Some(chunk) = rx.recv().await {
+        local_reply.push_str(&chunk);
+    }
+    assert_eq!(local_reply, "Paris is the capital of France.");
+    assert!(
+        local_daemon.cloud.requests().is_empty(),
+        "Public=LocalOnly must fail closed to local"
+    );
+    assert_eq!(local_daemon.local.requests().len(), 1);
+}

@@ -293,7 +293,7 @@ fn consume_unit_suffix(chars: &[char], mut i: usize, out: &mut String) -> usize 
         let next = chars.get(look).copied();
         let after_is_alpha = chars.get(look + 1).is_some_and(|c| c.is_ascii_alphabetic());
         if !after_is_alpha && matches!(next, Some('F' | 'f')) {
-            out.push_str(" degrees Fahrenheit");
+            out.push_str(" degrees");
             return look + 1;
         }
         if !after_is_alpha && matches!(next, Some('C' | 'c')) {
@@ -533,11 +533,11 @@ mod tests {
         assert_eq!(normalize_for_speech("At 5:00"), "At five o'clock");
         assert_eq!(
             normalize_for_speech("It is 72°F outside, low of -5°C."),
-            "It is seventy two degrees Fahrenheit outside, low of minus five degrees Celsius."
+            "It is seventy two degrees outside, low of minus five degrees Celsius."
         );
         assert_eq!(
             normalize_for_speech("Use 195-205°F water at 30% volume."),
-            "Use one hundred ninety five to two hundred five degrees Fahrenheit water at thirty percent volume."
+            "Use one hundred ninety five to two hundred five degrees water at thirty percent volume."
         );
         assert_eq!(
             normalize_for_speech("Today is December 9th, 98.6 degrees."),

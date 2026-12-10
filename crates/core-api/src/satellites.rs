@@ -123,6 +123,11 @@ pub const MAX_CAPTURE_BYTES: usize = 30 * SATELLITE_BYTES_PER_SECOND;
 pub const MAX_SPOKEN_CHARS: usize = 1200;
 /// Bound on a local chat answer for a satellite.
 const MAX_CHAT_TOKENS: u32 = 400;
+/// Bound on an isolated `DomainTag::Public` cloud voice answer (1-2 crisp spoken sentences).
+const MAX_VOICE_CLOUD_TOKENS: u32 = 120;
+/// Strict spoken-output system prompt for isolated `DomainTag::Public` cloud voice queries
+/// (stocks, sports schedules, foreign-city weather, store hours, open-world facts).
+const VOICE_CLOUD_SYSTEM_PROMPT: &str = "You are answering aloud on a home voice speaker. Reply in 1 to 2 short spoken sentences (under 35 words). Put the direct answer in the first clause. Plain English only: no markdown, no bullets, no URLs, no citations, and no disclaimers.";
 /// Longest text put into one pipeline event (the codec's string limit, with room to spare).
 const MAX_EVENT_TEXT_BYTES: usize = MAX_STRING_LEN - 24;
 /// Bound on waiting for the voice loop to start a test chime.
@@ -1765,6 +1770,91 @@ impl StateBrain {
         threads.insert(satellite.id.clone(), thread.id);
         Ok(thread.id)
     }
+
+    /// Runs a strictly `DomainTag::Public`, zero-history, text-only cloud voice turn on an
+    /// ephemeral thread (`locked_local = false`) that is deleted immediately afterward. Returns
+    /// `Err(())` without having emitted any tokens if cloud is unavailable or fails before first
+    /// token, so the caller falls back cleanly to local `qwen3:8b`.
+    async fn try_public_cloud_stream(
+        &self,
+        transcript: &str,
+        deltas: &mpsc::Sender<String>,
+    ) -> Result<(), ()> {
+        if self.state.router.cloud_info().is_none() {
+            return Err(());
+        }
+        let now = Utc::now();
+        let ephemeral_id = Uuid::new_v4();
+        let thread = ChatThread {
+            id: ephemeral_id,
+            title: "Voice public lookup".to_owned(),
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            // Marked archived from creation so even a barge-in abort mid-turn never leaves a
+            // visible orphan thread in the UI; deleted immediately on normal exit below.
+            archived_at: Some(now),
+            space_id: None,
+        };
+        self.state
+            .store
+            .create_thread(&thread)
+            .await
+            .map_err(|_| ())?;
+
+        let mut request = RouteRequest::new(
+            ephemeral_id,
+            transcript.to_owned(),
+            [DomainTag::Public],
+            TrustTaint::TrustedUser,
+        );
+        // ForceCloud avoids starting a duplicate local inference on the ephemeral thread if cloud
+        // fails or is rate-limited; PrivacyPolicy / CloudCleared is still strictly enforced.
+        request.target = RouteTarget::ForceCloud;
+        request.surface = TurnSurface::QuickChat;
+        request.effort = ReasoningEffort::Off;
+        request.max_tokens = Some(MAX_VOICE_CLOUD_TOKENS);
+        request.system_prompt = Some(VOICE_CLOUD_SYSTEM_PROMPT.to_owned());
+
+        let outcome = async {
+            let _foreground_guard = self.state.router.begin_foreground_turn();
+            let mut stream = self
+                .state
+                .router
+                .route_stream(request)
+                .await
+                .map_err(|_| ())?;
+            if stream.decision.backend != SelectedBackend::Cloud {
+                // No cloud backend selected; let the caller run on the normal local satellite
+                // thread so local history and tools stay intact.
+                return Err(());
+            }
+            let mut sent_any = false;
+            while let Some(chunk) = stream.next_chunk().await {
+                match chunk {
+                    Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                        sent_any = true;
+                        let _ = deltas.send(delta).await;
+                    }
+                    Ok(StreamChunk::Done) => break,
+                    Ok(_) => {}
+                    Err(_) => return if sent_any { Ok(()) } else { Err(()) },
+                }
+            }
+            stream.settle_usage().await;
+            if sent_any {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        .await;
+
+        let _ = self.state.store.delete_thread(ephemeral_id).await;
+        outcome
+    }
 }
 
 #[async_trait]
@@ -1910,7 +2000,9 @@ impl SatelliteBrain for StateBrain {
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
             let thread_id = self.thread_for(satellite).await?;
-            let mut domains = crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
+            let base_domains =
+                crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
+            let mut domains = base_domains.clone();
             domains.insert(DomainTag::Audio);
             // Room audio and spoken commands never leave the LAN: locked before anything routes it.
             let context = TaintedContext::new_multi(
@@ -1947,6 +2039,25 @@ impl SatelliteBrain for StateBrain {
                     allow_spotify && tool.server_id == crate::spotify_tools::SPOTIFY_SERVER_ID;
                 is_local || is_allowed_spotify
             });
+
+            // Isolated `DomainTag::Public` cloud voice fallback (ADR-057 Public amendment):
+            // When the utterance touches strictly `{DomainTag::Public}` (zero personal domains),
+            // `Settings -> Privacy -> Public == CloudAllowed`, no local tool matched, and no
+            // pre-hydrated home weather card already answered it, route ONLY the isolated text
+            // question on an ephemeral zero-history thread (never audio, never personal history)
+            // with a strict 1-2 sentence spoken format. Falls back seamlessly to local on error.
+            let pure_public = !base_domains.is_empty()
+                && base_domains.iter().all(|d| *d == DomainTag::Public);
+            if pure_public
+                && policy.policy_for(DomainTag::Public) == core_types::DomainPolicy::CloudAllowed
+                && offered.is_empty()
+                && request.verified_cards.is_empty()
+            {
+                if let Ok(()) = self.try_public_cloud_stream(transcript, &deltas).await {
+                    drop(deltas);
+                    return Ok(());
+                }
+            }
             let mut request = request;
             if !offered.is_empty() {
                 request.on_device_tools =
