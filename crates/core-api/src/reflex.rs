@@ -153,6 +153,21 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
             if let Some(play) = spotify_play_action(utterance) {
                 return Some(play);
             }
+            if let Some(delta) = relative_volume_change(utterance) {
+                let mut arguments = Map::new();
+                arguments.insert("action".to_owned(), json!("volume"));
+                arguments.insert("volume_change".to_owned(), json!(delta));
+                return Some(ReflexAction {
+                    server: SPOTIFY_SERVER_ID,
+                    tool: CONTROL,
+                    arguments,
+                    confirmation: if delta > 0 {
+                        "Turned the volume up.".to_owned()
+                    } else {
+                        "Turned the volume down.".to_owned()
+                    },
+                });
+            }
             let percent = volume_percent(utterance)?;
             let mut arguments = Map::new();
             arguments.insert("action".to_owned(), json!("volume"));
@@ -251,6 +266,10 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
         .map(|d| format!(" on {d}"))
         .unwrap_or_default();
     let confirmation = match query {
+        // Ambiguous pronoun/placeholder queries ("play that song", "play it") must fall through
+        // to the model for clarification rather than searching Spotify for the literal words.
+        "it" | "this" | "that" | "that song" | "this song" | "that track" | "this track"
+        | "the song" | "a song" | "that one" | "this one" => return None,
         "" | "music" | "some music" | "something" | "spotify" => {
             if on_suffix.is_empty() {
                 "Playing.".to_owned()
@@ -273,6 +292,33 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
         arguments,
         confirmation,
     })
+}
+
+/// Relative Spotify volume step (`+15` / `-15`) for "turn the volume up/down", "volume up/down",
+/// "louder", "quieter", "turn it up/down".
+fn relative_volume_change(utterance: &str) -> Option<i8> {
+    match utterance {
+        "turn the volume up"
+        | "turn up the volume"
+        | "turn volume up"
+        | "turn up volume"
+        | "volume up"
+        | "louder"
+        | "turn it up"
+        | "turn the music up"
+        | "turn up the music" => Some(15),
+        "turn the volume down"
+        | "turn down the volume"
+        | "turn volume down"
+        | "turn down volume"
+        | "volume down"
+        | "quieter"
+        | "softer"
+        | "turn it down"
+        | "turn the music down"
+        | "turn down the music" => Some(-15),
+        _ => None,
+    }
 }
 
 /// `volume 30`, `volume 30%`, `volume to 30 percent`, `set volume to 30%`, `set the volume to 30`.

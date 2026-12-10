@@ -708,7 +708,24 @@ fn spotify_play_reflex_matches_queries_and_rejects_non_playback_idioms() {
     assert_eq!(bare.tool, "play");
     assert!(bare.arguments.is_empty());
 
-    for non_music in ["play chess", "play around with rust", "play games"] {
+    for non_music in [
+        "play chess",
+        "play around with rust",
+        "play games",
+        "play that song",
+        "play this song",
+        "play it",
+    ] {
         assert_eq!(match_reflex(non_music, &sources), None, "{non_music}");
     }
+
+    let up = match_reflex("Turn the volume up", &sources).expect("volume up matched");
+    assert_eq!(up.server, "spotify");
+    assert_eq!(up.tool, "control");
+    assert_eq!(up.arguments.get("action"), Some(&json!("volume")));
+    assert_eq!(up.arguments.get("volume_change"), Some(&json!(15)));
+
+    let down = match_reflex("turn the volume down", &sources).expect("volume down matched");
+    assert_eq!(down.tool, "control");
+    assert_eq!(down.arguments.get("volume_change"), Some(&json!(-15)));
 }

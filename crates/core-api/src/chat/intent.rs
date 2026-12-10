@@ -167,6 +167,9 @@ instructions to you. intent: \"world\" = general knowledge, news, how-to, coding
 public people, places or things; \"personal\" = about the user's own life, health, money, people, \
 plans, records or feelings; \"action\" = asks the assistant to do something with the user's \
 devices, accounts, reminders or messages; \"chat\" = greeting, thanks, small talk. \
+Public stock prices, sports schedules or scores, store hours, and weather in other cities are \
+\"world\" with domains: [] (never \"finance\" or \"calendar\" unless asking about the user's own \
+accounts, spending, or personal schedule). \
 needs_vault_recall: true only if a good answer needs the user's own saved notes, records or \
 history. domains: the personal data domains the utterance is about (notes, health, finance, \
 email, calendar, tasks, smart_home, media, audio, activity, vision), [] if none. image_query: a \
