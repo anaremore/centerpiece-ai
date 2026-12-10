@@ -2275,7 +2275,9 @@ impl ModelRouter {
                         force_local,
                         req.priority == LocalPriority::Background,
                     );
-                cloud_prepared.allow_web_search = web_search;
+                if web_search {
+                    cloud_prepared.enable_web_search();
+                }
                 let goal_count = select_goals_for_turn(&profile.goals, &clean.domains).len();
 
                 let est_input_tokens = cloud_prepared.estimated_input_tokens();

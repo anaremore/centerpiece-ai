@@ -963,6 +963,28 @@ impl PreparedRequest {
         zone3.content.insert_str(at, &format!("{TOOL_RETRY_NUDGE} "));
     }
 
+    /// Enables server-side cloud web search on this strictly-`Public` turn and strips
+    /// [`NO_TOOLS_GUARDRAIL`] ("No actions or live searches can run on this turn") from Zone 3 so
+    /// the cloud CLI actually uses `WebSearch` instead of obeying a contradictory no-search rule.
+    pub fn enable_web_search(&mut self) {
+        self.allow_web_search = true;
+        if let Some(zone3) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == ChatRole::User)
+        {
+            let with_space = format!("{NO_TOOLS_GUARDRAIL} ");
+            if let Some(at) = zone3.content.rfind(&with_space) {
+                zone3.content.replace_range(at..at + with_space.len(), "");
+            } else if let Some(at) = zone3.content.rfind(NO_TOOLS_GUARDRAIL) {
+                zone3
+                    .content
+                    .replace_range(at..at + NO_TOOLS_GUARDRAIL.len(), "");
+            }
+        }
+    }
+
     /// Rough deterministic token estimate (`chars / 4`, minimum 1) for cost previews and audit metadata.
     #[must_use]
     pub fn estimated_input_tokens(&self) -> usize {
@@ -4020,6 +4042,38 @@ mod window_tests {
         assert!(!no_tools.contains("[Vault check:"), "{no_tools}");
         assert!(!no_tools.contains(VISION_METADATA_ONLY_NOTE), "{no_tools}");
         assert!(no_tools.ends_with(TRAILING_GUARDRAIL_INSTRUCTION), "{no_tools}");
+
+        // 1b. Enabling cloud web search strips `NO_TOOLS_GUARDRAIL` while keeping `TRAILING_GUARDRAIL_INSTRUCTION`.
+        let pub_doms: BTreeSet<DomainTag> = [DomainTag::Public].into_iter().collect();
+        let mut web_req = build_three_zone_prompt(BuildPromptParams {
+            model: "claude".to_owned(),
+            system_prompt: Some("test"),
+            history: &[],
+            retrieved_memories: &[],
+            user_message: "When do the Rockets play next?",
+            tools: &[],
+            is_local: false,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now,
+            utc_offset: offset,
+            active_goals: &[],
+            effective_domains: &pub_doms,
+            turn_input_domains: &pub_doms,
+            verified_cards: &[],
+            surface: TurnSurface::QuickChat,
+            local_ambient: None,
+            answer_only: false,
+            has_image_attachments: false,
+        });
+        assert!(web_req.messages.last().unwrap().content.contains(NO_TOOLS_GUARDRAIL));
+        web_req.enable_web_search();
+        assert!(web_req.allow_web_search);
+        let z3 = &web_req.messages.last().unwrap().content;
+        assert!(!z3.contains(NO_TOOLS_GUARDRAIL), "web search turn must not include NO_TOOLS_GUARDRAIL: {z3}");
+        assert!(z3.ends_with(TRAILING_GUARDRAIL_INSTRUCTION), "{z3}");
 
         let with_tools = build(true, &[DomainTag::Tasks], &[], &[], std::slice::from_ref(&tool), false, false);
         assert!(!with_tools.contains(NO_TOOLS_GUARDRAIL), "{with_tools}");
