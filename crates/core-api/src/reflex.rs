@@ -42,6 +42,9 @@ const NOT_SINGLE_INTENT: &[&str] = &[
 
 /// Words that end a Hue target phrase without being part of a name ("the office lights").
 const LIGHT_WORDS: &[&str] = &["lights", "light", "lamps"];
+/// Words that can end a verbless Hue command (`"desk lamp off"`), including singular `"lamp"`
+/// without treating `"lamp"` as a strippable room suffix in [`resolve_entity`].
+const COMMAND_LIGHT_WORDS: &[&str] = &["lights", "light", "lamps", "lamp"];
 
 /// One call the reflex path runs, and what it says when the call succeeded.
 #[derive(Debug, Clone, PartialEq)]
@@ -562,7 +565,10 @@ fn trailing_percent(text: &str, min: u8) -> Option<(&str, u8)> {
 enum LightOp {
     Switch(bool),
     Brightness(u8),
+    BrightnessDelta(i8),
     Color(String),
+    ColorTempK(u16),
+    BrightnessAndColor { brightness: u8, color: String },
 }
 
 /// One way of reading a Hue command; a message can have more than one ("turn office warm
@@ -589,14 +595,54 @@ fn hue_action(utterance: &str, snapshots: &[HueSnapshot]) -> Option<ReflexAction
     }
 }
 
+/// Strips leading `"the lights in "` / `"lights in "` / `"the lamp in "` from a Hue target so
+/// `"turn off the lights in the office"` resolves cleanly to `"the office"`.
+fn clean_hue_target(raw: &str) -> &str {
+    let t = raw.trim();
+    for prefix in [
+        "the lights in ",
+        "lights in ",
+        "the light in ",
+        "light in ",
+        "the lamps in ",
+        "lamps in ",
+        "the lamp in ",
+        "lamp in ",
+    ] {
+        if let Some(room) = t.strip_prefix(prefix) {
+            return room.trim();
+        }
+    }
+    t
+}
+
+/// Parses a trailing Kelvin temperature (`2700k`, `3000 kelvin`, `4000 k`) clamped to 2000–6500K.
+fn trailing_kelvin(text: &str) -> Option<(&str, u16)> {
+    let trimmed = text.trim_end();
+    let (rest, raw_num) = if let Some(before) = trimmed.strip_suffix(" kelvin") {
+        before.trim_end().rsplit_once(' ')?
+    } else if let Some(before) = trimmed.strip_suffix(" k") {
+        before.trim_end().rsplit_once(' ')?
+    } else {
+        let (r, last) = trimmed.rsplit_once(' ')?;
+        let num = last.strip_suffix('k')?;
+        (r, num)
+    };
+    if raw_num.len() != 4 || !raw_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let k: u16 = raw_num.parse().ok()?;
+    (2000..=6500).contains(&k).then_some((rest.trim_end(), k))
+}
+
 fn hue_parses(u: &str) -> Vec<HueParse> {
     let mut out = Vec::new();
     let light = |target: &str, op: LightOp| HueParse::Light {
-        target: target.trim().to_owned(),
+        target: clean_hue_target(target).to_owned(),
         op,
     };
 
-    // On / off: "turn off X", "switch on X", "turn X off", "X lights off".
+    // On / off: "turn off X", "switch on X", "turn X off", "shut X off", "X lights off".
     for (prefix, on) in [
         ("turn off ", false),
         ("switch off ", false),
@@ -610,7 +656,7 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
     }
     for (suffix, on) in [(" off", false), (" on", true)] {
         if let Some(head) = u.strip_suffix(suffix) {
-            for prefix in ["turn ", "switch "] {
+            for prefix in ["turn ", "switch ", "shut "] {
                 if let Some(target) = head.strip_prefix(prefix) {
                     out.push(light(target, LightOp::Switch(on)));
                 }
@@ -621,16 +667,130 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
         }
     }
 
-    // Brightness: "dim X to 30%", "set X brightness to 40%", "set X to 40%", "X lights 50%".
+    // Named brightness shortcuts: "set X to full/half/minimum brightness", "X full brightness".
+    for (phrase, pct) in [
+        ("full brightness", 100u8),
+        ("max brightness", 100u8),
+        ("maximum brightness", 100u8),
+        ("half brightness", 50u8),
+        ("minimum brightness", 1u8),
+        ("lowest brightness", 1u8),
+    ] {
+        if let Some(rest) = u.strip_suffix(phrase) {
+            let head = rest.trim_end().strip_suffix(" to").unwrap_or(rest.trim_end()).trim_end();
+            let target = head
+                .strip_prefix("set ")
+                .or_else(|| head.strip_prefix("make "))
+                .unwrap_or(head);
+            if !target.is_empty() {
+                out.push(light(target, LightOp::Brightness(pct)));
+            }
+        }
+    }
+
+    // Relative brightness: "dim X", "brighten X", "dim X by 20%", "make X dimmer/brighter".
+    for (prefix, sign) in [("dim ", -1i8), ("brighten ", 1i8)] {
+        if let Some(rest) = u.strip_prefix(prefix) {
+            if let Some((before_pct, pct)) = trailing_percent(rest, 1) {
+                if let Some(target) = before_pct.strip_suffix(" by") {
+                    let step = i8::try_from(pct.min(99)).unwrap_or(20) * sign;
+                    out.push(light(target, LightOp::BrightnessDelta(step)));
+                }
+            } else {
+                // Bare "dim office" / "brighten living room" (no trailing percent) -> ±20%.
+                out.push(light(rest, LightOp::BrightnessDelta(20 * sign)));
+            }
+        }
+    }
+    for (suffix, delta) in [(" dimmer", -20i8), (" brighter", 20i8)] {
+        if let Some(head) = u.strip_suffix(suffix) {
+            let target = head
+                .strip_prefix("make ")
+                .or_else(|| head.strip_prefix("turn "))
+                .unwrap_or(head);
+            out.push(light(target, LightOp::BrightnessDelta(delta)));
+        }
+    }
+
+    // Relative white temperature: "make X warmer/cooler".
+    for (suffix, color) in [(" warmer", "warm white"), (" cooler", "cool white")] {
+        if let Some(head) = u.strip_suffix(suffix) {
+            if let Some(target) = head
+                .strip_prefix("make ")
+                .or_else(|| head.strip_prefix("turn "))
+            {
+                out.push(light(target, LightOp::Color(color.to_owned())));
+            }
+        }
+    }
+
+    // Absolute Kelvin: "set X to 2700k", "make X 3000 kelvin".
+    if let Some((rest, k)) = trailing_kelvin(u) {
+        let head = rest.strip_suffix(" to").unwrap_or(rest).trim_end();
+        if let Some(target) = head
+            .strip_prefix("set ")
+            .or_else(|| head.strip_prefix("make "))
+            .or_else(|| head.strip_prefix("turn "))
+            .or_else(|| head.strip_prefix("change "))
+        {
+            out.push(light(target, LightOp::ColorTempK(k)));
+        } else if ends_with_light_word(head) {
+            out.push(light(head, LightOp::ColorTempK(k)));
+        }
+    }
+
+    // Brightness (and combined brightness + color):
+    // "dim X to 30%", "set X to 40%", "set X 40%", "turn X down to 30%",
+    // "set X to warm white at 30%", "make X purple at 50%", "X lights 50%".
     if let Some((rest, pct)) = trailing_percent(u, 1) {
         let (head, had_to) = match rest.strip_suffix(" to") {
             Some(head) => (head, true),
             None => (rest, false),
         };
-        if let Some(target) = head.strip_prefix("dim ").or_else(|| head.strip_prefix("brighten ")) {
-            out.push(light(target, LightOp::Brightness(pct)));
-        } else if let Some(after) = head.strip_prefix("set ") {
-            if had_to {
+        let (head_at, had_at) = match rest.strip_suffix(" at") {
+            Some(h) => (h, true),
+            None => (rest, false),
+        };
+        // Combined color + brightness: "set office to warm white at 30%" or "office purple 50%".
+        let combo_base = if had_at { head_at } else { rest };
+        for (color_rest, color) in color_splits(combo_base) {
+            let target = color_rest
+                .strip_prefix("make ")
+                .or_else(|| color_rest.strip_prefix("turn "))
+                .or_else(|| color_rest.strip_prefix("change ").and_then(|a| a.strip_suffix(" to")))
+                .or_else(|| color_rest.strip_prefix("set ").map(|a| a.strip_suffix(" to").unwrap_or(a)));
+            if let Some(target) = target {
+                out.push(light(
+                    target,
+                    LightOp::BrightnessAndColor {
+                        brightness: pct,
+                        color,
+                    },
+                ));
+            } else if ends_with_light_word(color_rest.strip_suffix(" to").unwrap_or(color_rest)) {
+                out.push(light(
+                    color_rest.strip_suffix(" to").unwrap_or(color_rest),
+                    LightOp::BrightnessAndColor {
+                        brightness: pct,
+                        color,
+                    },
+                ));
+            }
+        }
+        if let Some(target) = head
+            .strip_prefix("dim ")
+            .or_else(|| head.strip_prefix("brighten "))
+        {
+            if !target.ends_with(" by") {
+                out.push(light(target, LightOp::Brightness(pct)));
+            }
+        } else if had_to {
+            if let Some(target) = head
+                .strip_prefix("turn ")
+                .and_then(|a| a.strip_suffix(" down").or_else(|| a.strip_suffix(" up")))
+            {
+                out.push(light(target, LightOp::Brightness(pct)));
+            } else if let Some(after) = head.strip_prefix("set ") {
                 let target = after
                     .strip_prefix("the brightness of ")
                     .or_else(|| after.strip_prefix("brightness of "))
@@ -638,6 +798,9 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
                     .unwrap_or(after);
                 out.push(light(target, LightOp::Brightness(pct)));
             }
+        } else if let Some(after) = head.strip_prefix("set ") {
+            let target = after.strip_suffix(" brightness").unwrap_or(after);
+            out.push(light(target, LightOp::Brightness(pct)));
         } else if let Some(target) = head.strip_suffix(" brightness") {
             out.push(light(target, LightOp::Brightness(pct)));
         } else if ends_with_light_word(head) {
@@ -645,14 +808,18 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
         }
     }
 
-    // Color: "make X purple", "turn X blue", "set X to warm white", "X lights warm white".
+    // Color: "make X purple", "turn X [to] blue", "change X to gold", "set X [to] warm white",
+    // "X lights warm white".
     for (rest, color) in color_splits(u) {
-        if let Some(target) = rest.strip_prefix("make ").or_else(|| rest.strip_prefix("turn ")) {
-            out.push(light(target, LightOp::Color(color.clone())));
-        } else if let Some(target) = rest
-            .strip_prefix("set ")
-            .and_then(|after| after.strip_suffix(" to"))
+        if let Some(target) = rest
+            .strip_prefix("make ")
+            .or_else(|| rest.strip_prefix("turn "))
+            .or_else(|| rest.strip_prefix("change "))
         {
+            let target = target.strip_suffix(" to").unwrap_or(target);
+            out.push(light(target, LightOp::Color(color.clone())));
+        } else if let Some(after) = rest.strip_prefix("set ") {
+            let target = after.strip_suffix(" to").unwrap_or(after);
             out.push(light(target, LightOp::Color(color.clone())));
         } else if ends_with_light_word(rest.strip_suffix(" to").unwrap_or(rest)) {
             out.push(light(
@@ -662,8 +829,12 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
         }
     }
 
-    // Scenes: "activate Relax", "activate the Relax scene in Living room".
-    if let Some(rest) = u.strip_prefix("activate ") {
+    // Scenes:
+    // - "activate Relax [in Living room]"
+    // - "turn on Relax [in Living room]"
+    // - "set <room> to <scene>" / "put <room> on <scene>"
+    // - "<scene> mode [in <room>]"
+    let mut push_scene_with_in = |rest: &str| {
         out.push(HueParse::Scene {
             scene: scene_name(rest),
             room: None,
@@ -677,6 +848,33 @@ fn hue_parses(u: &str) -> Vec<HueParse> {
             });
             at = split + 4;
         }
+    };
+    if let Some(rest) = u.strip_prefix("activate ") {
+        push_scene_with_in(rest);
+    }
+    if let Some(rest) = u.strip_prefix("turn on ") {
+        push_scene_with_in(rest);
+    }
+    if let Some((room_part, scene_part)) = u
+        .strip_prefix("set ")
+        .and_then(|r| r.split_once(" to "))
+        .or_else(|| u.strip_prefix("put ").and_then(|r| r.split_once(" on ")))
+    {
+        out.push(HueParse::Scene {
+            scene: scene_name(scene_part),
+            room: Some(clean_hue_target(room_part).to_owned()),
+        });
+    }
+    if let Some(before_mode) = u.strip_suffix(" mode") {
+        out.push(HueParse::Scene {
+            scene: scene_name(before_mode),
+            room: None,
+        });
+    } else if let Some((scene_part, room_part)) = u.split_once(" mode in ") {
+        out.push(HueParse::Scene {
+            scene: scene_name(scene_part),
+            room: Some(clean_hue_target(room_part).to_owned()),
+        });
     }
     out.retain(|parse| match parse {
         HueParse::Light { target, .. } => !target.is_empty(),
@@ -696,7 +894,7 @@ fn scene_name(phrase: &str) -> String {
 fn ends_with_light_word(phrase: &str) -> bool {
     phrase
         .rsplit_once(' ')
-        .is_some_and(|(head, last)| !head.trim().is_empty() && LIGHT_WORDS.contains(&last))
+        .is_some_and(|(head, last)| !head.trim().is_empty() && COMMAND_LIGHT_WORDS.contains(&last))
 }
 
 /// Every split of `u` into `(rest, color)` whose last one or two words are a named Hue color
@@ -809,9 +1007,22 @@ fn resolve_light(target: &str, op: &LightOp, snapshots: &[HueSnapshot]) -> Optio
             arguments.insert("brightness".to_owned(), json!(pct));
             format!("at {pct}%")
         }
+        LightOp::BrightnessDelta(delta) => {
+            arguments.insert("brightness_delta".to_owned(), json!(delta));
+            if *delta < 0 { "dimmer" } else { "brighter" }.to_owned()
+        }
         LightOp::Color(color) => {
             arguments.insert("color".to_owned(), json!(color));
             color.clone()
+        }
+        LightOp::ColorTempK(k) => {
+            arguments.insert("color_temp_k".to_owned(), json!(k));
+            format!("{k}K")
+        }
+        LightOp::BrightnessAndColor { brightness, color } => {
+            arguments.insert("brightness".to_owned(), json!(brightness));
+            arguments.insert("color".to_owned(), json!(color));
+            format!("{color} at {brightness}%")
         }
     };
     Some(ReflexAction {
@@ -1110,6 +1321,105 @@ fn fmt_num(v: f64) -> String {
     } else {
         let s = format!("{rounded:.4}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Zero-LLM spoken Hue status answers directly from in-RAM [`HueSnapshot`]s:
+/// - Whole-home: `"which lights are on?"`, `"what lights are on?"`, `"are any lights on?"`
+///   (names active rooms aloud so headless voice satellites answer in `< 1 ms`).
+/// - Room / single light: `"are the office lights on?"`, `"is the desk lamp on?"`,
+///   `"what brightness is the office?"`.
+pub(crate) fn match_hue_status_reply(message: &str, snapshots: &[HueSnapshot]) -> Option<String> {
+    if snapshots.is_empty() {
+        return None;
+    }
+    let lower = message.trim().to_lowercase().replace('\u{2019}', "'");
+    let body = lower.trim_end_matches(['?', '.', '!']).trim();
+    let q = body.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    if matches!(
+        q.as_str(),
+        "which lights are on" | "what lights are on" | "are any lights on"
+    ) {
+        let mut active_rooms: Vec<String> = Vec::new();
+        let mut any_non_plug_light = false;
+        let mut any_light_on = false;
+        for snap in snapshots {
+            for light in snap.lights.values().filter(|l| !l.is_plug()) {
+                any_non_plug_light = true;
+                if light.on {
+                    any_light_on = true;
+                }
+            }
+            for room in snap.rooms.values() {
+                if snap.lights_in(&room.id).iter().any(|l| !l.is_plug() && l.on) {
+                    active_rooms.push(room.name.clone());
+                }
+            }
+        }
+        if !any_non_plug_light {
+            return None;
+        }
+        active_rooms.sort();
+        active_rooms.dedup();
+        if !any_light_on {
+            return Some("All lights are off.".to_owned());
+        }
+        return Some(match active_rooms.as_slice() {
+            [] => "Some lights are on.".to_owned(),
+            [one] => format!("{one} lights are on."),
+            [a, b] => format!("{a} and {b} lights are on."),
+            [head @ .., last] if active_rooms.len() <= 4 => {
+                format!("{}, and {last} lights are on.", head.join(", "))
+            }
+            many => format!("{} rooms have lights on.", many.len()),
+        });
+    }
+
+    let target = q
+        .strip_prefix("are ")
+        .and_then(|r| r.strip_suffix(" on"))
+        .or_else(|| q.strip_prefix("is ").and_then(|r| r.strip_suffix(" on")))
+        .or_else(|| q.strip_prefix("what brightness is "))
+        .or_else(|| q.strip_prefix("what is the brightness of "))
+        .or_else(|| q.strip_prefix("what's the brightness of "))?;
+    let entity = resolve_entity(clean_hue_target(target), snapshots)?;
+    match entity {
+        Entity::Light { is_plug: true, .. } => None,
+        Entity::Light {
+            bridge, id, name, ..
+        } => {
+            let light = snapshots.get(bridge)?.lights.get(&id)?;
+            if !light.on {
+                Some(format!("{name} is off."))
+            } else if let Some(bri) = light.brightness {
+                Some(format!("{name} is on at {:.0}%.", bri.round()))
+            } else {
+                Some(format!("{name} is on."))
+            }
+        }
+        Entity::Group { bridge, id, name } => {
+            let snap = snapshots.get(bridge)?;
+            let non_plug_lights: Vec<_> = snap
+                .lights_in(&id)
+                .into_iter()
+                .filter(|l| !l.is_plug())
+                .collect();
+            if non_plug_lights.is_empty() {
+                return None;
+            }
+            let on_lights: Vec<_> = non_plug_lights.into_iter().filter(|l| l.on).collect();
+            if on_lights.is_empty() {
+                return Some(format!("{name} lights are off."));
+            }
+            let bris: Vec<f64> = on_lights.iter().filter_map(|l| l.brightness).collect();
+            if bris.is_empty() {
+                Some(format!("{name} lights are on."))
+            } else {
+                let avg = (bris.iter().sum::<f64>() / bris.len() as f64).round();
+                Some(format!("{name} lights are on at {avg:.0}%."))
+            }
+        }
     }
 }
 

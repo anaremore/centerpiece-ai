@@ -3055,3 +3055,30 @@ async fn satellite_spotify_status_reflex_enforces_policy_and_speaks_concisely() 
         .expect("spoken status");
     assert_eq!(spoken, "Now playing \"Time\" by Hans Zimmer.");
 }
+
+#[test]
+fn room_hinted_expands_bare_hue_echo_parity_commands() {
+    for (said, expected) in [
+        ("please lights off", "please kitchen lights off"),
+        ("turn off my lights", "turn off my kitchen lights"),
+        ("dim", "dim kitchen"),
+        ("dimmer", "dim kitchen"),
+        ("brighter", "brighten kitchen"),
+        ("dim to 30%", "dim kitchen to 30%"),
+        ("dim by 20%", "dim kitchen by 20%"),
+        ("make it warmer", "make kitchen warmer"),
+        ("make it purple", "make kitchen purple"),
+        ("set to relax", "set kitchen to relax"),
+        ("movie mode", "movie mode in kitchen"),
+    ] {
+        assert_eq!(
+            room_hinted(said, "Kitchen").as_deref(),
+            Some(expected),
+            "{said}"
+        );
+    }
+    // Must not hijack commands that already name a room, singular "lamp", or Spotify transport.
+    assert_eq!(room_hinted("turn off the office lights", "Kitchen"), None);
+    assert_eq!(room_hinted("turn off the lamp", "Kitchen"), None);
+    assert_eq!(room_hinted("turn it up", "Kitchen"), None);
+}

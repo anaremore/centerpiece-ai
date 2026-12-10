@@ -922,3 +922,186 @@ fn spotify_echo_parity_reflexes_cover_transport_volume_shuffle_repeat_transfer_a
         assert!(!crate::reflex::is_spotify_status_query(non_q), "{non_q}");
     }
 }
+
+#[test]
+fn hue_echo_parity_reflexes_and_status_replies() {
+    let home = home();
+    let src = sources(&home);
+
+    let cases: &[(&str, &str, Value)] = &[
+        // Prepositional "lights in <room>", "shut X off", singular "lamp"
+        ("turn off the lights in the office", SET_ROOM_LIGHT, json!({"room": "Office", "on": false})),
+        ("shut the office lights off", SET_ROOM_LIGHT, json!({"room": "Office", "on": false})),
+        ("desk lamp off", SET_LIGHT, json!({"light": "Desk lamp", "on": false})),
+        // Relative dim/brighten
+        ("dim office", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": -20})),
+        ("brighten living room", SET_ROOM_LIGHT, json!({"room": "Living room", "brightness_delta": 20})),
+        ("dim office by 30%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": -30})),
+        ("make office brighter", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": 20})),
+        // Named brightness & flexible syntax
+        ("set office to full brightness", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 100})),
+        ("office half brightness", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 50})),
+        ("set office 40%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 40})),
+        ("turn office down to 30%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 30})),
+        // Warmer / cooler / Kelvin / expanded colors
+        ("make office warmer", SET_ROOM_LIGHT, json!({"room": "Office", "color": "warm white"})),
+        ("make office cooler", SET_ROOM_LIGHT, json!({"room": "Office", "color": "cool white"})),
+        ("set office to 2700k", SET_ROOM_LIGHT, json!({"room": "Office", "color_temp_k": 2700})),
+        ("set office to 3500 kelvin", SET_ROOM_LIGHT, json!({"room": "Office", "color_temp_k": 3500})),
+        ("change office to gold", SET_ROOM_LIGHT, json!({"room": "Office", "color": "gold"})),
+        ("set office sky blue", SET_ROOM_LIGHT, json!({"room": "Office", "color": "sky blue"})),
+        ("make office lavender", SET_ROOM_LIGHT, json!({"room": "Office", "color": "lavender"})),
+        // Combined brightness + color in one call
+        (
+            "set office to warm white at 30%",
+            SET_ROOM_LIGHT,
+            json!({"room": "Office", "brightness": 30, "color": "warm white"}),
+        ),
+        (
+            "make office purple at 50%",
+            SET_ROOM_LIGHT,
+            json!({"room": "Office", "brightness": 50, "color": "purple"}),
+        ),
+        // Natural scene triggers (resolved against live HueSnapshot scenes only)
+        ("set living room to relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
+        ("put living room on relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
+        ("turn on concentrate", ACTIVATE_SCENE, json!({"scene": "Concentrate"})),
+        ("concentrate mode", ACTIVATE_SCENE, json!({"scene": "Concentrate"})),
+    ];
+
+    for (msg, expected_tool, expected_args) in cases {
+        let action = match_reflex(msg, &src).unwrap_or_else(|| panic!("expected Hue reflex: {msg}"));
+        assert_eq!(action.server, HUE_SERVER_ID, "{msg}");
+        assert_eq!(action.tool, *expected_tool, "{msg}");
+        assert_eq!(action.arguments, args(expected_args.clone()), "{msg}");
+    }
+
+    // Zero-LLM Hue status replies directly from in-RAM HueSnapshot.
+    let mut snap = HueSnapshot::default();
+    snap.rooms.insert(
+        "r1".to_owned(),
+        HueGroup {
+            id: "r1".to_owned(),
+            name: "Office".to_owned(),
+            archetype: None,
+            children: vec![core_connectors::hue::HueRef {
+                rid: "l1".to_owned(),
+                rtype: "light".to_owned(),
+            }],
+            grouped_light: None,
+        },
+    );
+    snap.lights.insert(
+        "l1".to_owned(),
+        HueLight {
+            id: "l1".to_owned(),
+            name: "Desk lamp".to_owned(),
+            archetype: None,
+            on: true,
+            brightness: Some(60.0),
+            owner: None,
+            supports_color: true,
+            supports_color_temp: true,
+        },
+    );
+    snap.lights.insert(
+        "p1".to_owned(),
+        HueLight {
+            id: "p1".to_owned(),
+            name: "Coffee machine".to_owned(),
+            archetype: Some("plug".to_owned()),
+            on: true,
+            brightness: None,
+            owner: None,
+            supports_color: false,
+            supports_color_temp: false,
+        },
+    );
+    let snaps = [snap];
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("which lights are on?", &snaps).as_deref(),
+        Some("Office lights are on.")
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("are the office lights on?", &snaps).as_deref(),
+        Some("Office lights are on at 60%.")
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the desk lamp on?", &snaps).as_deref(),
+        Some("Desk lamp is on at 60%.")
+    );
+    // Smart plugs are never exposed as lights.
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the coffee machine on?", &snaps),
+        None
+    );
+
+    // Plug-only room returns None instead of falsely saying "off".
+    let mut plug_only = HueSnapshot::default();
+    plug_only.rooms.insert(
+        "r2".to_owned(),
+        HueGroup {
+            id: "r2".to_owned(),
+            name: "Patio".to_owned(),
+            archetype: None,
+            children: vec![core_connectors::hue::HueRef {
+                rid: "p2".to_owned(),
+                rtype: "light".to_owned(),
+            }],
+            grouped_light: None,
+        },
+    );
+    plug_only.lights.insert(
+        "p2".to_owned(),
+        HueLight {
+            id: "p2".to_owned(),
+            name: "Patio heater".to_owned(),
+            archetype: Some("plug".to_owned()),
+            on: true,
+            brightness: None,
+            owner: None,
+            supports_color: false,
+            supports_color_temp: false,
+        },
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("are the patio lights on?", &[plug_only.clone()]),
+        None
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("which lights are on?", &[plug_only]),
+        None
+    );
+
+    // Negative/adversarial checks: invalid delta/kelvin, unhinted bare phrases, non-light status,
+    // and singular "lamp" never widening "office lamp" to the whole "Office" room.
+    for fallthrough in [
+        "dim office by 0%",
+        "set office to 1999k",
+        "make it warmer",
+        "turn off the office lamp",
+    ] {
+        assert_eq!(match_reflex(fallthrough, &src), None, "{fallthrough}");
+    }
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the music on?", &snaps),
+        None
+    );
+    // Expanded named whites & colors from `core_connectors::hue::parse_hue_color`.
+    for color in [
+        "bright white",
+        "natural white",
+        "sunlight",
+        "gold",
+        "lavender",
+        "sky blue",
+        "turquoise",
+        "coral",
+        "hot pink",
+    ] {
+        assert!(
+            core_connectors::hue::parse_hue_color(color).is_some(),
+            "expected color: {color}"
+        );
+    }
+}

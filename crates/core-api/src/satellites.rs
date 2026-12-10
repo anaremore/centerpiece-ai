@@ -385,7 +385,7 @@ pub(crate) trait SatelliteBrain: Send + Sync {
 const LIGHT_WORDS: &[&str] = &["lights", "light", "lamps"];
 /// Words that, right before a light word, leave it bare ("turn off the lights", "lights off").
 const BARE_BEFORE_LIGHTS: &[&str] = &[
-    "the", "off", "on", "turn", "switch", "shut", "dim", "brighten", "make", "set",
+    "the", "my", "please", "off", "on", "turn", "switch", "shut", "dim", "brighten", "make", "set",
 ];
 
 /// The satellite's room put into a bare command, or `None` when there is nothing to add:
@@ -427,6 +427,37 @@ pub(crate) fn room_hinted(transcript: &str, room: &str) -> Option<String> {
             out.extend_from_slice(&words[at..]);
         }
         [] if words[0] == "activate" && words.len() > 1 && !words.contains(&"in") => {
+            out.extend_from_slice(&words);
+            out.push("in");
+            out.extend_from_slice(&room_words);
+        }
+        [] if matches!(words.as_slice(), ["dim"] | ["dimmer"] | ["make", "it", "dimmer"]) => {
+            out.push("dim");
+            out.extend_from_slice(&room_words);
+        }
+        [] if matches!(words.as_slice(), ["brighten"] | ["brighter"] | ["make", "it", "brighter"]) => {
+            out.push("brighten");
+            out.extend_from_slice(&room_words);
+        }
+        [] if matches!(words[0], "dim" | "brighten")
+            && words.len() >= 3
+            && matches!(words[1], "to" | "by") =>
+        {
+            out.push(words[0]);
+            out.extend_from_slice(&room_words);
+            out.extend_from_slice(&words[1..]);
+        }
+        [] if words.len() >= 3 && words[0] == "make" && words[1] == "it" => {
+            out.push("make");
+            out.extend_from_slice(&room_words);
+            out.extend_from_slice(&words[2..]);
+        }
+        [] if words.len() >= 3 && words[0] == "set" && words[1] == "to" => {
+            out.push("set");
+            out.extend_from_slice(&room_words);
+            out.extend_from_slice(&words[1..]);
+        }
+        [] if words.len() >= 2 && words.last() == Some(&"mode") && !words.contains(&"in") => {
             out.extend_from_slice(&words);
             out.push("in");
             out.extend_from_slice(&room_words);
@@ -2528,6 +2559,22 @@ impl SatelliteBrain for StateBrain {
             crate::timers::try_handle_briefing(&self.state, effective, allow_vault).await
         {
             return Some(briefing_reply);
+        }
+        // Zero-LLM in-RAM Hue status queries ("which lights are on?", "are the kitchen lights on?").
+        // Respects the owner's `hue.builtin_tools` toggle just like `match_for_state`.
+        if self.state.hue.builtin_tools.load(Ordering::SeqCst) {
+            let hue_snapshots: Vec<_> = self
+                .state
+                .hue
+                .bridges()
+                .into_iter()
+                .map(|b| b.snapshot)
+                .collect();
+            if let Some(hue_status) =
+                crate::reflex::match_hue_status_reply(effective, &hue_snapshots)
+            {
+                return Some(hue_status);
+            }
         }
         if let Some(card_reply) =
             try_satellite_instant_card(&self.state, effective, allow_vault).await
