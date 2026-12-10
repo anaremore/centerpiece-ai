@@ -119,14 +119,15 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// Builds a standard turn request for a voice satellite so voice and chat share the exact same
     /// Stage 1 / Stage 2 (vault entities) / Stage 3 (intent) / Layer B (recall) / tool-offer
-    /// pipeline (`request::build_request_with`).
-    pub(crate) fn for_voice(thread_id: Uuid, message: String) -> Self {
+    /// pipeline (`request::build_request_with`). When `allow_vault` is `false` (Household-only
+    /// satellite), `use_memory` is forced `false` in code so no personal vault recall runs.
+    pub(crate) fn for_voice(thread_id: Uuid, message: String, allow_vault: bool) -> Self {
         Self {
             thread_id,
             message,
             domains: None,
             target: RouteTarget::ForceLocal,
-            use_memory: true,
+            use_memory: allow_vault,
             consent_token: None,
             local_model: None,
             effort: ReasoningEffort::Off,
@@ -142,8 +143,9 @@ pub(crate) async fn prepare_voice_request(
     state: &crate::AppState,
     thread_id: Uuid,
     transcript: &str,
+    allow_vault: bool,
 ) -> Result<core_router::RouteRequest, crate::error::ApiError> {
-    let body = ChatRequest::for_voice(thread_id, transcript.to_owned());
+    let body = ChatRequest::for_voice(thread_id, transcript.to_owned(), allow_vault);
     let (req, _) = request::build_request_with(state, &body, None).await?;
     Ok(req)
 }

@@ -361,11 +361,17 @@ pub(super) async fn not_connected_guide(
     }))
 }
 
-/// The deterministic answer of a not-connected turn.
+/// The deterministic answer of a not-connected turn or local zero-LLM reflex (e.g. timers).
 pub(super) struct Guide {
     reply: String,
     /// The turn sees local-only data: shown locked and stored pinned, like a routed turn.
     local_only: bool,
+}
+
+impl Guide {
+    pub(super) fn local_reply(reply: String, local_only: bool) -> Self {
+        Self { reply, local_only }
+    }
 }
 
 /// Issue #66: answers a not-connected turn like a reflex: `start`, its cards, the guide sentence

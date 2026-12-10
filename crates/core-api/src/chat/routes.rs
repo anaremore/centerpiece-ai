@@ -36,7 +36,7 @@ use crate::{
 
 use super::{
     active_turns::{run_cancellable, ActiveTurns},
-    reflex_turn::{not_connected_guide, run_guide_turn, run_reflex_turn},
+    reflex_turn::{not_connected_guide, run_guide_turn, run_reflex_turn, Guide},
     request::build_request_with,
     stream::{run_cancellable_turn, TurnGuards},
     ChatRequest,
@@ -106,6 +106,28 @@ pub async fn chat(
         && body.domains.is_none()
         && body.target != RouteTarget::ForceCloud
     {
+        if let Some(timer_reply) = crate::timers::try_handle_timer(&state, &body.message, None) {
+            let thread = state
+                .store
+                .get_thread(body.thread_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("thread"))?;
+            state.touch();
+            let mut req = core_router::RouteRequest::new(
+                thread.id,
+                body.message,
+                [core_types::DomainTag::Public],
+                core_types::TrustTaint::TrustedUser,
+            );
+            req.surface = body.surface;
+            let guide = Guide::local_reply(timer_reply, thread.locked_local);
+            let (events, receiver) = mpsc::channel(32);
+            let guard = ActiveTurns::start(&state.turns, thread.id);
+            let turn = run_guide_turn(state, actor, req, guide, None, events.clone());
+            tokio::spawn(run_cancellable(guard, events, turn));
+            let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
+            return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
+        }
         if let Some(action) = crate::reflex::match_for_state(&state, &body.message) {
             let thread = state
                 .store

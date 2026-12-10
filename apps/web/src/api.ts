@@ -885,6 +885,8 @@ export interface PinOffer {
 export type SatelliteState = "connected" | "connecting" | "disconnected" | "error";
 
 /** A paired ESP32-S3 / ESPHome voice satellite (`GET /satellites`). Never includes the Noise PSK. */
+export type SatelliteVaultAccess = "household" | "personal";
+
 export interface VoiceSatellite {
   id: string;
   name: string;
@@ -909,6 +911,8 @@ export interface VoiceSatellite {
   spotify_bridge_speaker_name?: string;
   /** Whether a local `librespot` binary was detected on this hub. */
   librespot_available?: boolean;
+  /** Per-satellite vault access (`household` default fail-closed, or `personal` opt-in). */
+  vault_access?: SatelliteVaultAccess;
 }
 
 /** Response from `GET /satellites` (loopback only). */
@@ -946,6 +950,7 @@ export interface VoiceSatellitePatch {
   room?: string | null;
   spotify_device_id?: string | null;
   spotify_bridge_enabled?: boolean;
+  vault_access?: SatelliteVaultAccess;
 }
 
 export interface Approval {

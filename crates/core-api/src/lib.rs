@@ -67,6 +67,7 @@ mod tools;
 mod usage;
 mod voice_install;
 mod weather;
+mod timers;
 mod web_images;
 mod web_search;
 
@@ -302,6 +303,8 @@ pub struct AppState {
     memory_embeddings: Arc<MemoryEmbeddings>,
     /// Paired ESPHome voice satellites and their supervisors (Issue #92).
     satellites: Arc<satellites::SatelliteManager>,
+    /// Shared in-daemon named timers registry (used by both Chat and Voice satellites).
+    timers: Arc<timers::TimerRegistry>,
     /// Issue #63a: the owner's optional `quota_probe_cmd`. `None` (the default): never spawned.
     quota_probe: Option<Arc<QuotaProbe>>,
     /// Issue #99 (`ADR-060`): Stage 2, the RAM-only vault entity index.
@@ -443,6 +446,7 @@ impl AppState {
             weather,
             memory_embeddings,
             satellites: Arc::default(),
+            timers: Arc::default(),
             quota_probe: None,
             entities: Arc::default(),
             intent,

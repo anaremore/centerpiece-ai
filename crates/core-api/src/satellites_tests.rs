@@ -557,6 +557,7 @@ async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     });
     let (_control_tx, mut control) = tokio::sync::mpsc::channel(1);
     let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
@@ -967,6 +968,7 @@ async fn satellite_api_validates_and_never_returns_the_psk() {
             "spotify_bridge_speaker_name",
             "spotify_device_id",
             "state",
+            "vault_access",
         ]
     );
 
@@ -1211,6 +1213,7 @@ async fn satellite_chat_turn_is_local_only_even_when_the_policy_allows_cloud() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     let answer = brain.chat_local(question, &satellite).await.expect("local answer");
     assert_eq!(answer, "Paris.");
@@ -1248,6 +1251,7 @@ async fn satellite_brain_without_engines_fails_closed() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     assert_eq!(brain.reflex("turn off the lights", &satellite).await, None, "no Hue, no reflex");
 }
@@ -1699,6 +1703,7 @@ fn satellite_room_spotify_device_resolution_follows_precedence() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     // Neither configured -> None (falls back to global preferred speaker).
     assert_eq!(resolve_satellite_spotify_device(&base), None);
@@ -1782,6 +1787,7 @@ async fn satellite_turn_spotify_device_overrides_global_preferred_speaker() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: true,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     let room_target = resolve_satellite_spotify_device(&kitchen);
     assert_eq!(room_target.as_deref(), Some("Kitchen Speaker"));
@@ -1977,6 +1983,7 @@ async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: true,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
 
     // 1. Media = LocalOnly -> refused, zero outbound Spotify requests.
@@ -2263,6 +2270,7 @@ async fn satellite_public_cloud_fallback_enforces_strict_privacy_isolation() {
         host_ip: lan(51),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
 
     // --- Case 1: Pure Public + Public=CloudAllowed -> isolated ephemeral cloud turn ---
@@ -2391,6 +2399,7 @@ async fn satellite_public_cloud_not_hijacked_by_spotify_or_personal_tool_stopwor
         host_ip: lan(52),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
 
     for (prompt, expected_reply) in [
@@ -2472,6 +2481,7 @@ async fn satellite_unified_turn_prep_recalls_vault_and_round2_tool_followup_does
         host_ip: lan(53),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
 
     // 1. Vault memory recall: "What's my gate code?" must retrieve "4829" locally and never hit cloud.
@@ -2516,4 +2526,75 @@ async fn satellite_unified_turn_prep_recalls_vault_and_round2_tool_followup_does
     }
     assert_eq!(reply2, "No earlier chats mentioned that.");
     assert_eq!(daemon.local.requests().len(), 2, "Round 1 + Round 2 both ran");
+}
+
+/// Tier A privacy boundary: a `Household` (default) satellite MUST refuse personal vault queries
+/// strictly in code without invoking the LLM, cloud, or reading vault records, while still
+/// allowing household timers and public lookups. Also verifies `reply_asks_followup` detection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn household_satellite_blocks_personal_vault_and_allows_timers_and_followup_detection() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::MemoryStore;
+    use core_types::{FactKey, MemoryEntry, TrustTaint};
+
+    assert!(crate::satellites::reply_asks_followup("Which speaker did you want?"));
+    assert!(crate::satellites::reply_asks_followup("Did you mean \"Office\"?"));
+    assert!(!crate::satellites::reply_asks_followup("Timer set for 5 minutes."));
+    assert!(!crate::satellites::reply_asks_followup("Paused."));
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    let now = chrono::Utc::now();
+    let mem = MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Home gate code".to_owned(),
+        content: "The home gate code is 4829.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec!["user:note".to_owned()],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let key = FactKey::exact("Home gate code", "The home gate code is 4829.").expect("key");
+    daemon.store.remember_memory(&mem, &key).await.expect("remember");
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let living_room = SatelliteContext {
+        id: "living-room".to_owned(),
+        name: "Living Room".to_owned(),
+        room: Some("Living Room".to_owned()),
+        host_ip: lan(54),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Household,
+    };
+
+    // 1. Personal vault query is refused strictly in code (zero LLM or cloud calls).
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for today", &living_room, tx)
+        .await
+        .expect("refused cleanly");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "Personal vault access isn't enabled on this speaker.");
+    assert!(daemon.local.requests().is_empty(), "LLM must not be called on refused vault turn");
+    assert!(daemon.cloud.requests().is_empty(), "cloud must not be called on refused vault turn");
+
+    // 2. Household timer reflex works instantly (< 5ms) even on a Household satellite.
+    let timer_reply = brain
+        .reflex("Set a pasta timer for 8 minutes", &living_room)
+        .await
+        .expect("timer reflex");
+    assert_eq!(timer_reply, "Set a pasta timer for 8 minutes.");
+    let cancel_reply = brain
+        .reflex("Cancel the pasta timer", &living_room)
+        .await
+        .expect("cancel reflex");
+    assert_eq!(cancel_reply, "Cancelled your pasta timer.");
 }

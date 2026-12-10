@@ -324,6 +324,7 @@ async fn satellite_e2e_scenario_eval() {
         host_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 197)),
         spotify_device_id: None,
         spotify_bridge_enabled: true,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
 
     let mut results = Vec::new();

@@ -88,7 +88,8 @@ use core_satellites::{
     },
     registry::{id_of_vault_key, vault_key, DiscoveredSatellite, HEAL_TIMEOUT},
     spawn_session_with_media_player, Message, SatelliteClient, SatelliteConfig, SatelliteError,
-    SatellitePsk, SatelliteResult, SessionReceiver, SessionSender, DEFAULT_PORT,
+    SatellitePsk, SatelliteResult, SatelliteVaultAccess, SessionReceiver, SessionSender,
+    DEFAULT_PORT,
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, ThreadStore};
 use core_types::{
@@ -127,7 +128,7 @@ const MAX_CHAT_TOKENS: u32 = 400;
 const MAX_VOICE_CLOUD_TOKENS: u32 = 120;
 /// Strict spoken-output system prompt for isolated `DomainTag::Public` cloud voice queries
 /// (stocks, sports schedules, foreign-city weather, store hours, open-world facts).
-const VOICE_CLOUD_SYSTEM_PROMPT: &str = "You are answering aloud on a home voice speaker. Reply in 1 to 2 short spoken sentences (under 35 words). Put the direct answer in the first clause. Plain English only: no markdown, no bullets, no URLs, no citations, and no disclaimers.";
+const VOICE_CLOUD_SYSTEM_PROMPT: &str = "You are answering aloud on a home voice speaker. Use web search whenever the question asks for live or current facts (stock prices, sports schedules or scores, store hours, weather, news). Reply in 1 to 2 short spoken sentences (under 35 words). Put the direct answer in the first clause. Plain English only: no markdown, no bullets, no URLs, no Sources section, no citations, and no disclaimers.";
 /// Longest text put into one pipeline event (the codec's string limit, with room to spare).
 const MAX_EVENT_TEXT_BYTES: usize = MAX_STRING_LEN - 24;
 /// Bound on waiting for the voice loop to start a test chime.
@@ -201,6 +202,7 @@ pub(crate) struct SatelliteContext {
     pub host_ip: IpAddr,
     pub spotify_device_id: Option<String>,
     pub spotify_bridge_enabled: bool,
+    pub vault_access: SatelliteVaultAccess,
 }
 
 impl SatelliteContext {
@@ -212,8 +214,17 @@ impl SatelliteContext {
             host_ip: config.host_ip(),
             spotify_device_id: config.spotify_device_id().map(str::to_owned),
             spotify_bridge_enabled: config.spotify_bridge_enabled(),
+            vault_access: config.vault_access(),
         }
     }
+}
+
+/// Returns `true` if `domain` is personal vault data blocked on `Household`-only satellites.
+fn is_personal_vault_domain(domain: DomainTag) -> bool {
+    !matches!(
+        domain,
+        DomainTag::Public | DomainTag::SmartHome | DomainTag::Media | DomainTag::Audio
+    )
 }
 
 /// Resolves the per-room preferred Spotify Connect speaker name or device ID for a voice turn
@@ -728,6 +739,8 @@ enum Phase {
 pub(crate) enum Control {
     /// Plays the test chime over the voice assistant pipeline (`Err("busy")` if active).
     Chime(oneshot::Sender<Result<(), &'static str>>),
+    /// Plays a chime followed by a spoken TTS announcement (e.g. an expired local timer).
+    Announce(String),
     /// Plays a RAM-only 400 ms dual-tone sine chime WAV via the satellite's ESPHome `media_player`.
     TestMedia(oneshot::Sender<Result<(), &'static str>>),
     /// Starts streaming the satellite's `librespot` bridge audio URL to its `media_player` (or
@@ -1027,6 +1040,24 @@ pub(crate) async fn run_voice_loop_with_media(
                             let _ = reply.send(Err("busy"));
                         }
                     }
+                    Control::Announce(text) => {
+                        if matches!(phase, Phase::Idle) {
+                            runs += 1;
+                            let run = runs;
+                            let announce_parts = parts.clone();
+                            let task = AbortOnDrop::spawn(async move {
+                                play_announcement(&announce_parts, &text).await;
+                                let _ = announce_parts
+                                    .done
+                                    .send(TurnDone {
+                                        run,
+                                        keep_paused: false,
+                                    })
+                                    .await;
+                            });
+                            phase = Phase::Responding { run, task };
+                        }
+                    }
                     Control::TestMedia(reply) => {
                         if sender.media_player_key().is_none() {
                             let _ = reply.send(Err("no_media_player"));
@@ -1187,7 +1218,12 @@ async fn turn_steps(
     send_event(&parts.sender, VoiceAssistantEvent::IntentStart, &[]).await?;
     if let Some((reply, lane)) = try_reflex(parts.brain.as_ref(), text, satellite).await {
         let reply = Zeroizing::new(reply);
-        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+        let intent_data: &[(&str, &str)] = if reply_asks_followup(&reply) {
+            &[("continue_conversation", "1")]
+        } else {
+            &[]
+        };
+        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, intent_data).await?;
         speak(parts, &reply).await?;
         return Ok((lane, keep_paused));
     }
@@ -1398,6 +1434,13 @@ impl SatelliteChunker {
         if trimmed.is_empty() {
             return;
         }
+        // Stop speaking before trailing `Sources:` / `References:` blocks that cloud web search
+        // backends append after the direct answer.
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("sources:") || low.starts_with("source:") || low.starts_with("references:") {
+            self.emitted_chars = self.max_total_chars;
+            return;
+        }
         let remaining = self.max_total_chars - self.emitted_chars;
         let bounded: String = trimmed.chars().take(remaining).collect();
         let count = bounded.chars().count();
@@ -1561,6 +1604,7 @@ async fn speak_stream(
     };
 
     let first_text = first_sentence.clone();
+    let mut last_sentence = first_sentence.clone();
     let mut pending = synthesize(first_sentence);
 
     // Wait for sentence 1's PCM while still racing the backchannel timer if it hasn't fired yet.
@@ -1611,7 +1655,10 @@ async fn speak_stream(
 
     // Pipeline 1-ahead: if sentence 2 is already queued, start synthesizing it while sentence 1
     // streams to the ESP32-S3.
-    let mut next = sentences.try_recv().ok().map(synthesize);
+    let mut next = sentences.try_recv().ok().map(|s| {
+        last_sentence = s.clone();
+        synthesize(s)
+    });
     stream_pcm(&parts.sender, &mut pacer, &first_pcm).await?;
     drop(first_pcm);
 
@@ -1619,7 +1666,10 @@ async fn speak_stream(
         let current = match next.take() {
             Some(task) => task,
             None => match sentences.recv().await {
-                Some(sentence) => synthesize(sentence),
+                Some(sentence) => {
+                    last_sentence = sentence.clone();
+                    synthesize(sentence)
+                }
                 None => break,
             },
         };
@@ -1634,12 +1684,51 @@ async fn speak_stream(
                 return Err(TurnError::TtsFailed);
             }
         };
-        next = sentences.try_recv().ok().map(synthesize);
+        next = sentences.try_recv().ok().map(|s| {
+            last_sentence = s.clone();
+            synthesize(s)
+        });
         stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
     }
 
     debug_assert!(tts_started);
+    if reply_asks_followup(last_sentence.as_str()) {
+        send_event(
+            &parts.sender,
+            VoiceAssistantEvent::IntentEnd,
+            &[("continue_conversation", "1")],
+        )
+        .await?;
+    }
     end_audio_stream(&parts.sender).await
+}
+
+/// Returns `true` when a spoken reply ends with a clarifying question, signaling ESPHome's
+/// `voice_assistant` to re-open the microphone automatically (`continue_conversation = "1"`) so
+/// the user can answer without repeating the wake word.
+pub(crate) fn reply_asks_followup(text: &str) -> bool {
+    text.trim()
+        .trim_end_matches(['"', '\'', ')', ']', '”', '’'])
+        .trim_end()
+        .ends_with('?')
+}
+
+/// Plays a chime followed by a spoken TTS announcement (used by expired local timers).
+async fn play_announcement(parts: &TurnParts, text: &str) {
+    let sender = &parts.sender;
+    let steps = async {
+        send_event(sender, VoiceAssistantEvent::RunStart, &[]).await?;
+        let pcm = parts.brain.synthesize_pcm(text, false).await.ok();
+        emit_tts_begin(sender, text).await?;
+        let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
+        stream_pcm(sender, &mut pacer, &test_chime_pcm()).await?;
+        if let Some(speech_pcm) = pcm {
+            stream_pcm(sender, &mut pacer, &speech_pcm).await?;
+        }
+        end_audio_stream(sender).await
+    };
+    let _ = steps.await;
+    let _ = send_event(sender, VoiceAssistantEvent::RunEnd, &[]).await;
 }
 
 /// The test chime as one short run of its own.
@@ -1835,15 +1924,20 @@ impl StateBrain {
                 // thread so local history and tools stay intact.
                 return Err(());
             }
+            let allow_web_search = self.state.router.policy().await.allow_cloud_web_search;
             info!(
                 backend = ?stream.decision.backend,
+                model = %stream.decision.model,
+                allow_web_search,
                 "satellite public cloud fallback streaming"
             );
             let mut sent_any = false;
+            let mut sent_chars = 0usize;
             while let Some(chunk) = stream.next_chunk().await {
                 match chunk {
                     Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
                         sent_any = true;
+                        sent_chars += delta.chars().count();
                         let _ = deltas.send(delta).await;
                     }
                     Ok(StreamChunk::Done) => break,
@@ -1859,6 +1953,13 @@ impl StateBrain {
                 }
             }
             stream.settle_usage().await;
+            info!(
+                backend = ?stream.decision.backend,
+                model = %stream.decision.model,
+                allow_web_search,
+                sent_chars,
+                "satellite public cloud fallback finished"
+            );
             if sent_any {
                 Ok(())
             } else {
@@ -1888,6 +1989,11 @@ impl SatelliteBrain for StateBrain {
     async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String> {
         if let Some(local_reply) = crate::reflex::match_local_reply(utterance) {
             return Some(local_reply);
+        }
+        if let Some(timer_reply) =
+            crate::timers::try_handle_timer(&self.state, utterance, Some(satellite.id.clone()))
+        {
+            return Some(timer_reply);
         }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
@@ -2015,15 +2121,38 @@ impl SatelliteBrain for StateBrain {
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
             let thread_id = self.thread_for(satellite).await?;
+            let allow_vault = satellite.vault_access == SatelliteVaultAccess::Personal;
             // Unify voice turn preparation with chat's shared pipeline (Stage 1 floor + Stage 2
             // vault entity index + Stage 3 local intent + Layer B memory/task/calendar/email
             // retrieval + verified cards + shared tool offering + local ambient context).
+            // On `Household` satellites (`allow_vault == false`), `use_memory` is forced false.
             let request =
-                crate::chat::prepare_voice_request(&self.state, thread_id, transcript)
+                crate::chat::prepare_voice_request(&self.state, thread_id, transcript, allow_vault)
                     .await
                     .map_err(|_| TurnError::ChatFailed)?;
+
+            // Enforce per-satellite `vault_access` strictly in code (never prompts): a `Household`
+            // satellite refuses personal vault domains immediately without invoking the LLM or
+            // reading personal records.
+            if !allow_vault
+                && request
+                    .input_domains
+                    .iter()
+                    .any(|d| is_personal_vault_domain(*d))
+            {
+                let _ = deltas
+                    .send("Personal vault access isn't enabled on this speaker.".to_owned())
+                    .await;
+                drop(deltas);
+                return Ok(());
+            }
+
             let mut request =
                 crate::weather::with_satellite_weather_card(&self.state, request).await;
+            if !allow_vault {
+                request.retrieved_memories.clear();
+                request.local_ambient = None;
+            }
 
             let policy = self.state.router.policy().await;
             let allow_spotify = policy.policy_for(DomainTag::Media)
@@ -2042,6 +2171,17 @@ impl SatelliteBrain for StateBrain {
                 if server_id == crate::tabular::DATA_SERVER_ID
                     || server_id == crate::web_images::WEB_SERVER_ID
                     || server_id == crate::weather::WEATHER_SERVER_ID
+                {
+                    return false;
+                }
+                if !allow_vault
+                    && matches!(
+                        server_id,
+                        crate::os_tools::PERSONAL_SERVER_ID
+                            | crate::schedule_tools::SCHEDULES_SERVER_ID
+                            | "calendar"
+                            | "email"
+                    )
                 {
                     return false;
                 }
@@ -2764,6 +2904,13 @@ impl SatelliteManager {
             )
         })
     }
+
+    /// Plays a chime + spoken TTS announcement on satellite `id` if it is connected and idle.
+    pub(crate) fn announce(&self, id: &str, text: String) {
+        if let Some((control, true)) = self.control(id) {
+            let _ = control.try_send(Control::Announce(text));
+        }
+    }
 }
 
 /// Clears the connected flag however the session ends (including an abort).
@@ -3131,6 +3278,7 @@ fn public_view(
         "spotify_bridge_enabled": config.spotify_bridge_enabled(),
         "spotify_bridge_speaker_name": config.bridge_speaker_name(),
         "librespot_available": librespot_available,
+        "vault_access": config.vault_access().as_str(),
     })
 }
 
@@ -3213,6 +3361,8 @@ pub struct NewSatellite {
     spotify_device_id: Option<String>,
     #[serde(default)]
     spotify_bridge_enabled: bool,
+    #[serde(default)]
+    vault_access: SatelliteVaultAccess,
 }
 
 /// `POST /satellites`: validates (LAN unicast address, port of at least 1024, canonical base64
@@ -3255,6 +3405,7 @@ pub async fn create(
             request.spotify_bridge_enabled,
         )
     })
+    .map(|cfg| cfg.with_vault_access(request.vault_access))
     .map_err(|err| config_error(&err))?;
     to_completion(async move {
         let _ordered = state.satellites.write.lock().await;
@@ -3318,9 +3469,12 @@ pub struct SatellitePatch {
     /// Opt-in on-device Spotify Connect bridge via local `librespot` → ESPHome `media_player`.
     #[serde(default)]
     spotify_bridge_enabled: Option<bool>,
+    /// Per-satellite vault access (`household` default fail-closed, or `personal` opt-in).
+    #[serde(default)]
+    vault_access: Option<SatelliteVaultAccess>,
 }
 
-/// `PATCH /satellites/:id`: updates name, room, or Spotify speaker routing; takes effect live.
+/// `PATCH /satellites/:id`: updates name, room, Spotify speaker routing, or vault access; takes effect live.
 pub async fn update(
     State(state): State<AppState>,
     actor: Actor,
@@ -3336,9 +3490,10 @@ pub async fn update(
         && patch.room.is_none()
         && patch.spotify_device_id.is_none()
         && patch.spotify_bridge_enabled.is_none()
+        && patch.vault_access.is_none()
     {
         return Err(ApiError::invalid(
-            "at least one of name, room, spotify_device_id or spotify_bridge_enabled must be given",
+            "at least one of name, room, spotify_device_id, spotify_bridge_enabled or vault_access must be given",
         ));
     }
     to_completion(async move {
@@ -3361,9 +3516,11 @@ pub async fn update(
         let spotify_bridge_enabled = patch
             .spotify_bridge_enabled
             .unwrap_or_else(|| current.spotify_bridge_enabled());
+        let vault_access = patch.vault_access.unwrap_or_else(|| current.vault_access());
         let updated = current
             .with_labels(name, room)
             .and_then(|cfg| cfg.with_spotify(spotify_device_id, spotify_bridge_enabled))
+            .map(|cfg| cfg.with_vault_access(vault_access))
             .map_err(|err| config_error(&err))?;
         let sealed = updated.to_vault_bytes().map_err(|err| config_error(&err))?;
         state.store.put_secret(&vault_key(&id), &sealed).await?;
