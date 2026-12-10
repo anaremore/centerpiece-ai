@@ -2427,3 +2427,93 @@ async fn satellite_public_cloud_not_hijacked_by_spotify_or_personal_tool_stopwor
         );
     }
 }
+
+/// Regression tests for the unified Chat+Voice turn-prep pipeline and Round-2 deadlock fix:
+/// 1. Voice satellites retrieve personal vault memories via shared Layer B (`build_request_with`)
+///    and include them in the local prompt (never sent to cloud).
+/// 2. A non-direct-write MCP tool call that enters Round 2 (`route_stream(follow)`) completes
+///    promptly without deadlocking on Round 1's per-thread mutex (`drop(stream)`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_unified_turn_prep_recalls_vault_and_round2_tool_followup_does_not_deadlock() {
+    use core_store::MemoryStore;
+    use core_types::{FactKey, MemoryEntry, TrustTaint};
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    // Seed a personal memory in the encrypted vault.
+    let now = chrono::Utc::now();
+    let mem = MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Home gate code".to_owned(),
+        content: "The home gate code is 4829.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec!["user:note".to_owned()],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let key = FactKey::exact("Home gate code", "The home gate code is 4829.").expect("key");
+    daemon
+        .store
+        .remember_memory(&mem, &key)
+        .await
+        .expect("remember");
+
+    crate::os_tools::start_personal_tools(&daemon.state).await;
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(53),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+    };
+
+    // 1. Vault memory recall: "What's my gate code?" must retrieve "4829" locally and never hit cloud.
+    daemon.local.will_say("Your gate code is 4829.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What's my gate code?", &satellite, tx)
+        .await
+        .expect("recall stream");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "Your gate code is 4829.");
+    assert!(daemon.cloud.requests().is_empty(), "vault recall stays local");
+    let local_req_str = format!("{:?}", daemon.local.requests()[0]);
+    assert!(
+        local_req_str.contains("4829"),
+        "shared Layer B retrieval must inject vault memory into voice prompt: {local_req_str}"
+    );
+
+    // 2. Round-2 tool follow-up deadlock regression:
+    // Round 1 calls `personal__search_conversations` (a ReadOnly tool, NOT a direct-write skip),
+    // which enters Round 2 `route_stream(follow)`. Without `drop(stream)`, this deadlocked forever!
+    daemon.local.clear_requests();
+    daemon.local.will_call(
+        "personal__search_conversations",
+        &json!({ "query": "gate code" }),
+    );
+    daemon.local.will_say("No earlier chats mentioned that.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        brain.chat_local_stream("Search my past chats for gate code", &satellite, tx),
+    )
+    .await
+    .expect("Round-2 tool follow-up must NOT deadlock on thread_guard")
+    .expect("tool follow-up stream");
+    let mut reply2 = String::new();
+    while let Some(c) = rx.recv().await {
+        reply2.push_str(&c);
+    }
+    assert_eq!(reply2, "No earlier chats mentioned that.");
+    assert_eq!(daemon.local.requests().len(), 2, "Round 1 + Round 2 both ran");
+}

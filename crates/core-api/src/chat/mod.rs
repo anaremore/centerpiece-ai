@@ -43,7 +43,6 @@ mod use_tools;
 pub use active_turns::ActiveTurns;
 pub use retrieval::memory_context;
 pub use routes::{cancel_thread, chat, delete_thread, list_threads, search_threads, update_thread};
-pub(crate) use tool_offer::builtin_server_offered;
 pub use use_tools::tainted_call;
 
 // What only the crate's tests call, on the paths they have always used.
@@ -115,6 +114,38 @@ pub struct ChatRequest {
     /// this device; only a badge per file is stored with the message.
     #[serde(default)]
     attachments: Vec<ChatAttachmentInput>,
+}
+
+impl ChatRequest {
+    /// Builds a standard turn request for a voice satellite so voice and chat share the exact same
+    /// Stage 1 / Stage 2 (vault entities) / Stage 3 (intent) / Layer B (recall) / tool-offer
+    /// pipeline (`request::build_request_with`).
+    pub(crate) fn for_voice(thread_id: Uuid, message: String) -> Self {
+        Self {
+            thread_id,
+            message,
+            domains: None,
+            target: RouteTarget::ForceLocal,
+            use_memory: true,
+            consent_token: None,
+            local_model: None,
+            effort: ReasoningEffort::Off,
+            surface: TurnSurface::QuickChat,
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// Runs the shared chat turn-preparation pipeline (Stage 1/2/3 domains, Layer B vault recall,
+/// verified cards, tool offers, and local ambient context) for a voice satellite turn.
+pub(crate) async fn prepare_voice_request(
+    state: &crate::AppState,
+    thread_id: Uuid,
+    transcript: &str,
+) -> Result<core_router::RouteRequest, crate::error::ApiError> {
+    let body = ChatRequest::for_voice(thread_id, transcript.to_owned());
+    let (req, _) = request::build_request_with(state, &body, None).await?;
+    Ok(req)
 }
 
 const fn yes() -> bool {

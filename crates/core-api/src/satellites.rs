@@ -2015,66 +2015,45 @@ impl SatelliteBrain for StateBrain {
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
             let thread_id = self.thread_for(satellite).await?;
-            let base_domains =
-                crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
-            let mut domains = base_domains.clone();
-            domains.insert(DomainTag::Audio);
-            // Room audio and spoken commands never leave the LAN: locked before anything routes it.
-            let context = TaintedContext::new_multi(
-                transcript.to_owned(),
-                domains,
-                TrustTaint::TrustedUser,
-            )
-            .with_thread_id(thread_id)
-            .force_local();
-            if !context.is_force_local_only() {
-                return Err(TurnError::NotLocal);
-            }
-            let mut request = RouteRequest::new(
-                thread_id,
-                context.as_local_ref().clone(),
-                context.domains().iter().copied(),
-                context.trust(),
-            );
-            request.target = RouteTarget::ForceLocal;
-            request.surface = TurnSurface::QuickChat;
-            request.effort = ReasoningEffort::Off;
-            request.max_tokens = Some(MAX_CHAT_TOKENS);
-            let request = crate::weather::with_satellite_weather_card(&self.state, request).await;
+            // Unify voice turn preparation with chat's shared pipeline (Stage 1 floor + Stage 2
+            // vault entity index + Stage 3 local intent + Layer B memory/task/calendar/email
+            // retrieval + verified cards + shared tool offering + local ambient context).
+            let request =
+                crate::chat::prepare_voice_request(&self.state, thread_id, transcript)
+                    .await
+                    .map_err(|_| TurnError::ChatFailed)?;
+            let mut request =
+                crate::weather::with_satellite_weather_card(&self.state, request).await;
+
             let policy = self.state.router.policy().await;
             let allow_spotify = policy.policy_for(DomainTag::Media)
                 == core_types::DomainPolicy::CloudAllowed;
-            let builtin =
-                crate::chat::builtin_server_offered(&self.state, transcript, &base_domains);
-            let offered = crate::tools::offer(&self.state.mcp, transcript, |tool| {
-                // Never offer built-in Hue, Spotify, or Schedule tools unless the utterance
-                // actually asked for them (Issue #59 / ADR-036). Without this, common words like
-                // "the" in a public question match tool descriptions and pull Spotify/Hue into
-                // unrelated turns (blocking Public cloud fallback and causing music offers).
-                if !builtin(&tool.server_id) {
+            // Filter the shared tool offer down to tools permitted on voice satellites (ADR-057):
+            // on-device LocalStdio tools (excluding tabular CSV buffers) plus Spotify when Media
+            // is CloudAllowed. Remote web/weather tools are dropped here (home weather uses the
+            // pre-hydrated card above; open-world public queries use the isolated cloud fallback).
+            // For non-builtin personal servers, require their domain to be in `input_domains` so
+            // stopword overlap ("the", "in") never leaks personal tools into pure `Public` turns.
+            let offer_domains = request.input_domains.clone();
+            request.tools.retain(|tool| {
+                let Some((server_id, _)) = tool.name.split_once("__") else {
+                    return false;
+                };
+                if server_id == crate::tabular::DATA_SERVER_ID
+                    || server_id == crate::web_images::WEB_SERVER_ID
+                    || server_id == crate::weather::WEATHER_SERVER_ID
+                {
                     return false;
                 }
-                // Voice satellites have no uploaded CSV/spreadsheet attachments.
-                if tool.server_id == crate::tabular::DATA_SERVER_ID {
-                    return false;
-                }
-                // Only offer on-device local tools (tasks, reminders, calendar, Hue) plus Spotify
-                // when Media is CloudAllowed. Never offer arbitrary remote cloud servers on voice
-                // satellites (ADR-057).
-                let is_local = self.state.mcp.locality(&tool.server_id)
-                    == Some(McpServerLocality::LocalStdio);
+                let is_local =
+                    self.state.mcp.locality(server_id) == Some(McpServerLocality::LocalStdio);
                 let is_allowed_spotify =
-                    allow_spotify && tool.server_id == crate::spotify_tools::SPOTIFY_SERVER_ID;
+                    allow_spotify && server_id == crate::spotify_tools::SPOTIFY_SERVER_ID;
                 if !(is_local || is_allowed_spotify) {
                     return false;
                 }
-                // Built-in Hue/Spotify/Schedules were already explicitly matched by `builtin`.
-                // `personal` serves both Tasks and Notes (reminders/notes/tasks).
-                // For every other local personal tool (calendar, email), require its domain to be
-                // present in `base_domains` so stopword overlap ("the", "in") never leaks personal
-                // tools into pure `DomainTag::Public` queries.
                 let is_explicit_builtin = matches!(
-                    tool.server_id.as_str(),
+                    server_id,
                     crate::hue_tools::HUE_SERVER_ID
                         | crate::spotify_tools::SPOTIFY_SERVER_ID
                         | crate::schedule_tools::SCHEDULES_SERVER_ID
@@ -2082,27 +2061,35 @@ impl SatelliteBrain for StateBrain {
                 if is_explicit_builtin {
                     return true;
                 }
-                if tool.server_id == crate::os_tools::PERSONAL_SERVER_ID {
-                    return base_domains.contains(&DomainTag::Tasks)
-                        || base_domains.contains(&DomainTag::Notes);
+                if server_id == crate::os_tools::PERSONAL_SERVER_ID {
+                    return offer_domains.contains(&DomainTag::Tasks)
+                        || offer_domains.contains(&DomainTag::Notes);
                 }
                 self.state
                     .mcp
-                    .domain(&tool.server_id)
-                    .is_some_and(|d| base_domains.contains(&d))
+                    .domain(server_id)
+                    .is_some_and(|d| offer_domains.contains(&d))
             });
+            request.on_device_tools =
+                crate::tools::on_device_tools(&self.state.mcp, &request.tools);
 
             // Isolated `DomainTag::Public` cloud voice fallback (ADR-057 Public amendment):
-            // When the utterance touches strictly `{DomainTag::Public}` (zero personal domains),
-            // `Settings -> Privacy -> Public == CloudAllowed`, no local tool matched, and no
-            // pre-hydrated home weather card already answered it, route ONLY the isolated text
-            // question on an ephemeral zero-history thread (never audio, never personal history)
-            // with a strict 1-2 sentence spoken format. Falls back seamlessly to local on error.
-            let pure_public = !base_domains.is_empty()
-                && base_domains.iter().all(|d| *d == DomainTag::Public);
+            // Fires ONLY when the unified 3-stage pipeline + Layer B retrieval agree the turn
+            // touches strictly `{DomainTag::Public}` (zero personal domains, zero personal vault
+            // memories, zero local tools, zero verified cards), `Public == CloudAllowed`, and
+            // `public_search_blocked` is false. Runs on an ephemeral zero-history archived thread.
+            let pure_public = !request.input_domains.is_empty()
+                && request.input_domains.iter().all(|d| *d == DomainTag::Public);
+            let no_private_memories = request
+                .retrieved_memories
+                .iter()
+                .all(|m| m.domain == DomainTag::Public);
             if pure_public
+                && no_private_memories
+                && !request.force_local_only
+                && !request.public_search_blocked
                 && policy.policy_for(DomainTag::Public) == core_types::DomainPolicy::CloudAllowed
-                && offered.is_empty()
+                && request.tools.is_empty()
                 && request.verified_cards.is_empty()
             {
                 if let Ok(()) = self.try_public_cloud_stream(transcript, &deltas).await {
@@ -2110,12 +2097,27 @@ impl SatelliteBrain for StateBrain {
                     return Ok(());
                 }
             }
-            let mut request = request;
-            if !offered.is_empty() {
-                request.on_device_tools =
-                    crate::tools::on_device_tools(&self.state.mcp, &offered);
-                request.tools = offered;
+
+            // Room audio and spoken commands stay strictly local (ADR-057).
+            let mut local_domains = request.input_domains.clone();
+            local_domains.insert(DomainTag::Audio);
+            let context = TaintedContext::new_multi(
+                transcript.to_owned(),
+                local_domains.clone(),
+                TrustTaint::TrustedUser,
+            )
+            .with_thread_id(thread_id)
+            .force_local();
+            if !context.is_force_local_only() {
+                return Err(TurnError::NotLocal);
             }
+            request.input_domains = local_domains;
+            request.force_local_only = true;
+            request.target = RouteTarget::ForceLocal;
+            request.surface = TurnSurface::QuickChat;
+            request.effort = ReasoningEffort::Off;
+            request.max_tokens = Some(MAX_CHAT_TOKENS);
+
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
                 .state
@@ -2148,6 +2150,10 @@ impl SatelliteBrain for StateBrain {
 
             // Phase 2: execute requested local/allowed MCP tool calls instead of hallucinating.
             if !tool_deltas.is_empty() {
+                // CRITICAL: release Round 1's `stream` (and its per-thread `thread_guard` mutex)
+                // BEFORE Round 2 calls `route_stream(follow)` on the same `thread_id`, otherwise
+                // Round 2 deadlocks forever waiting for the thread lock.
+                drop(stream);
                 let calls = crate::tools::requested_calls(&tool_deltas, &request.tools);
                 let mut results = Vec::new();
                 let mut needs_approval = false;
@@ -2227,42 +2233,40 @@ impl SatelliteBrain for StateBrain {
                     return Ok(());
                 }
 
-                if !results.is_empty() {
-                    let mut follow = crate::tools::follow_up(
-                        &self.state.mcp,
-                        &request,
-                        prompt_time,
-                        results,
-                    );
-                    follow.effort = ReasoningEffort::Off;
-                    let mut stream2 = self
-                        .state
-                        .router
-                        .route_stream(follow)
-                        .await
-                        .map_err(|_| TurnError::ChatFailed)?;
-                    if stream2.decision.backend != SelectedBackend::Local
-                        || !stream2.decision.pinned_local
-                    {
-                        return Err(TurnError::NotLocal);
-                    }
-                    while let Some(chunk) = stream2.next_chunk().await {
-                        match chunk {
-                            Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
-                                let _ = deltas.send(delta).await;
-                            }
-                            Ok(StreamChunk::Done) => break,
-                            Ok(_) => {}
-                            Err(_) => return Err(TurnError::ChatFailed),
-                        }
-                    }
-                    drop(deltas);
-                    stream2.settle_usage().await;
-                    if let Err(err) = stream2.persist_turn().await {
-                        warn!(error = %err, "could not store a satellite follow-up turn");
-                    }
-                    return Ok(());
+                let mut follow = crate::tools::follow_up(
+                    &self.state.mcp,
+                    &request,
+                    prompt_time,
+                    results,
+                );
+                follow.effort = ReasoningEffort::Off;
+                let mut stream2 = self
+                    .state
+                    .router
+                    .route_stream(follow)
+                    .await
+                    .map_err(|_| TurnError::ChatFailed)?;
+                if stream2.decision.backend != SelectedBackend::Local
+                    || !stream2.decision.pinned_local
+                {
+                    return Err(TurnError::NotLocal);
                 }
+                while let Some(chunk) = stream2.next_chunk().await {
+                    match chunk {
+                        Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                            let _ = deltas.send(delta).await;
+                        }
+                        Ok(StreamChunk::Done) => break,
+                        Ok(_) => {}
+                        Err(_) => return Err(TurnError::ChatFailed),
+                    }
+                }
+                drop(deltas);
+                stream2.settle_usage().await;
+                if let Err(err) = stream2.persist_turn().await {
+                    warn!(error = %err, "could not store a satellite follow-up turn");
+                }
+                return Ok(());
             }
 
             drop(deltas);
