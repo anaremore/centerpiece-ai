@@ -1922,6 +1922,25 @@ pub(crate) fn is_pcm_cacheable(sentence: &str, cacheable: bool) -> bool {
         && !sentence.contains(['=', '°', '%'])
 }
 
+/// Formats the first line of `spotify__status` into a concise spoken sentence (e.g.
+/// `Now playing "Song" by Band.`), trimming verbose progress timestamps and device volume.
+fn concise_spoken_spotify_status(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let trimmed = first
+        .split_once(", ")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(first);
+    let trimmed = trimmed
+        .split_once(" from ")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}."))
+}
+
 /// Zero-LLM card status fast-path for voice satellites: checks [`instant_card_domain`] in memory
 /// first (0 I/O on misses), skips `Media` (speakers must name the actual track/artist), enforces
 /// `allow_vault` via [`is_personal_vault_domain`] so Household satellites never touch personal
@@ -2517,7 +2536,27 @@ impl SatelliteBrain for StateBrain {
         }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
-            let action = crate::reflex::match_for_state(&self.state, effective)?;
+            let action = if let Some(action) =
+                crate::reflex::match_for_state(&self.state, effective)
+            {
+                action
+            } else if crate::reflex::is_spotify_status_query(effective)
+                && self.state.spotify.tools_registered.load(Ordering::SeqCst)
+                && self
+                    .state
+                    .mcp
+                    .locality(crate::spotify_tools::SPOTIFY_SERVER_ID)
+                    .is_some()
+            {
+                crate::reflex::ReflexAction {
+                    server: crate::spotify_tools::SPOTIFY_SERVER_ID,
+                    tool: crate::spotify_tools::STATUS,
+                    arguments: serde_json::Map::new(),
+                    confirmation: "Nothing is playing on Spotify.".to_owned(),
+                }
+            } else {
+                return None;
+            };
             let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
                 return Some("That command could not be run.".to_owned());
             };
@@ -2543,19 +2582,39 @@ impl SatelliteBrain for StateBrain {
             Some(match self.state.mcp.invoke(tainted, gate).await {
                 Ok(McpInvokeOutcome::Completed { output }) => {
                     if output.as_local_ref().is_error {
-                        "That could not be done.".to_owned()
+                        if action.server == crate::spotify_tools::SPOTIFY_SERVER_ID
+                            && action.tool == crate::spotify_tools::STATUS
+                        {
+                            output
+                                .as_local_ref()
+                                .content
+                                .iter()
+                                .find_map(|item| item.get("text").and_then(Value::as_str))
+                                .and_then(concise_spoken_spotify_status)
+                                .unwrap_or_else(|| "That could not be done.".to_owned())
+                        } else {
+                            "That could not be done.".to_owned()
+                        }
                     } else if action.server == crate::spotify_tools::SPOTIFY_SERVER_ID
-                        && action.tool == crate::spotify_tools::PLAY
+                        && matches!(
+                            action.tool,
+                            crate::spotify_tools::PLAY | crate::spotify_tools::STATUS
+                        )
                     {
-                        output
+                        let spoken = output
                             .as_local_ref()
                             .content
                             .iter()
                             .find_map(|item| item.get("text").and_then(Value::as_str))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or(action.confirmation)
+                            .and_then(|text| {
+                                if action.tool == crate::spotify_tools::STATUS {
+                                    concise_spoken_spotify_status(text)
+                                } else {
+                                    let t = text.trim();
+                                    (!t.is_empty()).then(|| t.to_owned())
+                                }
+                            });
+                        spoken.unwrap_or(action.confirmation)
                     } else {
                         action.confirmation
                     }

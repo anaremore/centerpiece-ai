@@ -2987,3 +2987,71 @@ fn pcm_cache_excludes_dynamic_clock_and_calculator_replies() {
         );
     }
 }
+
+#[tokio::test]
+async fn satellite_spotify_status_reflex_enforces_policy_and_speaks_concisely() {
+    use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
+    use core_satellites::SatelliteVaultAccess;
+
+    let player_json = r#"{
+        "is_playing": true, "progress_ms": 63000,
+        "device": {"id": "dev1", "name": "Centerpiece Office", "type": "Speaker", "is_active": true, "volume_percent": 40},
+        "item": {"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "name": "Time", "duration_ms": 275000,
+                 "artists": [{"name": "Hans Zimmer"}], "album": {"name": "Inception", "images": []}}
+    }"#;
+    let devices_json = r#"{"devices":[{"id":"dev1","name":"Centerpiece Office","type":"Speaker","is_active":true,"volume_percent":40}]}"#;
+
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(59),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Under `LocalOnly`, `"what's playing?"` is refused without calling Spotify.
+    let mut local_policy = PrivacyPolicy::default();
+    local_policy.set_policy(DomainTag::Media, DomainPolicy::LocalOnly);
+    let daemon_local = crate::test_support::TestDaemon::with_policy(local_policy).await;
+    let web_local = FakeSpotifyWeb::new();
+    web_local.on("GET", "/v1/me/player", 200, player_json);
+    web_local.on("GET", "/v1/me/player/devices", 200, devices_json);
+    let state_local = daemon_local
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web_local) as _);
+    connect_account(state_local.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state_local).await;
+    let brain_local = StateBrain::new(state_local);
+    let refused = brain_local
+        .reflex("What's playing?", &office)
+        .await
+        .expect("refusal message");
+    assert!(
+        !refused.contains("Hans Zimmer") && !refused.contains("Time"),
+        "LocalOnly policy must block Spotify status read: {refused}"
+    );
+
+    // 2. Under `CloudAllowed`, `"what's playing?"` speaks concise `"Now playing \"Time\" by Hans Zimmer."`
+    //    without verbose progress timestamps or device volume.
+    let mut cloud_policy = PrivacyPolicy::default();
+    cloud_policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    let daemon_cloud = crate::test_support::TestDaemon::with_policy(cloud_policy).await;
+    let web_cloud = FakeSpotifyWeb::new();
+    web_cloud.on("GET", "/v1/me/player", 200, player_json);
+    web_cloud.on("GET", "/v1/me/player/devices", 200, devices_json);
+    let state_cloud = daemon_cloud
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web_cloud) as _);
+    connect_account(state_cloud.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state_cloud).await;
+    let brain_cloud = StateBrain::new(state_cloud);
+    let spoken = brain_cloud
+        .reflex("What's playing?", &office)
+        .await
+        .expect("spoken status");
+    assert_eq!(spoken, "Now playing \"Time\" by Hans Zimmer.");
+}

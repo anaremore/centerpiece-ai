@@ -680,3 +680,44 @@ async fn pause_targets_active_device_unless_room_speaker_is_active() {
     assert_eq!(writes.len(), 3);
     assert_eq!(writes[2].path, "/v1/me/player/pause?device_id=dev1");
 }
+
+#[tokio::test]
+async fn speaker_pick_strips_conversational_filler_through_transfer_tool() {
+    let candidates = vec![
+        ("Centerpiece Office".to_owned(), "dev-office"),
+        ("Kitchen Sonos".to_owned(), "dev-kitchen"),
+    ];
+    assert_eq!(
+        pick(&candidates, "my office speaker", "Spotify device").ok().copied(),
+        Some("dev-office")
+    );
+    assert_eq!(
+        pick(&candidates, "office speaker", "Spotify device").ok().copied(),
+        Some("dev-office")
+    );
+    assert_eq!(
+        pick(&candidates, "the kitchen speaker", "Spotify device").ok().copied(),
+        Some("dev-kitchen")
+    );
+    assert!(pick(&candidates, "my speaker", "Spotify device").is_err());
+
+    // Exercise the real `spotify__control` transfer call site with `"my office speaker"`.
+    let rig = rig().await;
+    rig.web.on(
+        "GET",
+        "/v1/me/player/devices",
+        200,
+        r#"{"devices":[{"id":"dev1","name":"Centerpiece Office","type":"Speaker","is_active":false,"volume_percent":35}]}"#,
+    );
+    rig.web.on("PUT", "/v1/me/player", 204, "");
+    let (text, is_err) = run(
+        &rig,
+        CONTROL,
+        json!({ "action": "transfer", "device_name": "my office speaker" }),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let writes = rig.web.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].path, "/v1/me/player");
+}

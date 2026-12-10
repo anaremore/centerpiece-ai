@@ -807,3 +807,118 @@ async fn text_chat_local_reflexes_bypass_the_model() {
         );
     }
 }
+
+#[test]
+fn spotify_echo_parity_reflexes_cover_transport_volume_shuffle_repeat_transfer_and_play() {
+    let sources = ReflexSources {
+        hue: None,
+        spotify: true,
+    };
+
+    // Transport, mute, Echo 1–10 volume scale vs explicit %, shuffle, repeat, transfer.
+    let control_cases: &[(&str, Value, &str)] = &[
+        ("stop", json!({"action": "pause"}), "Stopped."),
+        ("stop playing", json!({"action": "pause"}), "Stopped."),
+        ("continue", json!({"action": "resume"}), "Playing."),
+        ("go back", json!({"action": "previous"}), "Back one track."),
+        ("last song", json!({"action": "previous"}), "Back one track."),
+        ("mute", json!({"action": "volume", "volume_percent": 0}), "Muted."),
+        // Echo 1–10 scale without `%`: 4 -> 40%, 10 -> 100%; explicit `%` stays exact.
+        ("volume 4", json!({"action": "volume", "volume_percent": 40}), "Volume is at 40%."),
+        ("set volume to 10", json!({"action": "volume", "volume_percent": 100}), "Volume is at 100%."),
+        ("volume 4%", json!({"action": "volume", "volume_percent": 4}), "Volume is at 4%."),
+        ("volume 5 percent", json!({"action": "volume", "volume_percent": 5}), "Volume is at 5%."),
+        ("shuffle", json!({"action": "shuffle", "on": true}), "Shuffle is on."),
+        ("turn shuffle off", json!({"action": "shuffle", "on": false}), "Shuffle is off."),
+        ("repeat this song", json!({"action": "repeat", "mode": "track"}), "Repeating this track."),
+        ("loop this", json!({"action": "repeat", "mode": "track"}), "Repeating this track."),
+        ("repeat playlist", json!({"action": "repeat", "mode": "context"}), "Repeat is on."),
+        ("repeat off", json!({"action": "repeat", "mode": "off"}), "Repeat is off."),
+        (
+            "move music to the kitchen",
+            json!({"action": "transfer", "device_name": "kitchen"}),
+            "Moved playback to kitchen.",
+        ),
+        (
+            "transfer spotify to my office speaker",
+            json!({"action": "transfer", "device_name": "office speaker"}),
+            "Moved playback to office speaker.",
+        ),
+        (
+            "play this on my office speaker",
+            json!({"action": "transfer", "device_name": "office speaker"}),
+            "Moved playback to office speaker.",
+        ),
+    ];
+    for (msg, expected_args, expected_confirm) in control_cases {
+        let action = match_reflex(msg, &sources).unwrap_or_else(|| panic!("expected reflex: {msg}"));
+        assert_eq!((action.server, action.tool), (SPOTIFY_SERVER_ID, CONTROL), "{msg}");
+        assert_eq!(action.arguments, args(expected_args.clone()), "{msg}");
+        assert_eq!(action.confirmation, *expected_confirm, "{msg}");
+    }
+
+    // Play expansions: `"my office speaker"` strips `"my "`, `"put on"`, `"play artist"`, `"by"`.
+    let office_resume = match_reflex("Play Spotify on my office speaker.", &sources)
+        .expect("play spotify on my office speaker");
+    assert_eq!(office_resume.tool, crate::spotify_tools::PLAY);
+    assert_eq!(
+        office_resume.arguments,
+        args(json!({"device_name": "office speaker"}))
+    );
+
+    let put_on = match_reflex("put on some chill jazz", &sources).expect("put on");
+    assert_eq!(put_on.tool, crate::spotify_tools::PLAY);
+    assert_eq!(put_on.arguments, args(json!({"query": "chill jazz"})));
+
+    let artist = match_reflex("play artist miles davis", &sources).expect("artist");
+    assert_eq!(
+        artist.arguments,
+        args(json!({"query": "miles davis", "kind": "artist"}))
+    );
+
+    let song_by = match_reflex("play bohemian rhapsody by queen", &sources).expect("song by artist");
+    assert_eq!(
+        song_by.arguments,
+        args(json!({"query": "bohemian rhapsody queen"}))
+    );
+    // Song titles containing `"by <pronoun>"` are NOT mangled; `"stand by me by ben e king"`
+    // only strips the final `" by "`.
+    let stand_by_me = match_reflex("play stand by me", &sources).expect("stand by me");
+    assert_eq!(stand_by_me.arguments, args(json!({"query": "stand by me"})));
+    let stand_by_king = match_reflex("play stand by me by ben e king", &sources)
+        .expect("stand by me by ben e king");
+    assert_eq!(
+        stand_by_king.arguments,
+        args(json!({"query": "stand by me ben e king"}))
+    );
+
+    // `"play this on repeat"` / `"loop"` route to repeat, never transfer; bare `"repeat"` falls
+    // through; non-musical `"put on ..."` phrases never hijack lights/timers/chat.
+    let on_repeat = match_reflex("play this on repeat", &sources).expect("play this on repeat");
+    assert_eq!(
+        on_repeat.arguments,
+        args(json!({"action": "repeat", "mode": "track"}))
+    );
+    for fallthrough in [
+        "repeat",
+        "put on the kitchen lights",
+        "put on my shoes",
+        "put on a timer",
+        "play this on vinyl",
+    ] {
+        assert_eq!(match_reflex(fallthrough, &sources), None, "{fallthrough}");
+    }
+
+    // Now-playing spoken query helper.
+    for q in [
+        "What's playing?",
+        "what song is this?",
+        "Who sings this?",
+        "what album is this",
+    ] {
+        assert!(crate::reflex::is_spotify_status_query(q), "{q}");
+    }
+    for non_q in ["who is this?", "what time is it?", "play some music"] {
+        assert!(!crate::reflex::is_spotify_status_query(non_q), "{non_q}");
+    }
+}

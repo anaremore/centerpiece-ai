@@ -84,7 +84,7 @@ fn match_preferred_device<'a>(
     })
 }
 
-const STATUS: &str = "status";
+pub(crate) const STATUS: &str = "status";
 pub(crate) const PLAY: &str = "play";
 pub(crate) const CONTROL: &str = "control";
 const LIBRARY: &str = "library";
@@ -142,6 +142,35 @@ pub(crate) fn asks_for_playback(message: &str) -> bool {
     };
     if words.len() <= 4 && !message.contains('?') && SHORT_TRANSPORT_VERBS.contains(&words[start].as_str()) {
         return true;
+    }
+    if words.get(start).map(String::as_str) == Some("put")
+        && words.get(start + 1).map(String::as_str) == Some("on")
+        && words.len() > start + 2
+        && !message.contains('?')
+    {
+        let rest = &words[start + 2..];
+        let has_non_music = rest.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "light" | "lights" | "lamp" | "lamps" | "timer" | "alarm" | "heat" | "fan"
+                    | "shoes" | "jacket" | "coat" | "clothes" | "kettle" | "coffee"
+            )
+        });
+        let looks_musical = matches!(
+            rest.first().map(String::as_str),
+            Some("some" | "music" | "spotify" | "playlist" | "album" | "artist" | "my")
+        ) || rest.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "music" | "spotify" | "song" | "songs" | "track" | "tracks" | "playlist"
+                    | "album" | "artist" | "jazz" | "rock" | "pop" | "classical" | "lofi"
+                    | "chill" | "blues" | "country" | "metal" | "indie" | "beats" | "radio"
+                    | "podcast"
+            )
+        });
+        if !has_non_music && looks_musical {
+            return true;
+        }
     }
     PLAYBACK_VERBS.contains(&words[start].as_str())
         && words.get(start + 1).is_none_or(|next| {
@@ -407,13 +436,35 @@ fn pick<'a, T>(candidates: &'a [(String, T)], wanted: &str, what: &str) -> Resul
     }
     let exact: Vec<&(String, T)> = candidates.iter().filter(|(n, _)| normalize(n) == wanted).collect();
     let matches = if exact.is_empty() {
-        candidates
+        let partial: Vec<&(String, T)> = candidates
             .iter()
             .filter(|(n, _)| {
                 let n = normalize(n);
                 !n.is_empty() && (n.contains(&wanted) || wanted.contains(&n))
             })
-            .collect()
+            .collect();
+        if partial.is_empty() && what == "Spotify device" {
+            // Strip conversational filler ("my office speaker" -> "office") so spoken device
+            // aliases resolve to Spotify Connect names like "Office" or "Centerpiece Office".
+            let stripped: String = wanted
+                .split_whitespace()
+                .filter(|w| !matches!(*w, "my" | "the" | "this" | "speaker" | "speakers" | "satellite"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if stripped.is_empty() || stripped == wanted {
+                partial
+            } else {
+                candidates
+                    .iter()
+                    .filter(|(n, _)| {
+                        let n = normalize(n);
+                        !n.is_empty() && (n.contains(&stripped) || stripped.contains(&n))
+                    })
+                    .collect()
+            }
+        } else {
+            partial
+        }
     } else {
         exact
     };

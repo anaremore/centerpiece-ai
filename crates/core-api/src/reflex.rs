@@ -143,16 +143,92 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
         "pause" | "pause music" | "pause the music" | "pause spotify" | "pause playback" => {
             ("pause", "Paused.".to_owned())
         }
+        "stop" | "stop music" | "stop the music" | "stop playing" | "stop spotify"
+        | "stop playback" => ("pause", "Stopped.".to_owned()),
         "resume" | "resume music" | "resume the music" | "resume spotify" | "resume playback"
-        | "unpause" | "unpause music" | "unpause the music" => ("resume", "Playing.".to_owned()),
+        | "unpause" | "unpause music" | "unpause the music" | "continue" | "continue playing"
+        | "continue music" | "continue the music" => ("resume", "Playing.".to_owned()),
         "next" | "next song" | "next track" | "skip" | "skip song" | "skip track"
         | "skip this song" | "skip this track" | "skip the song" | "skip the track" => {
             ("next", "Skipped.".to_owned())
         }
-        "previous" | "previous song" | "previous track" => {
+        "previous" | "previous song" | "previous track" | "go back" | "last song"
+        | "last track" | "back a song" | "back one song" | "back a track" | "back one track" => {
             ("previous", "Back one track.".to_owned())
         }
+        "mute" | "mute music" | "mute the music" | "mute spotify" | "mute volume"
+        | "mute the volume" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("volume"));
+            arguments.insert("volume_percent".to_owned(), json!(0));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Muted.".to_owned(),
+            });
+        }
+        "shuffle" | "shuffle on" | "turn shuffle on" | "turn on shuffle" | "enable shuffle" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("shuffle"));
+            arguments.insert("on".to_owned(), json!(true));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Shuffle is on.".to_owned(),
+            });
+        }
+        "shuffle off" | "turn shuffle off" | "turn off shuffle" | "disable shuffle" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("shuffle"));
+            arguments.insert("on".to_owned(), json!(false));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Shuffle is off.".to_owned(),
+            });
+        }
+        "repeat on" | "turn repeat on" | "turn on repeat" | "repeat this song"
+        | "repeat song" | "repeat track" | "repeat this track" | "play this on repeat"
+        | "play this on loop" | "loop this" | "loop this song" | "loop this track" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("repeat"));
+            arguments.insert("mode".to_owned(), json!("track"));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Repeating this track.".to_owned(),
+            });
+        }
+        "repeat playlist" | "repeat album" | "repeat all" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("repeat"));
+            arguments.insert("mode".to_owned(), json!("context"));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Repeat is on.".to_owned(),
+            });
+        }
+        "repeat off" | "turn repeat off" | "turn off repeat" | "stop repeating" | "loop off" => {
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("repeat"));
+            arguments.insert("mode".to_owned(), json!("off"));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: "Repeat is off.".to_owned(),
+            });
+        }
         _ => {
+            if let Some(transfer) = spotify_transfer_action(utterance) {
+                return Some(transfer);
+            }
             if let Some(play) = spotify_play_action(utterance) {
                 return Some(play);
             }
@@ -193,26 +269,116 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
     })
 }
 
+/// Hints that a trailing `" on <speaker>"` phrase refers to a playback device or room rather
+/// than part of a song title (`"knockin on heavens door"`) or playback mode (`"on repeat"`).
+const DEVICE_HINTS: &[&str] = &[
+    "speaker", "speakers", "satellite", "echo", "sonos", "homepod", "tv", "room", "office",
+    "kitchen", "bedroom", "desk", "studio", "garage", "patio", "mac", "pc", "computer",
+    "phone", "ipad", "iphone",
+];
+
+fn has_device_hint(text: &str) -> bool {
+    text.split_whitespace().any(|w| DEVICE_HINTS.contains(&w))
+}
+
+/// Strips conversational prefixes (`"the "`, `"my "`, `"this "`) from a spoken speaker target.
+fn clean_speaker_target(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("the ")
+        .or_else(|| trimmed.strip_prefix("my "))
+        .or_else(|| trimmed.strip_prefix("this "))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+/// Matches explicit speaker transfer commands such as `"move music to the kitchen"`,
+/// `"transfer spotify to my office speaker"`, `"switch playback to living room"`, or
+/// `"play this on the office speaker"`.
+fn spotify_transfer_action(utterance: &str) -> Option<ReflexAction> {
+    const PREFIXES: &[&str] = &[
+        "move music to ",
+        "move the music to ",
+        "move spotify to ",
+        "move playback to ",
+        "move this to ",
+        "transfer music to ",
+        "transfer the music to ",
+        "transfer spotify to ",
+        "transfer playback to ",
+        "transfer to ",
+        "switch music to ",
+        "switch the music to ",
+        "switch spotify to ",
+        "switch playback to ",
+        "play this on ",
+    ];
+    let (prefix, tail) = PREFIXES
+        .iter()
+        .find_map(|p| utterance.strip_prefix(p).map(|t| (*p, t)))?;
+    let device = clean_speaker_target(tail);
+    if device.is_empty()
+        || matches!(
+            device,
+            "next" | "previous" | "spotify" | "repeat" | "loop" | "shuffle" | "vinyl"
+        )
+    {
+        return None;
+    }
+    if prefix == "play this on " && !has_device_hint(device) {
+        return None;
+    }
+    let mut arguments = Map::new();
+    arguments.insert("action".to_owned(), json!("transfer"));
+    arguments.insert("device_name".to_owned(), json!(device));
+    Some(ReflexAction {
+        server: SPOTIFY_SERVER_ID,
+        tool: CONTROL,
+        arguments,
+        confirmation: format!("Moved playback to {device}."),
+    })
+}
+
+/// Returns `true` for unambiguous spoken now-playing questions (`"what's playing?"`,
+/// `"what song is this?"`, `"who sings this?"`) that voice satellites can answer directly via
+/// `spotify__status` with zero LLM latency.
+pub(crate) fn is_spotify_status_query(message: &str) -> bool {
+    let trimmed = message
+        .trim()
+        .to_lowercase()
+        .replace('\u{2019}', "'");
+    let body = trimmed.trim_end_matches(['?', '.', '!']).trim();
+    let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        compact.as_str(),
+        "what's playing"
+            | "whats playing"
+            | "what is playing"
+            | "what's currently playing"
+            | "whats currently playing"
+            | "what song is this"
+            | "what track is this"
+            | "what song is playing"
+            | "what track is playing"
+            | "who sings this"
+            | "who plays this"
+            | "what artist is this"
+            | "what album is this"
+    )
+}
+
 /// Splits a trailing `" on <speaker>"` target off a Spotify play query when `<speaker>` looks
 /// like a playback device/room (e.g. `"office speaker"`, `"kitchen echo"`, `"living room"`),
 /// without breaking song titles like `"knockin on heavens door"`.
 fn split_play_device(rest: &str) -> (&str, Option<&str>) {
-    const DEVICE_HINTS: &[&str] = &[
-        "speaker", "speakers", "satellite", "echo", "sonos", "homepod", "tv", "room", "office",
-        "kitchen", "bedroom", "desk", "studio", "garage", "patio", "mac", "pc", "computer",
-        "phone", "ipad", "iphone",
-    ];
     let Some((head, tail)) = rest.rsplit_once(" on ") else {
         return (rest, None);
     };
-    let tail_clean = tail.trim().strip_prefix("the ").unwrap_or(tail.trim());
+    let tail_clean = clean_speaker_target(tail);
     if head.trim().is_empty() || tail_clean.is_empty() {
         return (rest, None);
     }
-    let matches_device = tail_clean
-        .split_whitespace()
-        .any(|w| DEVICE_HINTS.contains(&w));
-    if matches_device {
+    if has_device_hint(tail_clean) {
         (head.trim(), Some(tail_clean))
     } else {
         (rest, None)
@@ -229,8 +395,10 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
     }
     let rest = if utterance == "play" {
         ""
+    } else if let Some(after) = utterance.strip_prefix("play ") {
+        after.trim()
     } else {
-        utterance.strip_prefix("play ")?.trim()
+        utterance.strip_prefix("put on ")?.trim()
     };
     let rest = rest
         .strip_suffix(" on spotify")
@@ -257,6 +425,11 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
     } else if let Some(q) = rest.strip_suffix(" album") {
         let q = q.strip_prefix("the ").unwrap_or(q);
         (Some("album"), q.trim())
+    } else if let Some(q) = rest
+        .strip_prefix("artist ")
+        .or_else(|| rest.strip_prefix("the artist "))
+    {
+        (Some("artist"), q.trim())
     } else {
         (None, rest)
     };
@@ -273,6 +446,9 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
         // to the model for clarification rather than searching Spotify for the literal words.
         "it" | "this" | "that" | "that song" | "this song" | "that track" | "this track"
         | "the song" | "a song" | "that one" | "this one" => return None,
+        q if q.starts_with("this on ") || q.starts_with("that on ") || q.starts_with("it on ") => {
+            return None;
+        }
         "" | "music" | "some music" | "something" | "spotify" => {
             if on_suffix.is_empty() {
                 "Playing.".to_owned()
@@ -282,7 +458,28 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
         }
         q => {
             let q = q.strip_prefix("some ").unwrap_or(q).trim();
-            arguments.insert("query".to_owned(), json!(q));
+            // Spotify's search API matches `"<song> <artist>"` more reliably than literal
+            // `" by "`, but only strip the *last* `" by "` when followed by an artist name (not
+            // pronouns in song titles like `"stand by me"`).
+            let search_q = if kind.is_none() {
+                match q.rsplit_once(" by ") {
+                    Some((head, artist))
+                        if !head.trim().is_empty()
+                            && !artist.trim().is_empty()
+                            && !matches!(
+                                artist.trim(),
+                                "me" | "you" | "us" | "it" | "him" | "her" | "them" | "now"
+                                    | "myself" | "yourself"
+                            ) =>
+                    {
+                        format!("{} {}", head.trim(), artist.trim())
+                    }
+                    _ => q.to_owned(),
+                }
+            } else {
+                q.to_owned()
+            };
+            arguments.insert("query".to_owned(), json!(search_q));
             if let Some(k) = kind {
                 arguments.insert("kind".to_owned(), json!(k));
             }
@@ -324,15 +521,25 @@ fn relative_volume_change(utterance: &str) -> Option<i8> {
     }
 }
 
-/// `volume 30`, `volume 30%`, `volume to 30 percent`, `set volume to 30%`, `set the volume to 30`.
+/// `volume 30`, `volume 30%`, `volume to 30 percent`, `set volume to 30%`, `set the volume to 30`,
+/// plus Amazon Echo's 1–10 scale (`volume 4` → `40%`, `set volume to 7` → `70%` when no `%` or
+/// `"percent"` unit is spoken).
 fn volume_percent(utterance: &str) -> Option<u8> {
-    let (rest, percent) = trailing_percent(utterance, 0)?;
-    matches!(
+    let explicit_percent = utterance.ends_with('%') || utterance.ends_with(" percent");
+    let (rest, raw) = trailing_percent(utterance, 0)?;
+    let matches_prefix = matches!(
         rest,
         "volume" | "volume to" | "set volume to" | "set the volume to" | "spotify volume"
             | "spotify volume to"
-    )
-    .then_some(percent)
+    );
+    if !matches_prefix {
+        return None;
+    }
+    if !explicit_percent && (1..=10).contains(&raw) {
+        Some(raw * 10)
+    } else {
+        Some(raw)
+    }
 }
 
 /// Splits a trailing `N`, `N%` or `N percent` off `text`: what comes before it, and `N` if it is

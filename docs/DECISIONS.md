@@ -529,3 +529,14 @@ Short, durable records of *why* core bets were made so future agents and contrib
   4. **Raised routine complexity thresholds & `models.json` demotion:** Raise `MANY_RETRIEVED` (`4 -> 8`), `MANY_DOMAINS` (`2 -> 3`), and `MANY_TOOLS` (`2 -> 4`) so routine local lookups stay `Low` (`think: false` on `qwen3`), and replace `qwen2.5:7b` with `qwen3:8b` in `unknown_hardware_tags` and `qwen2.5:3b` in the 8–14 GiB fallbacks.
 - **Not chosen:** Dropping the system prompt completely (doubles verbosity and causes capability hallucination on Opus); removing the outer-frame guardrail in `encode_prompt` (weaker delimiter boundary and suppressible by crafted direct-caller messages); keeping `qwen2.5:7b` as default unknown-hardware recommendation after measured injection failure.
 - **Limits:** `prompt_preview` displays the local Zone 1; `eval_verified.date` in `models.json` remains unchanged until a full `eval-harness live` run is recorded.
+
+---
+
+### ADR-076: Spotify Echo-Parity Voice Reflexes & 1–10 Bare Volume Scale (Tier B)
+
+- **Context:** Everyday smart-speaker Spotify habits include `"stop"`, `"go back"`, `"mute"`, `"shuffle on/off"`, `"repeat this song"`, `"move music to <speaker>"`, `"put on <music>"`, `"what song is this?"`, and Amazon Echo's 1–10 bare volume scale (`"volume 4"` → `40%`). Conversational speaker phrases like `"my office speaker"` also failed exact substring matching against Spotify Connect names like `"Centerpiece Office"`.
+- **Decision:**
+  1. **Bare `volume 1..=10` maps to `10%..=100%`:** In `reflex::volume_percent`, a bare integer `1..=10` with no `%` or `"percent"` suffix scales by 10 (`volume 4` → `40%`, `volume 10` → `100%`), while explicit `%`/`"percent"` (`volume 4%` → `4%`), `volume 0` (`0%`), and `11..=100` remain exact percentages.
+  2. **Filler-word speaker fallback:** `spotify_tools::pick` strips `"my"`, `"the"`, `"this"`, `"speaker"`, `"speakers"`, and `"satellite"` when `what == "Spotify device"` and exact/substring matching finds no match, keeping ambiguity rejection intact.
+  3. **Zero-LLM satellite `"what's playing?"`:** Headless satellites route unambiguous now-playing queries through `spotify__status` via `mcp.invoke` (preserving `DomainTag::Media` policy gating) and speak only the concise track/artist prefix.
+- **Not chosen:** Matching bare `"repeat"` (conflicts with conversational "say that again") or unconstrained `"put on ..."` (would hijack `"put on the kitchen lights"` or `"put on a timer"`).
