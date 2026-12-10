@@ -139,6 +139,7 @@ export function SpotifyCard(props: { connectors: ConfiguredConnector[]; reload: 
 
 function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: () => void }) {
   const status = useResource(api.spotifyStatus);
+  const policy = useResource(api.policy);
   const reloadStatus = status.reload;
   const [clientId, setClientId] = useState("");
   const [copied, setCopied] = useState(false);
@@ -146,6 +147,8 @@ function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: ()
   const action = useAction();
   const accounts = status.data?.accounts ?? [];
   const connected = accounts.filter((a) => a.status !== "client_only");
+  const mediaPolicy = policy.data?.domain_policies.media;
+  const needsMediaCloud = connected.length > 0 && mediaPolicy !== undefined && mediaPolicy !== "cloud_allowed";
   const redirectUri = status.data?.redirect_uri ?? "";
   const problem = spotifyClientIdProblem(clientId);
 
@@ -188,30 +191,58 @@ function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: ()
       window.open(started.auth_url, "_blank", "noopener,noreferrer");
     });
 
+  const enableMediaCloud = () => {
+    const current = policy.data;
+    if (!current) return;
+    void action.run(async () => {
+      await api.savePolicy({
+        ...current,
+        domain_policies: {
+          ...current.domain_policies,
+          media: "cloud_allowed",
+        },
+      });
+      await policy.reload();
+    });
+  };
+
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
       <p className="flex items-center gap-1.5 font-medium">
         <Music aria-hidden className="size-4 text-muted" /> Spotify
       </p>
       {connected.length > 0 ? (
-        <ul className="flex flex-col divide-y divide-line">
-          {connected.map((account) => (
-            <SpotifyAccountRow
-              key={account.slug}
-              account={account}
-              connector={spotifySyncConnector(props.connectors, account.slug)}
-              busy={action.busy}
-              onSynced={props.reload}
-              onDisconnect={() =>
-                void action.run(async () => {
-                  await api.spotifyDisconnect(account.slug);
-                  await reloadStatus();
-                  props.reload();
-                })
-              }
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="flex flex-col divide-y divide-line">
+            {connected.map((account) => (
+              <SpotifyAccountRow
+                key={account.slug}
+                account={account}
+                connector={spotifySyncConnector(props.connectors, account.slug)}
+                busy={action.busy}
+                onSynced={props.reload}
+                onDisconnect={() =>
+                  void action.run(async () => {
+                    await api.spotifyDisconnect(account.slug);
+                    await reloadStatus();
+                    props.reload();
+                  })
+                }
+              />
+            ))}
+          </ul>
+          {needsMediaCloud && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-bg px-2.5 py-2 text-xs">
+              <p className="min-w-0 flex-1 text-muted">
+                Allow <strong className="font-medium text-ink">Media</strong> to use Cloud so voice speakers and
+                quick commands can control Spotify without asking every time.
+              </p>
+              <Button disabled={action.busy} onClick={enableMediaCloud}>
+                Allow Media in Cloud
+              </Button>
+            </div>
+          )}
+        </>
       ) : (
         <>
           <p className="text-xs text-muted">
