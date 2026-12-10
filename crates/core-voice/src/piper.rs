@@ -12,7 +12,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    kokoro::{build_session, normalize_for_speech},
+    kokoro::{build_session, g2p, normalize_for_speech},
     TextToSpeech, VoiceError, VoiceResult,
 };
 
@@ -94,9 +94,7 @@ impl PiperEngine {
             .and_then(|v| v.first().copied())
             .unwrap_or(2);
         let session = build_session(model_path)?;
-        let g2p = voice_g2p::G2P::with_config(voice_g2p::G2PConfig {
-            espeak_path: "\0".to_owned(),
-        });
+        let g2p = g2p();
         Ok(Self {
             session,
             sample_rate: cfg.audio.sample_rate,
@@ -234,6 +232,10 @@ mod tests {
             "Playing Paint It Black by The Rolling Stones on Office Speaker.",
             "Added Buy milk to your tasks.",
             "Use water around 195°F for the best extraction.",
+            "NVIDIA is trading at $132.45 today.",
+            "It costs $132.",
+            "The Rockets play next in Los Angeles.",
+            "Flights to San Jose, San Diego, San Antonio, and Las Vegas.",
         ];
         for (i, text) in cases.iter().enumerate() {
             let t = Instant::now();

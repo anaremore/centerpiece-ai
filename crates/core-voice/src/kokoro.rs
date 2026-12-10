@@ -5,7 +5,10 @@
 //! ([`crate::kokoro_vocab`]) in chunks of at most [`KOKORO_MAX_TOKENS`] → one model run per chunk with
 //! the style vector of the (mixed) voice for that token count → 24 kHz mono samples in RAM.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 use ort::{
     session::{builder::GraphOptimizationLevel, Session},
@@ -60,12 +63,31 @@ impl KokoroEngine {
     }
 }
 
+/// Phoneme overrides (misaki IPA notation) for high-frequency proper nouns missing from
+/// `voice-g2p`'s embedded `us_gold`/`us_silver` lexicons whose morphological stemmer otherwise
+/// mangles them (for example, `"Los Angeles"` -> `"lo+s angel+es"` = *"Lowe's Angels"*).
+const G2P_LEXICON_OVERRIDES: &[(&str, &str)] = &[
+    ("los", "lˈɔs"),
+    ("angeles", "ˈænʤələs"),
+    ("las", "lˈɑs"),
+    ("jose", "hOzˈA"),
+    ("diego", "diˈAgO"),
+    ("antonio", "æntˈOniO"),
+    ("spotify", "spˈɑɾəfˌI"),
+    ("nvidia", "ɛnvˈɪdiə"),
+];
+
 /// The G2P with its `espeak-ng` fallback disabled: a path with a NUL byte can never be spawned, so
 /// an unknown word is skipped instead of running a program found on `PATH`.
-fn g2p() -> voice_g2p::G2P {
+pub(crate) fn g2p() -> voice_g2p::G2P {
+    let overrides: HashMap<String, String> = G2P_LEXICON_OVERRIDES
+        .iter()
+        .map(|(word, ipa)| ((*word).to_owned(), (*ipa).to_owned()))
+        .collect();
     voice_g2p::G2P::with_config(voice_g2p::G2PConfig {
         espeak_path: "\0".to_owned(),
     })
+    .with_overrides(overrides)
 }
 
 pub(crate) fn build_session(model: &Path) -> VoiceResult<Session> {
@@ -156,19 +178,25 @@ pub(crate) fn normalize_for_speech(text: &str) -> String {
         if chars[i] == '-'
             && !prev_is_alnum
             && i + 1 < chars.len()
-            && chars[i + 1].is_ascii_digit()
+            && (chars[i + 1].is_ascii_digit()
+                || (chars[i + 1] == '$'
+                    && i + 2 < chars.len()
+                    && chars[i + 2].is_ascii_digit()))
         {
             out.push_str("minus ");
             i += 1;
             continue;
         }
 
+        // Currency: `$132`, `$132.45`, `$1,234.56`, `$1`, `$2.5 billion`.
+        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            i = consume_currency(&chars, i + 1, &mut out);
+            continue;
+        }
+
         if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let int_str: String = chars[start..i].iter().collect();
+            let (int_str, next_i) = consume_grouped_digits(&chars, i);
+            i = next_i;
 
             // 1. Time: `H:MM` or `HH:MM` (e.g. `5:36`, `12:05`, `5:00`).
             if i + 2 < chars.len()
@@ -280,6 +308,112 @@ pub(crate) fn normalize_for_speech(text: &str) -> String {
     }
 
     out
+}
+
+/// Consumes an integer with optional `,DDD` thousands separators (e.g. `1,234` -> `"1234"`).
+fn consume_grouped_digits(chars: &[char], mut i: usize) -> (String, usize) {
+    let mut digits = String::new();
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            digits.push(chars[i]);
+            i += 1;
+        } else if chars[i] == ','
+            && !digits.is_empty()
+            && i + 3 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 3].is_ascii_digit()
+            && !(i + 4 < chars.len() && chars[i + 4].is_ascii_digit())
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (digits, i)
+}
+
+/// Consumes a US-dollar amount starting at the first digit after `$`.
+fn consume_currency(chars: &[char], start: usize, out: &mut String) -> usize {
+    let (int_str, mut i) = consume_grouped_digits(chars, start);
+    let mut frac_str: Option<String> = None;
+    if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+        let mut f = String::new();
+        i += 1;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            f.push(chars[i]);
+            i += 1;
+        }
+        frac_str = Some(f);
+    }
+
+    // Check for trailing magnitude word (`$2.5 billion`, `$4 million`, `$10 thousand`).
+    let mut look = i;
+    while look < chars.len() && chars[look] == ' ' {
+        look += 1;
+    }
+    let word_start = look;
+    while look < chars.len() && chars[look].is_ascii_alphabetic() {
+        look += 1;
+    }
+    let trailing_word: String = chars[word_start..look].iter().collect();
+    let is_magnitude = matches!(
+        trailing_word.to_ascii_lowercase().as_str(),
+        "thousand" | "million" | "billion" | "trillion"
+    );
+
+    let Ok(whole) = int_str.parse::<u64>() else {
+        out.push_str(&int_str);
+        out.push_str(" dollars");
+        return i;
+    };
+
+    if is_magnitude {
+        out.push_str(&number_to_words(whole));
+        if let Some(frac) = frac_str {
+            out.push_str(" point");
+            for b in frac.bytes() {
+                out.push(' ');
+                out.push_str(&number_to_words(u64::from(b - b'0')));
+            }
+        }
+        out.push(' ');
+        out.push_str(&trailing_word);
+        out.push_str(" dollars");
+        return look;
+    }
+
+    match frac_str {
+        Some(ref frac) if frac.len() == 2 => {
+            let cents = frac.parse::<u64>().unwrap_or(0);
+            if whole == 0 && cents > 0 {
+                out.push_str(&number_to_words(cents));
+                out.push_str(if cents == 1 { " cent" } else { " cents" });
+            } else {
+                out.push_str(&number_to_words(whole));
+                out.push_str(if whole == 1 { " dollar" } else { " dollars" });
+                if cents > 0 {
+                    out.push_str(" and ");
+                    out.push_str(&number_to_words(cents));
+                    out.push_str(if cents == 1 { " cent" } else { " cents" });
+                }
+            }
+        }
+        Some(ref frac) => {
+            out.push_str(&number_to_words(whole));
+            out.push_str(" point");
+            for b in frac.bytes() {
+                out.push(' ');
+                out.push_str(&number_to_words(u64::from(b - b'0')));
+            }
+            out.push_str(" dollars");
+        }
+        None => {
+            out.push_str(&number_to_words(whole));
+            out.push_str(if whole == 1 { " dollar" } else { " dollars" });
+        }
+    }
+    i
 }
 
 fn consume_unit_suffix(chars: &[char], mut i: usize, out: &mut String) -> usize {
@@ -543,5 +677,35 @@ mod tests {
             normalize_for_speech("Today is December 9th, 98.6 degrees."),
             "Today is December ninth, ninety eight point six degrees."
         );
+        assert_eq!(
+            normalize_for_speech("$132"),
+            "one hundred thirty two dollars"
+        );
+        assert_eq!(
+            normalize_for_speech("$132.45"),
+            "one hundred thirty two dollars and forty five cents"
+        );
+        assert_eq!(normalize_for_speech("$1"), "one dollar");
+        assert_eq!(normalize_for_speech("$1.01"), "one dollar and one cent");
+        assert_eq!(
+            normalize_for_speech("$1,234.05"),
+            "one thousand two hundred thirty four dollars and five cents"
+        );
+        assert_eq!(
+            normalize_for_speech("$3.2 trillion"),
+            "three point two trillion dollars"
+        );
+        assert_eq!(normalize_for_speech("-$5"), "minus five dollars");
+    }
+
+    #[test]
+    fn g2p_overrides_pronounce_missing_us_cities_and_brands() {
+        let g2p = g2p();
+        let la = g2p.convert("Los Angeles").expect("g2p");
+        assert_eq!(la, "lˈɔs ˈænʤələs");
+        let sj = g2p.convert("San Jose").expect("g2p");
+        assert_eq!(sj, "sˈæn hOzˈA");
+        let nv = g2p.convert("Nvidia").expect("g2p");
+        assert_eq!(nv, "ɛnvˈɪdiə");
     }
 }
