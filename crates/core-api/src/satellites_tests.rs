@@ -2710,3 +2710,159 @@ async fn public_brave_web_search_fast_path_respects_policy_and_synthesizes_local
         "personal query must never hit Brave Search"
     );
 }
+
+/// Tier A multi-turn voice follow-up & privacy firewall test:
+/// 1. Ambiguous `"Set a timer"` asks `"For how long?"` (`reply_asks_followup == true`), and the
+///    next reply (`"5 minutes"`) resolves cleanly into a live timer (or `"Never mind"` cancels).
+/// 2. Public Brave follow-up (`"When do the Rockets play next?"` -> `"What channel is that on?"`)
+///    carries the prior public topic into Brave Search + local synthesis.
+/// 3. A personal turn (`"Check my calendar"`) wipes the follow-up window so private context NEVER
+///    leaks into a subsequent public Brave/cloud query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_followup_memory_resolves_clarifications_and_enforces_privacy_firewall() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::SecretVaultStore;
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingBraveNet {
+        queries: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WebSearchNet for RecordingBraveNet {
+        async fn get_json(
+            &self,
+            url: &url::Url,
+            _headers: &[(&'static str, Zeroizing<String>)],
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            let q = url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            self.queries.lock().unwrap().push(q);
+            Ok(json!({
+                "web": {
+                    "results": [{
+                        "title": "Rockets Broadcast",
+                        "url": "https://sports.example.com/rockets",
+                        "description": "Rockets play at Clippers tomorrow on Space City Home Network."
+                    }]
+                }
+            }))
+        }
+
+        async fn get_searxng_json(
+            &self,
+            _target: &crate::SearxngTarget,
+            _url: &url::Url,
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            unreachable!("Brave path only")
+        }
+    }
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.allow_cloud_web_search = true;
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+    let net = Arc::new(RecordingBraveNet {
+        queries: StdMutex::new(Vec::new()),
+    });
+    let state = daemon.state.clone().with_web_search_net(net.clone());
+    daemon
+        .store
+        .put_secret(crate::BRAVE_VAULT_KEY, b"brave-test-key")
+        .await
+        .expect("put brave key");
+
+    let brain = StateBrain::new(state);
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(56),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Ambiguous timer clarification -> follow-up duration -> timer set.
+    let ask = brain
+        .reflex("Set a timer", &office)
+        .await
+        .expect("clarify timer");
+    assert_eq!(ask, "For how long?");
+    assert!(crate::satellites::reply_asks_followup(&ask));
+    let set = brain
+        .reflex("5 minutes", &office)
+        .await
+        .expect("resolved timer");
+    assert_eq!(set, "Timer set for 5 minutes.");
+    let _ = brain.reflex("Cancel all timers", &office).await;
+
+    // Cancel path on pending clarification.
+    assert_eq!(
+        brain.reflex("Set a timer", &office).await.as_deref(),
+        Some("For how long?")
+    );
+    assert_eq!(
+        brain.reflex("Never mind", &office).await.as_deref(),
+        Some("Okay.")
+    );
+
+    // 2. Public Brave follow-up carries prior public topic.
+    daemon
+        .local
+        .will_say("The Rockets play tomorrow at the Clippers.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("When do the Houston Rockets play next?", &office, tx)
+        .await
+        .expect("turn 1");
+    while rx.recv().await.is_some() {}
+
+    daemon.local.will_say("It's on Space City Home Network.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What channel is that on?", &office, tx)
+        .await
+        .expect("turn 2 followup");
+    while rx.recv().await.is_some() {}
+    {
+        let qs = net.queries.lock().unwrap();
+        assert_eq!(qs.len(), 2);
+        assert!(
+            qs[1].contains("Houston Rockets"),
+            "public follow-up must carry prior public topic: {:?}",
+            qs[1]
+        );
+    }
+
+    // 3. Personal turn establishes a hard privacy firewall: subsequent public follow-up MUST NOT
+    //    carry any personal utterance into Brave Search.
+    daemon.local.will_say("You have a dentist appointment.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for dentist appointment", &office, tx)
+        .await
+        .expect("personal turn");
+    while rx.recv().await.is_some() {}
+
+    daemon.local.will_say("Tomorrow looks clear.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What is the weather in Tokyo?", &office, tx)
+        .await
+        .expect("public turn after personal");
+    while rx.recv().await.is_some() {}
+    {
+        let qs = net.queries.lock().unwrap();
+        assert_eq!(qs.len(), 3);
+        assert!(
+            !qs[2].to_ascii_lowercase().contains("dentist")
+                && !qs[2].to_ascii_lowercase().contains("calendar"),
+            "personal turn must NEVER leak into subsequent public search: {:?}",
+            qs[2]
+        );
+    }
+}

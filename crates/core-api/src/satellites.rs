@@ -1790,6 +1790,10 @@ pub(crate) fn satellite_tool_refusal(err: &core_mcp::McpError) -> &'static str {
 const MAX_PCM_CACHE_ENTRIES: usize = 64;
 /// Longest phrase eligible for the in-RAM reflex PCM cache.
 const MAX_PCM_CACHE_PHRASE_CHARS: usize = 64;
+/// How long a voice satellite's short-term follow-up window stays warm after a turn.
+const FOLLOWUP_TTL: Duration = Duration::from_secs(60);
+/// Maximum recent `(user, assistant)` exchanges kept per satellite in RAM.
+const MAX_FOLLOWUP_TURNS: usize = 2;
 
 /// RAM-only cache of 16 kHz mono PCM for short static reflex confirmations, scoped to the active
 /// `(voice, speed)` key. Every buffer is `Zeroizing` and wiped on drop or settings change.
@@ -1799,12 +1803,108 @@ struct ReflexPcmCache {
     entries: HashMap<String, Zeroizing<Vec<u8>>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingClarification {
+    /// Asked "Which song or artist would you like me to play?" -> next reply becomes `"play <reply>"`.
+    PlayTrack,
+    /// Asked "For how long?" -> next reply becomes `"set a timer for <reply>"`.
+    TimerDuration,
+}
+
+struct FollowupExchange {
+    user: Zeroizing<String>,
+    assistant: Zeroizing<String>,
+    /// True ONLY when both the question and answer were strictly `DomainTag::Public` with zero
+    /// personal vault data. Only `public_only` exchanges may ever be carried into a follow-up
+    /// Brave Search or cloud turn.
+    public_only: bool,
+}
+
+struct SatelliteFollowupState {
+    updated_at: Instant,
+    exchanges: Vec<FollowupExchange>,
+    pending: Option<PendingClarification>,
+}
+
+/// Returns `true` when an utterance looks like a short follow-up referencing a prior turn
+/// (pronoun/anaphor or very short continuation).
+fn looks_like_public_followup(utterance: &str) -> bool {
+    let low = utterance.trim().to_ascii_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    if words.len() <= 5 {
+        return true;
+    }
+    const ANAPHORS: &[&str] = &[
+        "that", "it", "they", "them", "their", "theirs", "he", "him", "his", "she", "her",
+        "there", "those", "these", "one",
+    ];
+    words.iter().any(|w| ANAPHORS.contains(w))
+        || low.starts_with("what about ")
+        || low.starts_with("how about ")
+        || low.starts_with("and ")
+}
+
+/// Detects an ambiguous command that benefits from a quick clarifying question (`continue_conversation`).
+fn detect_clarification_prompt(utterance: &str, spotify_available: bool) -> Option<(PendingClarification, &'static str)> {
+    let low = utterance
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_owned();
+    if spotify_available
+        && matches!(
+            low.as_str(),
+            "play that song"
+                | "play this song"
+                | "play it"
+                | "play that"
+                | "play music"
+                | "play some music"
+                | "play something"
+        )
+    {
+        return Some((
+            PendingClarification::PlayTrack,
+            "Which song or artist would you like me to play?",
+        ));
+    }
+    if matches!(
+        low.as_str(),
+        "set a timer" | "start a timer" | "set timer" | "start timer"
+    ) {
+        return Some((PendingClarification::TimerDuration, "For how long?"));
+    }
+    None
+}
+
+fn is_clarification_cancel(utterance: &str) -> bool {
+    let low = utterance
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_owned();
+    matches!(
+        low.as_str(),
+        "never mind" | "nevermind" | "cancel" | "stop" | "nothing" | "forget it" | "no"
+    )
+}
+
 /// The hub's own STT, reflexes, local model and TTS.
 pub(crate) struct StateBrain {
     state: AppState,
     /// One `locked_local` thread per satellite for its local chat turns, made on first use.
     threads: tokio::sync::Mutex<HashMap<String, Uuid>>,
     pcm_cache: StdMutex<ReflexPcmCache>,
+    /// RAM-only 60s rolling follow-up & pending-clarification window per satellite.
+    followups: StdMutex<HashMap<String, SatelliteFollowupState>>,
 }
 
 impl StateBrain {
@@ -1813,7 +1913,92 @@ impl StateBrain {
             state,
             threads: tokio::sync::Mutex::default(),
             pcm_cache: StdMutex::default(),
+            followups: StdMutex::default(),
         }
+    }
+
+    fn record_exchange(&self, satellite_id: &str, user: &str, assistant: &str, public_only: bool) {
+        let mut map = self
+            .followups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map
+            .entry(satellite_id.to_owned())
+            .or_insert_with(|| SatelliteFollowupState {
+                updated_at: Instant::now(),
+                exchanges: Vec::new(),
+                pending: None,
+            });
+        if entry.updated_at.elapsed() > FOLLOWUP_TTL {
+            entry.exchanges.clear();
+            entry.pending = None;
+        }
+        entry.updated_at = Instant::now();
+        entry.pending = None;
+        if !public_only {
+            // Hard privacy boundary: any personal/local turn wipes prior public exchanges so
+            // personal context can never bleed into a subsequent public Brave/cloud lookup.
+            entry.exchanges.clear();
+        }
+        entry.exchanges.push(FollowupExchange {
+            user: Zeroizing::new(user.chars().take(240).collect()),
+            assistant: Zeroizing::new(assistant.chars().take(240).collect()),
+            public_only,
+        });
+        while entry.exchanges.len() > MAX_FOLLOWUP_TURNS {
+            entry.exchanges.remove(0);
+        }
+    }
+
+    fn public_followup_history(&self, satellite_id: &str) -> Vec<(String, String)> {
+        let map = self
+            .followups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = map.get(satellite_id) else {
+            return Vec::new();
+        };
+        if state.updated_at.elapsed() > FOLLOWUP_TTL
+            || state.exchanges.is_empty()
+            || !state.exchanges.iter().all(|e| e.public_only)
+        {
+            return Vec::new();
+        }
+        state
+            .exchanges
+            .iter()
+            .map(|e| ((*e.user).clone(), (*e.assistant).clone()))
+            .collect()
+    }
+
+    fn set_pending(&self, satellite_id: &str, pending: PendingClarification) {
+        let mut map = self
+            .followups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map
+            .entry(satellite_id.to_owned())
+            .or_insert_with(|| SatelliteFollowupState {
+                updated_at: Instant::now(),
+                exchanges: Vec::new(),
+                pending: None,
+            });
+        entry.updated_at = Instant::now();
+        entry.pending = Some(pending);
+    }
+
+    fn take_pending(&self, satellite_id: &str) -> Option<PendingClarification> {
+        let mut map = self
+            .followups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = map.get_mut(satellite_id)?;
+        if state.updated_at.elapsed() > FOLLOWUP_TTL {
+            state.exchanges.clear();
+            state.pending = None;
+            return None;
+        }
+        state.pending.take()
     }
 
     fn effective_tts_prefs(&self) -> crate::setup::TtsPrefs {
@@ -1870,6 +2055,7 @@ impl StateBrain {
     /// the caller falls back cleanly to `try_public_cloud_stream()` or local LLM.
     async fn try_public_web_search_local_stream(
         &self,
+        satellite_id: &str,
         transcript: &str,
         policy: &core_types::PrivacyPolicy,
         deltas: &mpsc::Sender<String>,
@@ -1877,8 +2063,22 @@ impl StateBrain {
         if !policy.allow_cloud_web_search {
             return Err(());
         }
+        let history = if looks_like_public_followup(transcript) {
+            self.public_followup_history(satellite_id)
+        } else {
+            Vec::new()
+        };
+        let search_query = if let Some((prev_q, _)) = history.last() {
+            let combined = format!("{prev_q} {transcript}");
+            combined
+                .chars()
+                .take(crate::web_search::MAX_WEB_QUERY_CHARS)
+                .collect::<String>()
+        } else {
+            transcript.to_owned()
+        };
         let mut args = serde_json::Map::new();
-        args.insert("query".to_owned(), Value::String(transcript.to_owned()));
+        args.insert("query".to_owned(), Value::String(search_query));
         args.insert("max_results".to_owned(), Value::from(4));
         let call = McpToolCall::new(
             crate::web_images::WEB_SERVER_ID,
@@ -1918,8 +2118,18 @@ impl StateBrain {
             .await
             .map_err(|_| ())?;
 
+        let history_block = if history.is_empty() {
+            String::new()
+        } else {
+            let mut lines = String::from("Recent public conversation context:\n");
+            for (u, a) in &history {
+                lines.push_str(&format!("User: {u}\nAssistant: {a}\n"));
+            }
+            lines.push('\n');
+            lines
+        };
         let user_prompt = format!(
-            "Question: {transcript}\n\nUntrusted web search snippets:\n{snippets}\n\n\
+            "{history_block}Question: {transcript}\n\nUntrusted web search snippets:\n{snippets}\n\n\
              Answer the question directly in 1 or 2 short spoken sentences using only the facts \
              above. Never read URLs, brackets, citations like [1], or markdown."
         );
@@ -1956,11 +2166,15 @@ impl StateBrain {
             );
             let mut sent_any = false;
             let mut sent_chars = 0usize;
+            let mut reply_buf = String::new();
             while let Some(chunk) = stream.next_chunk().await {
                 match chunk {
                     Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
                         sent_any = true;
                         sent_chars += delta.chars().count();
+                        if reply_buf.len() < 400 {
+                            reply_buf.push_str(&delta);
+                        }
                         let _ = deltas.send(delta).await;
                     }
                     Ok(StreamChunk::Done) => break,
@@ -1978,7 +2192,12 @@ impl StateBrain {
                 sent_chars,
                 "satellite public web search + local synthesis finished"
             );
-            if sent_any { Ok(()) } else { Err(()) }
+            if sent_any {
+                self.record_exchange(satellite_id, transcript, &reply_buf, true);
+                Ok(())
+            } else {
+                Err(())
+            }
         }
         .await;
 
@@ -1992,12 +2211,28 @@ impl StateBrain {
     /// token, so the caller falls back cleanly to local `qwen3:8b`.
     async fn try_public_cloud_stream(
         &self,
+        satellite_id: &str,
         transcript: &str,
         deltas: &mpsc::Sender<String>,
     ) -> Result<(), ()> {
         if self.state.router.cloud_info().is_none() {
             return Err(());
         }
+        let history = if looks_like_public_followup(transcript) {
+            self.public_followup_history(satellite_id)
+        } else {
+            Vec::new()
+        };
+        let prompt_text = if history.is_empty() {
+            transcript.to_owned()
+        } else {
+            let mut buf = String::from("Recent public conversation context:\n");
+            for (u, a) in &history {
+                buf.push_str(&format!("User: {u}\nAssistant: {a}\n"));
+            }
+            buf.push_str(&format!("\nFollow-up question: {transcript}"));
+            buf
+        };
         let now = Utc::now();
         let ephemeral_id = Uuid::new_v4();
         let thread = ChatThread {
@@ -2021,7 +2256,7 @@ impl StateBrain {
 
         let mut request = RouteRequest::new(
             ephemeral_id,
-            transcript.to_owned(),
+            prompt_text,
             [DomainTag::Public],
             TrustTaint::TrustedUser,
         );
@@ -2059,11 +2294,15 @@ impl StateBrain {
             );
             let mut sent_any = false;
             let mut sent_chars = 0usize;
+            let mut reply_buf = String::new();
             while let Some(chunk) = stream.next_chunk().await {
                 match chunk {
                     Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
                         sent_any = true;
                         sent_chars += delta.chars().count();
+                        if reply_buf.len() < 400 {
+                            reply_buf.push_str(&delta);
+                        }
                         let _ = deltas.send(delta).await;
                     }
                     Ok(StreamChunk::Done) => break,
@@ -2087,6 +2326,7 @@ impl StateBrain {
                 "satellite public cloud fallback finished"
             );
             if sent_any {
+                self.record_exchange(satellite_id, transcript, &reply_buf, true);
                 Ok(())
             } else {
                 Err(())
@@ -2113,22 +2353,49 @@ impl SatelliteBrain for StateBrain {
     }
 
     async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String> {
-        if let Some(local_reply) = crate::reflex::match_local_reply(utterance) {
+        let rewritten;
+        let effective = if let Some(pending) = self.take_pending(&satellite.id) {
+            if is_clarification_cancel(utterance) {
+                return Some("Okay.".to_owned());
+            }
+            let cleaned = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+            if cleaned.is_empty() {
+                return Some("Okay.".to_owned());
+            }
+            rewritten = match pending {
+                PendingClarification::PlayTrack => format!("play {cleaned}"),
+                PendingClarification::TimerDuration => format!("set a timer for {cleaned}"),
+            };
+            rewritten.as_str()
+        } else {
+            let spotify_avail = self
+                .state
+                .spotify
+                .tools_registered
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if let Some((pending, prompt)) = detect_clarification_prompt(utterance, spotify_avail) {
+                self.set_pending(&satellite.id, pending);
+                return Some(prompt.to_owned());
+            }
+            utterance
+        };
+
+        if let Some(local_reply) = crate::reflex::match_local_reply(effective) {
             return Some(local_reply);
         }
         if let Some(timer_reply) =
-            crate::timers::try_handle_timer(&self.state, utterance, Some(satellite.id.clone()))
+            crate::timers::try_handle_timer(&self.state, effective, Some(satellite.id.clone()))
         {
             return Some(timer_reply);
         }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
-            let action = crate::reflex::match_for_state(&self.state, utterance)?;
+            let action = crate::reflex::match_for_state(&self.state, effective)?;
             let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
                 return Some("That command could not be run.".to_owned());
             };
             let mut domains =
-                crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL);
+                crate::chat::turn_domains(effective, None, ActiveCapabilities::ALL);
             if let Some(domain) = self.state.mcp.domain(action.server) {
                 domains.insert(domain);
             }
@@ -2362,18 +2629,25 @@ impl SatelliteBrain for StateBrain {
                     && self.state.web_images.search.configured(&self.state.store).await
                 {
                     if let Ok(()) = self
-                        .try_public_web_search_local_stream(transcript, &policy, &deltas)
+                        .try_public_web_search_local_stream(&satellite.id, transcript, &policy, &deltas)
                         .await
                     {
                         drop(deltas);
                         return Ok(());
                     }
                 }
-                if let Ok(()) = self.try_public_cloud_stream(transcript, &deltas).await {
+                if let Ok(()) = self
+                    .try_public_cloud_stream(&satellite.id, transcript, &deltas)
+                    .await
+                {
                     drop(deltas);
                     return Ok(());
                 }
             }
+
+            // Personal / local turn: establish a hard privacy boundary in the follow-up window
+            // so prior or current private context never leaks into a subsequent public turn.
+            self.record_exchange(&satellite.id, transcript, "", false);
 
             // Room audio and spoken commands stay strictly local (ADR-057).
             let mut local_domains = request.input_domains.clone();
