@@ -709,6 +709,7 @@ pub(crate) mod embedded {
     use librespot_playback::mixer::{Mixer, MixerConfig};
     use librespot_playback::player::Player;
     use sha2::{Digest, Sha256};
+    use tokio::runtime::Runtime;
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
@@ -956,10 +957,30 @@ pub(crate) mod embedded {
         Ok((session_config, discovery))
     }
 
+    /// The runtime discovery runs on, kept until the process ends. `libmdns` panics twice, which
+    /// aborts the process, when its responder's runtime ends before the responder has started or
+    /// stopped, as can happen when the hub shuts down.
+    fn discovery_runtime() -> Result<&'static Runtime, String> {
+        static RUNTIME: StdMutex<Option<&'static Runtime>> = StdMutex::new(None);
+        let mut slot = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(runtime) = *slot {
+            return Ok(runtime);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("spotify-discovery")
+            .enable_all()
+            .build()
+            .map_err(|err| format!("failed to start the Spotify Connect discovery runtime: {err}"))?;
+        Ok(*slot.insert(Box::leak(Box::new(runtime))))
+    }
+
     fn launch_discovery(
         session_config: &SessionConfig,
         speaker_name: &str,
     ) -> Result<Discovery, String> {
+        // Everything `launch` spawns goes to that runtime.
+        let _on_discovery_runtime = discovery_runtime()?.enter();
         Discovery::builder(
             session_config.device_id.clone(),
             session_config.client_id.clone(),
@@ -1748,6 +1769,7 @@ mod tests {
             let _token = audio.ensure_slot("den", AudioStreamFormat::LIBRESPOT_PCM);
             let stop = StopSignal::default();
             let stop_for_trigger = stop.clone();
+            let (writing_tx, writing_rx) = tokio::sync::oneshot::channel();
 
             let handle = tokio::task::spawn_blocking(move || {
                 let mut sink = SatelliteAudioSink::with_timing(
@@ -1763,6 +1785,7 @@ mod tests {
                 // 1 second of stereo audio would otherwise pace for ~990 ms; StopSignal must cut
                 // it short promptly.
                 let one_sec_samples = LIBRESPOT_BYTES_PER_SECOND / 2;
+                writing_tx.send(()).expect("the test waits");
                 let started = StdInstant::now();
                 let res = sink.write(
                     AudioPacket::Samples(vec![0.25; one_sec_samples]),
@@ -1771,6 +1794,8 @@ mod tests {
                 (res, started.elapsed())
             });
 
+            // On a busy machine the thread may take longer than any fixed delay to get there.
+            writing_rx.await.expect("the write begins");
             tokio::time::sleep(Duration::from_millis(40)).await;
             stop_for_trigger.trigger();
             let (res, elapsed) = handle.await.expect("join");
@@ -1823,6 +1848,26 @@ mod tests {
                 shutdown_started.elapsed()
             );
             assert!(supervisor.last_error("office").is_none());
+        }
+
+        /// `libmdns` panics twice, which aborts the whole process, when the runtime its responder
+        /// runs on ends before the responder has started or stopped. Without the runtime of its
+        /// own in `launch_discovery` this kills the test program instead of failing one test.
+        #[test]
+        fn a_runtime_that_ends_while_discovery_starts_or_stops_never_aborts_the_process() {
+            // The moment that matters depends on the machine, so many are tried.
+            for pause_ms in (0..5).flat_map(|_| [0, 0, 1, 2, 3, 5, 8, 12, 20, 40]) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let discovery = runtime
+                    .block_on(async { embedded::prepare_embedded_discovery("office", "Office") })
+                    .expect("discovery");
+                std::thread::sleep(Duration::from_millis(pause_ms));
+                drop(discovery);
+                drop(runtime);
+            }
         }
 
         #[tokio::test]
