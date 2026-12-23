@@ -718,6 +718,7 @@ pub(super) async fn command_origin(
         domains,
         thread_id: Some(thread.id),
         local_only: thread.locked_local || space_local_only,
+        household: false,
     })
 }
 
