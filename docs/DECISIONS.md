@@ -555,7 +555,7 @@ Short, durable records of *why* core bets were made so future agents and contrib
 ### ADR-078: Shared Speakers Reach Only Timers Set on Shared Speakers (Tier A)
 
 - **Context:** timers are kept in one list. A `Household` speaker, which may not read anything personal, could name, count and cancel a timer set in chat or on a `Personal` speaker ("20 minutes left on your insulin timer").
-- **Decision:** a timer remembers whether it was set on a `Household` speaker (`CommandOrigin::household`). A command from such a speaker reaches only those; to it the others do not exist, and its answers are the same words either way. Chat and `Personal` speakers reach all.
-- **Cost:** a harmless timer set in chat or on a `Personal` speaker cannot be asked about or cancelled in the kitchen.
-- **Limit:** the maximum number of timers counts all of them, so a shared speaker can refuse a new timer because of ones it does not mention.
+- **Decision:** a timer remembers whether it was set on a `Household` speaker (`CommandOrigin::household`). A command from such a speaker reaches only those; to it the others do not exist, and its answers are the same words either way. Chat and `Personal` speakers reach all. The limit of 16 timers is counted separately for the two kinds, so a refusal says nothing about the other kind.
+- **A speaker whose access changes:** what an announcement says is chosen by the access the speaker has when it speaks. A private timer that ends on a speaker made `Household` since says only "Time's up!", and a private reminder says nothing there. Such a speaker also starts a new conversation thread, so the local model does not see what was said before.
+- **Cost:** a harmless timer set in chat or on a `Personal` speaker cannot be asked about or cancelled in the kitchen, nor can one set on a speaker before it was made shared.
 - **Not chosen:** hiding only timers with a private-sounding name. The classifier is heuristic, and a name it does not know would be read out.

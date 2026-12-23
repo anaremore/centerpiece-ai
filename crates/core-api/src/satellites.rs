@@ -192,6 +192,12 @@ impl Default for VoiceTimings {
 // What a turn needs from the hub
 // ---------------------------------------------------------------------------------------------
 
+/// The key of a speaker's running conversation. A speaker whose vault access changes starts a new
+/// one, so what was said to it while it was personal is not there once it is shared (ADR-078).
+fn conversation_key(satellite: &SatelliteContext) -> String {
+    format!("{}/{}", satellite.vault_access.as_str(), satellite.id)
+}
+
 /// The satellite a turn runs on, as the voice loop sees it now (a rename or a new room applies to
 /// the next turn).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -773,7 +779,7 @@ pub(crate) enum Control {
     /// Plays the test chime over the voice assistant pipeline (`Err("busy")` if active).
     Chime(oneshot::Sender<Result<(), &'static str>>),
     /// Plays a chime followed by a spoken TTS announcement (e.g. an expired local timer).
-    Announce(String),
+    Announce(Announcement),
     /// Plays a RAM-only 400 ms dual-tone sine chime WAV via the satellite's ESPHome `media_player`.
     TestMedia(oneshot::Sender<Result<(), &'static str>>),
     /// Starts streaming the satellite's `librespot` bridge audio URL to its `media_player` (or
@@ -781,6 +787,24 @@ pub(crate) enum Control {
     PlayBridgeStream,
     /// Stops any active `librespot` bridge stream on the satellite's `media_player`.
     StopBridgeStream,
+}
+
+/// What to announce. The speaker's vault access is read when it speaks, because the owner may
+/// have changed it since the announcement was planned (ADR-078).
+#[derive(Debug, Clone)]
+pub(crate) struct Announcement {
+    pub personal: String,
+    /// The words on a shared `Household` speaker, or `None` to stay silent there.
+    pub household: Option<String>,
+}
+
+impl Announcement {
+    fn for_access(self, access: core_satellites::SatelliteVaultAccess) -> Option<String> {
+        match access {
+            core_satellites::SatelliteVaultAccess::Personal => Some(self.personal),
+            core_satellites::SatelliteVaultAccess::Household => self.household,
+        }
+    }
 }
 
 /// Completion notice from a spawned voice turn or chime task.
@@ -1073,8 +1097,10 @@ pub(crate) async fn run_voice_loop_with_media(
                             let _ = reply.send(Err("busy"));
                         }
                     }
-                    Control::Announce(text) => {
-                        if matches!(phase, Phase::Idle) {
+                    Control::Announce(announcement) => {
+                        let access = satellite.borrow().vault_access;
+                        let words = announcement.for_access(access);
+                        if let (Phase::Idle, Some(text)) = (&phase, words) {
                             runs += 1;
                             let run = runs;
                             let announce_parts = parts.clone();
@@ -2175,9 +2201,10 @@ impl StateBrain {
         format!("{voice}@{speed}")
     }
 
-    async fn thread_for(&self, satellite: &SatelliteContext) -> Result<Uuid, TurnError> {
+    pub(crate) async fn thread_for(&self, satellite: &SatelliteContext) -> Result<Uuid, TurnError> {
         let mut threads = self.threads.lock().await;
-        if let Some(id) = threads.get(&satellite.id) {
+        let key = conversation_key(satellite);
+        if let Some(id) = threads.get(&key) {
             if matches!(self.state.store.get_thread(*id).await, Ok(Some(_))) {
                 return Ok(*id);
             }
@@ -2201,7 +2228,7 @@ impl StateBrain {
             .create_thread(&thread)
             .await
             .map_err(|_| TurnError::ChatFailed)?;
-        threads.insert(satellite.id.clone(), thread.id);
+        threads.insert(key, thread.id);
         Ok(thread.id)
     }
 
@@ -3586,9 +3613,9 @@ impl SatelliteManager {
     }
 
     /// Plays a chime + spoken TTS announcement on satellite `id` if it is connected and idle.
-    pub(crate) fn announce(&self, id: &str, text: String) {
+    pub(crate) fn announce(&self, id: &str, announcement: Announcement) {
         if let Some((control, true)) = self.control(id) {
-            let _ = control.try_send(Control::Announce(text));
+            let _ = control.try_send(Control::Announce(announcement));
         }
     }
 
@@ -3606,7 +3633,10 @@ impl SatelliteManager {
             .map(|r| r.control.clone())
             .collect();
         for control in targets {
-            let _ = control.try_send(Control::Announce(text.to_owned()));
+            let _ = control.try_send(Control::Announce(Announcement {
+                personal: text.to_owned(),
+                household: None,
+            }));
         }
     }
 }

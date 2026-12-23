@@ -1,6 +1,7 @@
 //! Local named timers engine shared by both Chat and Voice satellites.
 //!
-//! - Bounded to [`MAX_ACTIVE_TIMERS`] concurrent timers in memory.
+//! - Bounded to [`MAX_ACTIVE_TIMERS`] concurrent timers in memory on shared speakers, and as many
+//!   elsewhere.
 //! - Zero-LLM instant parsing for common timer commands (`"Set a pasta timer for 8 minutes"`,
 //!   `"How much time is left on my timer?"`, `"Cancel the pasta timer"`, `"Cancel all timers"`).
 //! - When a timer set from a voice satellite expires, fires an announcement (chime + Piper TTS)
@@ -15,9 +16,10 @@ use tokio::task::AbortHandle;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::satellites::Announcement;
 use crate::AppState;
 
-/// Maximum concurrent timers in memory.
+/// Maximum concurrent timers in memory set on shared speakers, and as many set elsewhere.
 pub const MAX_ACTIVE_TIMERS: usize = 16;
 /// Minimum timer duration (1 second).
 pub const MIN_TIMER_SECS: u64 = 1;
@@ -120,7 +122,10 @@ impl TimerRegistry {
         let label_bg = clean_label.clone();
 
         let mut guard = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() >= MAX_ACTIVE_TIMERS {
+        // Shared speakers have a limit of their own: a common one would tell them how many timers
+        // they do not see, and let anyone in the room use up everyone's.
+        let same_kind = guard.iter().filter(|t| t.origin.household == origin.household).count();
+        if same_kind >= MAX_ACTIVE_TIMERS {
             return Err(format!(
                 "You already have {MAX_ACTIVE_TIMERS} timers running. Cancel one first."
             ));
@@ -462,11 +467,14 @@ pub fn try_handle_timer(
             let sat_mgr = state.satellites.clone();
             let sat_target = satellite_id.clone();
             let had_custom_label = label.is_some();
+            let household = origin.household;
             match state.timers.set_timer(label, duration, origin.clone(), move |done_label| {
                 info!(label = %done_label, satellite = ?sat_target, "local timer expired");
                 if let Some(id) = sat_target {
-                    let msg = format!("Time's up! Your {done_label} timer is done.");
-                    sat_mgr.announce(&id, msg);
+                    let personal = format!("Time's up! Your {done_label} timer is done.");
+                    // The speaker may have become a shared one since.
+                    let shared = if household { personal.clone() } else { "Time's up!".to_owned() };
+                    sat_mgr.announce(&id, Announcement { personal, household: Some(shared) });
                 }
             }) {
                 Ok(view) => {

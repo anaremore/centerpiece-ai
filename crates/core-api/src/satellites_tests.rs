@@ -2606,8 +2606,9 @@ async fn household_satellite_blocks_personal_vault_and_allows_timers_and_followu
 async fn a_household_speaker_never_reveals_or_cancels_a_private_timer() {
     use core_satellites::SatelliteVaultAccess;
 
-    let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
-    let brain = StateBrain::new(daemon.state.clone());
+    let state = base_state().await;
+    let app = crate::app(state.clone());
+    let brain = StateBrain::new(state);
     let speaker = |id: &str, vault_access| SatelliteContext {
         id: id.to_owned(),
         name: id.to_owned(),
@@ -2630,6 +2631,7 @@ async fn a_household_speaker_never_reveals_or_cancels_a_private_timer() {
         ("Cancel all timers", "No timers are running on the shared speakers."),
         ("Cancel the timer", "No timers are running on the shared speakers."),
         ("Cancel the insulin timer", "I couldn't find a insulin timer to cancel."),
+        ("How much time is left on the insulin timer?", "No timers are running on the shared speakers."),
     ];
 
     // The answers without any timer are the answers with private ones.
@@ -2637,22 +2639,95 @@ async fn a_household_speaker_never_reveals_or_cancels_a_private_timer() {
         assert_eq!(ask(&kitchen, text).await, answer, "{text}");
     }
     ask(&bedroom, "Set an insulin timer for 20 minutes").await;
-    let chat = crate::timers::CommandOrigin::default();
-    crate::timers::try_handle_timer(&daemon.state, "Set a therapy timer for 30 minutes", None, &chat)
-        .expect("chat timer");
+    let (status, thread, _) = call(&app, Method::POST, "/api/v1/threads", Some(json!({ "title": "Timers" })), false).await;
+    assert!(status.is_success(), "{thread}");
+    let message = json!({ "thread_id": thread["id"], "message": "Set a therapy timer for 5 minutes" });
+    let (status, _, said) = call(&app, Method::POST, "/api/v1/chat", Some(message), false).await;
+    assert!(status.is_success() && said.contains("therapy timer"), "{said}");
     for (text, answer) in questions {
         assert_eq!(ask(&kitchen, text).await, answer, "{text}");
     }
-    let named = ask(&kitchen, "How much time is left on the insulin timer?").await;
-    assert!(!named.contains(" left on your "), "{named}");
 
-    // Shared speakers share theirs, and "all" on one means those only.
+    // Shared speakers share theirs, also when a private one ends sooner, and "all" on one means
+    // those only.
+    ask(&hall, "Set a tea timer for 7 minutes").await;
+    assert_eq!(ask(&kitchen, "Cancel the timer").await, "Cancelled your tea timer.");
     ask(&hall, "Set a pasta timer for 8 minutes").await;
-    assert!(ask(&kitchen, "How much time is left on my timer?").await.contains("pasta"));
+    let one = ask(&kitchen, "What timers are running?").await;
+    assert!(one.starts_with("You have ") && one.ends_with(" left on your pasta timer."), "{one}");
+    assert_eq!(
+        ask(&kitchen, "How much time is left on the insulin timer?").await,
+        "I couldn't find a insulin timer."
+    );
     let all = ask(&bedroom, "What timers are running?").await;
     assert!(["pasta", "insulin", "therapy"].iter().all(|label| all.contains(label)), "{all}");
     assert_eq!(ask(&kitchen, "Cancel all timers").await, "Cancelled your pasta timer.");
     assert_eq!(ask(&bedroom, "Cancel all timers").await, "Cancelled 2 timers.");
+
+    // Private timers do not use up the shared limit, nor the other way round.
+    for _ in 0..crate::timers::MAX_ACTIVE_TIMERS {
+        assert_eq!(ask(&bedroom, "Set a timer for 9 minutes").await, "Timer set for 9 minutes.");
+    }
+    for _ in 0..crate::timers::MAX_ACTIVE_TIMERS {
+        assert_eq!(ask(&kitchen, "Set a timer for 9 minutes").await, "Timer set for 9 minutes.");
+    }
+    for full in [&bedroom, &kitchen] {
+        let refused = ask(full, "Set a timer for 9 minutes").await;
+        assert!(refused.starts_with("You already have 16 timers running."), "{refused}");
+    }
+}
+
+/// ADR-078 (Tier A): a speaker made shared while its private timer runs says that time is up, not
+/// what the timer is called, and starts a new conversation. Fails when `Control::Announce` does
+/// not look at the vault access, or the thread is kept by speaker id only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speaker_made_shared_keeps_what_was_private_to_itself() {
+    let voice = ScriptedBrain::new("", "", 1);
+    let (state, app, mut device) = paired_kitchen(Arc::clone(&voice)).await;
+    let set_access = |access: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = Some(json!({ "vault_access": access }));
+            let (status, body, _) =
+                call(&app, Method::PATCH, "/api/v1/satellites/kitchen", body, false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let set_timer = |label: &str, household: bool| {
+        let origin = crate::timers::CommandOrigin::spoken("", household);
+        let said = format!("Set a {label} timer for 1 second");
+        crate::timers::try_handle_timer(&state, &said, Some("kitchen".to_owned()), &origin)
+            .expect("timer");
+    };
+    let mut expected = Vec::new();
+    for (access, label, shared_timer, spoken) in [
+        ("personal", "insulin", false, "Time's up! Your insulin timer is done."),
+        ("household", "insulin", false, "Time's up!"),
+        ("household", "pasta", true, "Time's up! Your pasta timer is done."),
+    ] {
+        set_access("personal").await;
+        set_timer(label, shared_timer);
+        set_access(access).await;
+        until_run_end(&mut device).await;
+        expected.push(spoken.to_owned());
+        assert_eq!(voice.log(|log| log.spoken.clone()), expected, "{access} {label}");
+    }
+
+    let brain = StateBrain::new(state);
+    let mut speaker = SatelliteContext {
+        id: "bedroom".to_owned(),
+        name: "Bedroom".to_owned(),
+        room: None,
+        host_ip: lan(54),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
+    };
+    let private = brain.thread_for(&speaker).await.expect("thread");
+    speaker.vault_access = core_satellites::SatelliteVaultAccess::Household;
+    let shared = brain.thread_for(&speaker).await.expect("thread");
+    assert_ne!(private, shared);
+    assert_eq!(brain.thread_for(&speaker).await.ok(), Some(shared));
 }
 
 /// Tier A privacy & fast-path test: when Brave Search is configured and `allow_cloud_web_search`
