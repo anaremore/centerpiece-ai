@@ -259,7 +259,9 @@ fn memo_service<A: AsrEngine + 'static>(asr: Arc<A>, store: &Arc<SqliteStore>) -
 async fn mock_llm() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
-    let reply = || async {
+    // Takes the whole request: closing with part of it unread can reset the connection, answer and
+    // all.
+    let reply = |_: axum::body::Bytes| async {
         let chunk = json!({ "choices": [{ "delta": { "content": "remote hello" } }] });
         let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
         ([(header::CONTENT_TYPE, "text/event-stream")], sse)

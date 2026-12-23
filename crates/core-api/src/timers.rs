@@ -17,6 +17,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::satellites::Announcement;
+use crate::timer_phrases::{parse_set_command, without_please};
 use crate::AppState;
 
 /// Maximum concurrent timers in memory set on shared speakers, and as many set elsewhere.
@@ -272,12 +273,7 @@ pub fn parse_timer_command(raw: &str) -> Option<TimerCommand> {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    let low = low
-        .strip_prefix("please ")
-        .unwrap_or(&low)
-        .strip_suffix(" please")
-        .unwrap_or(&low)
-        .trim();
+    let low = without_please(&low);
     if !low.contains("timer") {
         return None;
     }
@@ -310,71 +306,11 @@ pub fn parse_timer_command(raw: &str) -> Option<TimerCommand> {
     // 3. Set commands: "set a timer for 5 minutes", "set a pasta timer for 8 minutes",
     //    "set a 5 minute timer", "start a 10 minute timer", "timer for 2 minutes".
     if low.starts_with("set ") || low.starts_with("start ") || low.starts_with("timer ") {
-        let duration = parse_duration(low)?;
-        let label = extract_set_label(low);
+        let (label, duration) = parse_set_command(low)?;
         return Some(TimerCommand::Set { label, duration });
     }
 
     None
-}
-
-fn word_to_u64(word: &str) -> Option<u64> {
-    if let Ok(n) = word.parse::<u64>() {
-        return Some(n);
-    }
-    match word {
-        "a" | "an" | "one" => Some(1),
-        "two" => Some(2),
-        "three" => Some(3),
-        "four" => Some(4),
-        "five" => Some(5),
-        "six" => Some(6),
-        "seven" => Some(7),
-        "eight" => Some(8),
-        "nine" => Some(9),
-        "ten" => Some(10),
-        "eleven" => Some(11),
-        "twelve" => Some(12),
-        "fifteen" => Some(15),
-        "twenty" => Some(20),
-        "thirty" => Some(30),
-        "forty" => Some(40),
-        "forty-five" => Some(45),
-        "fifty" => Some(50),
-        "sixty" => Some(60),
-        "ninety" => Some(90),
-        _ => None,
-    }
-}
-
-fn unit_multiplier(word: &str) -> Option<u64> {
-    match word.trim_end_matches([',', '.']) {
-        "second" | "seconds" | "sec" | "secs" | "s" => Some(1),
-        "minute" | "minutes" | "min" | "mins" | "m" => Some(60),
-        "hour" | "hours" | "hr" | "hrs" | "h" => Some(3600),
-        _ => None,
-    }
-}
-
-fn parse_duration(low: &str) -> Option<Duration> {
-    let tokens: Vec<&str> = low
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut total_secs: u64 = 0;
-    let mut i = 0;
-    while i + 1 < tokens.len() {
-        if let (Some(n), Some(mult)) = (word_to_u64(tokens[i]), unit_multiplier(tokens[i + 1])) {
-            total_secs = total_secs.saturating_add(n.saturating_mul(mult));
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    if total_secs == 0 {
-        return None;
-    }
-    Some(Duration::from_secs(total_secs))
 }
 
 fn extract_named_timer_label(low: &str) -> Option<String> {
@@ -396,40 +332,6 @@ fn extract_named_timer_label(low: &str) -> Option<String> {
         .unwrap_or(candidate)
         .trim();
     is_meaningful_label(candidate).then(|| candidate.to_owned())
-}
-
-fn extract_set_label(low: &str) -> Option<String> {
-    // Pattern A: "set a <label> timer for 8 minutes"
-    if let Some(before_timer) = low.split(" timer").next() {
-        let after_verb = before_timer
-            .strip_prefix("set a ")
-            .or_else(|| before_timer.strip_prefix("set an "))
-            .or_else(|| before_timer.strip_prefix("set the "))
-            .or_else(|| before_timer.strip_prefix("set "))
-            .or_else(|| before_timer.strip_prefix("start a "))
-            .or_else(|| before_timer.strip_prefix("start an "))
-            .or_else(|| before_timer.strip_prefix("start the "))
-            .or_else(|| before_timer.strip_prefix("start "))
-            .unwrap_or("")
-            .trim();
-        // Exclude duration words like "5 minute" or "10 second".
-        let has_unit = after_verb
-            .split(|c: char| c.is_whitespace() || c == '-')
-            .any(|w| unit_multiplier(w).is_some() || word_to_u64(w).is_some());
-        if !has_unit && is_meaningful_label(after_verb) {
-            return Some(after_verb.to_owned());
-        }
-    }
-    // Pattern B: "set a 5 minute timer called pasta" / "named pasta"
-    for kw in [" called ", " named ", " labeled "] {
-        if let Some((_, tail)) = low.split_once(kw) {
-            let clean = tail.trim();
-            if is_meaningful_label(clean) {
-                return Some(clean.to_owned());
-            }
-        }
-    }
-    None
 }
 
 fn is_meaningful_label(s: &str) -> bool {
@@ -620,12 +522,7 @@ pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOr
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    let low = low
-        .strip_prefix("please ")
-        .unwrap_or(&low)
-        .strip_suffix(" please")
-        .unwrap_or(&low)
-        .trim();
+    let low = without_please(&low);
 
     // 1. Alarms: "wake me up at 6:30 am", "set an alarm for 7 am", "set alarm for 6:45 am".
     for prefix in [
@@ -1033,6 +930,35 @@ mod tests {
             })
         );
         assert_eq!(parse_timer_command("What's the weather?"), None);
+    }
+
+    #[test]
+    fn please_does_not_change_a_command() {
+        let set = |label: Option<&str>, secs| {
+            Some(TimerCommand::Set {
+                label: label.map(str::to_owned),
+                duration: Duration::from_secs(secs),
+            })
+        };
+        for (said, expected) in [
+            ("Please set a timer for 5 minutes", set(None, 300)),
+            ("Set a timer for 5 minutes, please.", set(None, 300)),
+            ("Please, set a timer for 5 minutes please", set(None, 300)),
+            ("please set a pasta timer for half an hour", set(Some("pasta"), 1800)),
+            ("Set a timer called pasta for 10 minutes.", set(Some("pasta"), 600)),
+            (
+                "Please cancel the pasta timer",
+                Some(TimerCommand::Cancel { label: Some("pasta".to_owned()), all: false }),
+            ),
+        ] {
+            assert_eq!(parse_timer_command(said), expected, "{said}");
+        }
+        assert_eq!(parse_timer_command("Set a timer for 5 or 10 minutes, please"), None);
+        let alarm = parse_alarm_or_reminder_command("Please wake me up at 6:30 am").expect("alarm");
+        assert_eq!((alarm.hour_24, alarm.minute), (6, 30));
+        let reminder = parse_alarm_or_reminder_command("please remind me to call Sam at 3 pm, please")
+            .expect("reminder");
+        assert_eq!(reminder.message, "Call sam");
     }
 
     #[tokio::test]

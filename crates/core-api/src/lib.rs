@@ -67,6 +67,7 @@ mod tools;
 mod usage;
 mod voice_install;
 mod weather;
+mod timer_phrases;
 mod timers;
 mod web_images;
 mod web_search;
