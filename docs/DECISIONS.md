@@ -545,8 +545,9 @@ Short, durable records of *why* core bets were made so future agents and contrib
 
 - **Context:** Lane 0 chat replies (clock, timer, reminder, briefing) were stored as `public`, whatever they contained. After "Good morning", the next cloud-eligible question sent the briefing, with its task and event titles, to the cloud provider as chat history.
 - **Decision:**
-  1. A handler that reads the vault returns `InstantReply { text, domains, trust }`; the turn is stored with those domains, the message's own and the Space's, and pinned by the same rule as every other guide turn.
-  2. Quoted titles are classified as well as tagged: a task filed under `tasks` can be about health.
-  3. Rows already stored as only `public` are recognized when a cloud prompt is built, not migrated: briefings, reminders and their failure replies by how they start, other instant replies by classifying their text.
-- **Limits:** the classifier is English and heuristic. An old timer reply whose name it does not recognize as private still counts as `public`. An old briefing with nothing private in it is left out too.
+  1. A command's `CommandOrigin` (domains of the message and the Space, thread, local-only) is known before it runs. The turn is stored with it and with the domains and trust of every record the reply quotes or counts, and pinned by the same rule as every other guide turn.
+  2. Titles are classified as well as tagged: a task filed under `tasks` can be about health.
+  3. What a command creates keeps its origin: a timer for as long as it runs, a reminder through `storage_domain`. A locked conversation may therefore refuse a reminder, as it already does when a model saves one.
+  4. Turns already stored as only `public` are relabelled when read, not migrated: the user's message and the reply are both classified, and the fixed wording of briefings, reminders and alarms adds `calendar` / `tasks`. A turn found private is pinned whole.
+- **Limits:** the classifier is English and heuristic. A private word it does not know, in an old timer turn or in a new one outside a locked thread or Space, still counts as `public`.
 - **Not chosen:** pinning every instant reply (the time or a plain timer would needlessly drop out of cloud context); a vault migration (the same recognition, but irreversible).

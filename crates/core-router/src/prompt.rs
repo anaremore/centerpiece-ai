@@ -1835,7 +1835,7 @@ pub fn message_may_leave(
     thread_id: Uuid,
     now: DateTime<Utc>,
 ) -> bool {
-    if msg.pinned_local || msg.domains.is_empty() || is_mislabelled_instant_reply(msg) {
+    if msg.pinned_local || msg.domains.is_empty() {
         return false;
     }
     msg.domains.iter().all(|domain| match policy.policy_for(*domain) {
@@ -1850,26 +1850,64 @@ pub fn message_may_leave(
     })
 }
 
-/// Instant replies (briefing, reminder, timer) used to be stored as only `public`, although they
-/// quote the calendar, tasks, reminders and timer names. Such rows are still in users' vaults, so
-/// they are recognized here and their whole turn stays out of cloud prompts: briefings and
-/// reminders by how they start, anything else by classifying its text. Replies stored now carry
-/// their real domains; a briefing that is truly only `public` is merely left out.
-fn is_mislabelled_instant_reply(msg: &ChatMessage) -> bool {
-    const QUOTES_THE_VAULT: [&str; 4] = [
-        "Good morning! It's ",
-        "Reminder set for ",
-        "I couldn't schedule that right now.",
-        "I couldn't save that reminder right now.",
-    ];
-    msg.role == ChatRole::Assistant
-        && msg.model_used.as_deref() == Some("reflex")
-        && msg.domains.iter().eq([DomainTag::Public].iter())
-        && (QUOTES_THE_VAULT.iter().any(|start| msg.content.starts_with(start))
-            || classify_prompt_with_capabilities(&msg.content, ActiveCapabilities::ALL)
-                .domains
-                .iter()
-                .any(|domain| *domain != DomainTag::Public))
+/// Gives instant turns that were stored with too little their real domains (ADR-077).
+///
+/// Instant replies (briefing, reminder, timer) and the messages they answer used to be stored as
+/// only `public`. Such rows are still in users' vaults, so every reader that decides what may
+/// leave the device relabels its copy first. A turn with such a reply gets the domains its
+/// messages classify to, and those of what a briefing or reminder quotes; if that is more than
+/// `public`, the whole turn is pinned, because the domain of the quoted record is not known.
+/// Turns stored since carry their domains already and are left as they are.
+pub fn relabel_instant_turns(history: &mut [ChatMessage]) {
+    let public = BTreeSet::from([DomainTag::Public]);
+    let lengths: Vec<usize> = history_turns(history).iter().map(|turn| turn.len()).collect();
+    let mut rest = history;
+    for length in lengths {
+        let (turn, tail) = rest.split_at_mut(length);
+        rest = tail;
+        if !turn.iter().any(|msg| {
+            msg.role == ChatRole::Assistant
+                && msg.model_used.as_deref() == Some("reflex")
+                && msg.domains == public
+        }) {
+            continue;
+        }
+        let mut found = BTreeSet::new();
+        for msg in turn.iter() {
+            found.extend(
+                classify_prompt_with_capabilities(&msg.content, ActiveCapabilities::ALL).domains,
+            );
+            if msg.role == ChatRole::Assistant {
+                found.extend(quoted_by_instant_reply(&msg.content));
+            }
+        }
+        found.remove(&DomainTag::Public);
+        if found.is_empty() {
+            continue;
+        }
+        for msg in turn {
+            msg.domains.extend(found.iter().copied());
+            msg.pinned_local = true;
+        }
+    }
+}
+
+/// What the fixed wording of an instant briefing or reminder says it quotes.
+fn quoted_by_instant_reply(reply: &str) -> Vec<DomainTag> {
+    let briefing = reply.starts_with("Good morning! It's ");
+    let mut quoted = Vec::new();
+    if briefing && (reply.contains(" event today: ") || reply.contains(" events today, ")) {
+        quoted.push(DomainTag::Calendar);
+    }
+    if (briefing && (reply.contains(" open task: ") || reply.contains(" open tasks, ")))
+        || reply.starts_with("Reminder set for ")
+        || reply.starts_with("Alarm set for ")
+        || reply == "I couldn't schedule that right now."
+        || reply == "I couldn't save that reminder right now."
+    {
+        quoted.push(DomainTag::Tasks);
+    }
+    quoted
 }
 
 /// Whether a stored message must stay on the device whatever this turn's consent says: pinned,
@@ -1943,7 +1981,9 @@ pub fn project_cloud_history(
         trust: TrustTaint::TrustedUser,
         omitted_turns: 0,
     };
-    for turn in history_turns(history) {
+    let mut history = history.to_vec();
+    relabel_instant_turns(&mut history);
+    for turn in history_turns(&history) {
         if !turn
             .iter()
             .all(|msg| message_may_leave(msg, policy, consent, thread_id, now))
@@ -2009,33 +2049,50 @@ mod projection_tests {
         }
     }
 
-    /// Issue #38: whole turns are kept or left out; what is kept strictly alternates.
-    /// Rows stored before instant replies carried their real domains.
+    /// Turns stored before instant replies carried their real domains.
     #[test]
-    fn instant_replies_stored_as_public_stay_out_of_cloud_prompts() {
+    fn instant_turns_stored_as_public_stay_out_of_cloud_prompts() {
         let t = Uuid::new_v4();
         let now = Utc::now();
-        let policy = PrivacyPolicy::default();
-        let projected = |reply: &str, model: &str| {
+        // The most open policy: only the pin keeps a `tasks` turn back.
+        let policy = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        let turn = |said: &str, reply: &str, model: &str| {
             let mut answer = msg(t, ChatRole::Assistant, reply, DomainTag::Public, false);
             answer.model_used = Some(model.to_owned());
-            let history = [msg(t, ChatRole::User, "u", DomainTag::Public, false), answer];
-            project_cloud_history(&history, &policy, None, t, now).messages.len()
+            vec![msg(t, ChatRole::User, said, DomainTag::Public, false), answer]
         };
-        for private in [
-            "Good morning! It's Monday, June 1. You have 1 open task: Ask Sam.",
-            "Reminder set for 3 PM: Ask Sam.",
-            "I couldn't save that reminder right now.",
-            "Set a blood pressure medication timer for 5 minutes.",
+        for (said, reply, domain) in [
+            ("Good morning", "Good morning! It's Monday, June 1. You have 1 open task: Ask Sam.", DomainTag::Tasks),
+            ("Good morning", "Good morning! It's Monday, June 1. You have 2 events today, starting with Sam at 9:00 AM.", DomainTag::Calendar),
+            ("remind me to ask Sam at 3 pm", "Reminder set for 3 PM: Ask Sam.", DomainTag::Tasks),
+            ("remind me to ask Sam at 3 pm", "I couldn't save that reminder right now.", DomainTag::Tasks),
+            ("set a timer", "Set a blood pressure medication timer for 5 minutes.", DomainTag::Health),
+            ("wake me up at 6:30 am", "Alarm set for 6:30 AM.", DomainTag::Tasks),
+            // Only the user's own message is private.
+            ("cancel my biopsy timer", "You don't have any timers running.", DomainTag::Health),
+            ("set a 5 minute timer for my blood pressure medication", "Timer set for 5 minutes.", DomainTag::Health),
         ] {
-            assert_eq!(projected(private, "reflex"), 0, "{private}");
+            let mut history = turn(said, reply, "reflex");
+            assert!(project_cloud_history(&history, &policy, None, t, now).messages.is_empty(), "{said} / {reply}");
+            relabel_instant_turns(&mut history);
+            for msg in &history {
+                assert!(msg.pinned_local && msg.domains.contains(&domain), "{msg:?}");
+                assert!(message_is_local_only(msg, &policy));
+            }
         }
-        assert_eq!(projected("It's 3:05 PM.", "reflex"), 2);
-        assert_eq!(projected("Timer set for 5 minutes.", "reflex"), 2);
-        // A model's own answer is judged by its stored domains only.
-        assert_eq!(projected("Good morning! It's a fine day.", "gpt"), 2);
+        for (said, reply, model) in [
+            ("what time is it", "It's 3:05 PM.", "reflex"),
+            ("set a timer for 5 minutes", "Timer set for 5 minutes.", "reflex"),
+            ("Good morning", "Good morning! It's Monday, June 1.", "reflex"),
+            // A model's own answer is judged by its stored domains only.
+            ("Good morning", "Good morning! It's a fine day. You have 1 open task: rest.", "gpt"),
+        ] {
+            let history = turn(said, reply, model);
+            assert_eq!(project_cloud_history(&history, &policy, None, t, now).messages, history);
+        }
     }
 
+    /// Issue #38: whole turns are kept or left out; what is kept strictly alternates.
     #[test]
     fn projection_keeps_whole_cleared_turns_and_alternates() {
         let t = Uuid::new_v4();

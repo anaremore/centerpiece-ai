@@ -37,7 +37,7 @@ use crate::{
 use super::{
     active_turns::{run_cancellable, ActiveTurns},
     reflex_turn::{
-        instant_card_guide, instant_reply, not_connected_guide, run_guide_turn, run_reflex_turn,
+        command_origin, instant_card_guide, instant_reply, not_connected_guide, run_guide_turn, run_reflex_turn,
         Guide,
     },
     request::build_request_with,
@@ -109,27 +109,32 @@ pub async fn chat(
         && body.domains.is_none()
         && body.target != RouteTarget::ForceCloud
     {
-        if let Some((input_domains, reply)) = instant_reply(&state, &body.message).await {
+        if crate::timers::is_instant_command(&body.message) {
+            // The thread first: a timer or reminder remembers how private it is.
             let thread = state
                 .store
                 .get_thread(body.thread_id)
                 .await?
                 .ok_or_else(|| ApiError::not_found("thread"))?;
-            state.touch();
-            let mut req = core_router::RouteRequest::new(
-                thread.id,
-                body.message,
-                input_domains,
-                core_types::TrustTaint::TrustedUser,
-            );
-            req.surface = body.surface;
-            let guide = Guide::instant(&state, &thread, &mut req, reply).await?;
-            let (events, receiver) = mpsc::channel(32);
-            let guard = ActiveTurns::start(&state.turns, thread.id);
-            let turn = run_guide_turn(state, actor, req, guide, None, events.clone());
-            tokio::spawn(run_cancellable(guard, events, turn));
-            let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
-            return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
+            let policy = state.router.policy().await;
+            let origin = command_origin(&state, &policy, &thread, &body.message).await?;
+            if let Some(reply) = instant_reply(&state, &body.message, &origin).await {
+                state.touch();
+                let guide = Guide::instant(&policy, &origin, reply, body.target);
+                let mut req = core_router::RouteRequest::new(
+                    thread.id,
+                    body.message,
+                    origin.domains,
+                    core_types::TrustTaint::TrustedUser,
+                );
+                req.surface = body.surface;
+                let (events, receiver) = mpsc::channel(32);
+                let guard = ActiveTurns::start(&state.turns, thread.id);
+                let turn = run_guide_turn(state, actor, req, guide, None, events.clone());
+                tokio::spawn(run_cancellable(guard, events, turn));
+                let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
+                return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
+            }
         }
         if let Some(action) = crate::reflex::match_for_state(&state, &body.message) {
             let thread = state

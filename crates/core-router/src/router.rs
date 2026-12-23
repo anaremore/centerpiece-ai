@@ -42,7 +42,8 @@ use crate::breadcrumb::with_action_breadcrumbs;
 use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 use crate::prompt::{
     build_three_zone_prompt, compile_cloud_zone1, compile_zone1, history_turns,
-    message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
+    message_is_local_only, message_may_leave, project_cloud_history, relabel_instant_turns,
+    render_active_goals,
     select_goals_for_turn, space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient,
     PreparedRequest, ProjectedHistory, PromptMessage, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
 };
@@ -1940,6 +1941,7 @@ impl ModelRouter {
             .await?
             .ok_or(RouterError::ThreadNotFound(req.thread_id))?;
         let mut history = self.threads.list_messages(req.thread_id, None).await?;
+        relabel_instant_turns(&mut history);
 
         // Issue #107 (`ADR-072`): load the thread's authoritative Space under the per-thread lock.
         // Fails closed on AEAD tamper (`StoreError::Crypto`), on a missing Space row (`Ok(None)`),
