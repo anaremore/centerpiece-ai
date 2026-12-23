@@ -2800,15 +2800,18 @@ async fn voice_followup_memory_resolves_clarifications_and_enforces_privacy_fire
     assert_eq!(set, "Timer set for 5 minutes.");
     let _ = brain.reflex("Cancel all timers", &office).await;
 
-    // Cancel path on pending clarification.
-    assert_eq!(
-        brain.reflex("Set a timer", &office).await.as_deref(),
-        Some("For how long?")
-    );
-    assert_eq!(
-        brain.reflex("Never mind", &office).await.as_deref(),
-        Some("Okay.")
-    );
+    // Cancel path on pending clarification, however the timer was asked for.
+    for said in ["Set a timer", "Please set a timer.", "Set me a timer, please"] {
+        assert_eq!(
+            brain.reflex(said, &office).await.as_deref(),
+            Some("For how long?"),
+            "{said}"
+        );
+        assert_eq!(
+            brain.reflex("Never mind", &office).await.as_deref(),
+            Some("Okay.")
+        );
+    }
 
     // 2. Public Brave follow-up carries prior public topic.
     daemon

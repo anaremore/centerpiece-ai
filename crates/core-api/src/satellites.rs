@@ -1909,7 +1909,7 @@ fn detect_clarification_prompt(utterance: &str, spotify_available: bool) -> Opti
         ));
     }
     if matches!(
-        crate::timers::without_please(&low),
+        crate::timer_phrases::without_please(&low),
         "set a timer" | "set me a timer" | "start a timer" | "set timer" | "start timer"
     ) {
         return Some((PendingClarification::TimerDuration, "For how long?"));
