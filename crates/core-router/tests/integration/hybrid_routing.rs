@@ -528,11 +528,19 @@ async fn context_questions_route_by_meaning_after_a_local_only_turn() {
     assert_eq!(rig.cloud.hits(), 1);
 }
 
+/// Only a SQLCipher build needs the page key; plain SQLite ignores the pragma.
+fn open_raw(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).expect("open raw");
+    conn.execute_batch(&StoreKey::from_bytes(KEY).to_sqlcipher_key_pragma())
+        .expect("page key");
+    conn
+}
+
 /// Builds a version-9 database: the full schema without `MIGRATION_V10`, a thread that the old
 /// latch locked with `aad_version = 0` rows, and an unlocked one.
 fn write_version_9_database(path: &Path) -> (Uuid, Uuid) {
     drop(SqliteStore::open(path, StoreKey::from_bytes(KEY)).expect("create"));
-    let conn = rusqlite::Connection::open(path).expect("open raw");
+    let conn = open_raw(path);
     conn.execute_batch(
         "ALTER TABLE chat_messages DROP COLUMN aad_version;
          ALTER TABLE chat_messages DROP COLUMN pinned_local;
@@ -597,7 +605,7 @@ async fn version_9_locked_threads_are_pinned_and_released_on_upgrade() {
     assert_eq!(old[0].content, format!("My A1C is {A1C}"));
     let clean = rig.store.list_messages(unlocked, None).await.expect("clean rows");
     assert!(clean.iter().all(|m| !m.pinned_local));
-    let raw = rusqlite::Connection::open(rig._dir.path().join("hybrid.db")).expect("raw");
+    let raw = open_raw(&rig._dir.path().join("hybrid.db"));
     let versions: Vec<i64> = raw
         .prepare("SELECT DISTINCT aad_version FROM chat_messages")
         .expect("prepare")

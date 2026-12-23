@@ -230,6 +230,23 @@ pub(super) fn sanitize_salient_fts_query(tokens: &[String]) -> String {
         .join(" OR ")
 }
 
+/// FTS5's `porter` tokenizer stems even three-letter words (`bus` is indexed as `bu`, `gas` as
+/// `ga`), so a query token of one or two letters also hits words it is only the start of. Such a
+/// token must really occur in the entry, as in a build without FTS5.
+#[cfg(feature = "sqlcipher")]
+fn short_tokens_match(entry: &MemoryEntry, query_tokens: &[String]) -> bool {
+    let mut short = query_tokens
+        .iter()
+        .filter(|tok| tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_alphabetic()))
+        .peekable();
+    if short.peek().is_none() {
+        return true;
+    }
+    let mut words = tokenize_text(&entry.title);
+    words.extend(tokenize_text(&entry.content));
+    short.all(|tok| words.iter().any(|word| salient::same_word(word, tok)))
+}
+
 #[cfg(not(feature = "sqlcipher"))]
 fn entry_matches_all_tokens(entry: &MemoryEntry, query_tokens: &[String]) -> Option<f64> {
     if query_tokens.is_empty() {
@@ -877,6 +894,7 @@ fn fts_hits(
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
+        let query_tokens = tokenize_text(query);
         let filter = filter.clone();
         {
             let mut sql = String::from(
@@ -934,6 +952,9 @@ fn fts_hits(
             let mut idx = 1_usize;
             while let Some(row) = rows.next()? {
                 let entry = read_memory_row(row, cipher)?;
+                if !short_tokens_match(&entry, &query_tokens) {
+                    continue;
+                }
                 let bm25_raw: f64 = row.get(9)?;
                 hits.push(MemorySearchHit {
                     entry,

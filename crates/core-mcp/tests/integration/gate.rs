@@ -23,6 +23,7 @@ use support::call;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+const STORE_KEY: [u8; 32] = [31; 32];
 const TOOLS: [&str; 4] = ["read_it", "light_on", "change_it", "unclassified"];
 
 #[derive(Default)]
@@ -103,7 +104,7 @@ struct Fixture {
 async fn fixture() -> Fixture {
     // A file, because in-memory databases lock differently when used concurrently.
     let dir = TempDir::new().expect("temp dir");
-    let store = SqliteStore::open(dir.path().join("test.db"), StoreKey::generate());
+    let store = SqliteStore::open(dir.path().join("test.db"), StoreKey::from_bytes(STORE_KEY));
     let store = Arc::new(store.expect("store"));
     let host = McpHost::new(Arc::clone(&store));
     let (local, remote) = (Arc::new(Mock::default()), Arc::new(Mock::default()));
@@ -683,6 +684,9 @@ async fn an_approval_forged_in_sqlite_is_never_executed() {
     fx.decide(denied, ApprovalStatus::Denied).await;
 
     let raw = rusqlite::Connection::open(fx._dir.path().join("test.db")).expect("raw open");
+    // Only a SQLCipher build needs the page key; plain SQLite ignores the pragma.
+    raw.execute_batch(&StoreKey::from_bytes(STORE_KEY).to_sqlcipher_key_pragma())
+        .expect("page key");
     for id in [pending, denied] {
         let changed = raw
             .execute(

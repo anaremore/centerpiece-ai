@@ -24,9 +24,10 @@ fn open(dir: &TempDir) -> (SqliteStore, std::path::PathBuf) {
     (store, path)
 }
 
-/// Whoever holds the database file but not the master key: a plain SQLite connection.
+/// Whoever can write the database file (in a SQLCipher build: past the page key too) but goes
+/// around the store.
 fn raw(path: &std::path::Path) -> Connection {
-    Connection::open(path).expect("raw open")
+    crate::raw_open(path, [7; 32])
 }
 
 fn approval(status: ApprovalStatus) -> PendingApproval {

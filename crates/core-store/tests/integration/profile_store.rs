@@ -6,7 +6,6 @@ use core_types::{
     DomainTag, ProfileChangeKind, ProposalDecision, ProposalDraft, ProposalKind, ProposalStatus,
     TrustTaint, TrustedProposalSource, MAX_PROFILE_REVISIONS, PROPOSAL_TTL_DAYS,
 };
-use rusqlite::Connection;
 use tempfile::TempDir;
 
 fn witness() -> TrustedProposalSource {
@@ -72,7 +71,7 @@ async fn profile_text_is_encrypted_at_rest_and_bound_to_its_row() {
         }
 
         // Row-bound AAD: a ciphertext swapped into another row (or domain) does not decrypt.
-        let conn = Connection::open(&path).expect("raw conn");
+        let conn = rusqlite::Connection::open(&path).expect("raw conn");
         let enc_a: Vec<u8> = conn
             .query_row(
                 "SELECT text_enc FROM user_goals WHERE id = ?1",
@@ -240,7 +239,7 @@ async fn revisions_are_a_bounded_ring() {
             .unwrap();
     }
     drop(store);
-    let conn = Connection::open(&path).expect("raw");
+    let conn = crate::raw_open(&path, [7; 32]);
     let count: i64 = conn
         .query_row("SELECT count(*) FROM profile_revisions", [], |r| r.get(0))
         .expect("count");
