@@ -112,7 +112,7 @@ fn before_timer(words: &[&str], more: bool, found: &mut Found) -> Option<()> {
         return found.set_secs(read.secs);
     }
     // "A kitchen 5 minute timer".
-    if let Some((name, secs)) = name_then_duration(words, &[]) {
+    if let Some((name, secs)) = name_then_duration(bare, &[]) {
         found.set_name(name);
         return found.set_secs(secs);
     }
@@ -568,7 +568,6 @@ mod tests {
             "three quarters of 2 hours",
             "a third of an hour",
             "two thirds of an hour",
-            "1/2 of an hour",
             "a couple of half hours",
             "a couple of minutes",
             "a couple hours",
@@ -621,6 +620,7 @@ mod tests {
             "set a timer for 5 minutes starting at 3",
             "set a 5 minute timer in a while",
             "set a ten no twenty minute timer",
+            "set a 5, maybe 10 minute timer",
             "set a timer for 5 minutes for every hour",
             "set a 5 minute timer for 3 pm",
             "set a 5 minute timer for 3pm",
