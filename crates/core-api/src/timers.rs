@@ -500,6 +500,28 @@ pub(crate) struct AlarmOrReminderCommand {
     pub is_alarm: bool,
     pub hour_24: u32,
     pub minute: u32,
+    /// "tomorrow" was said: the next calendar day, even if the time is still ahead today.
+    pub tomorrow: bool,
+}
+
+/// Splits a trailing "tomorrow" or "today" off a clock time. The flag is `true` for "tomorrow".
+fn split_day(time: &str) -> (&str, bool) {
+    if let Some(time) = time.strip_suffix(" tomorrow") {
+        return (time.trim(), true);
+    }
+    (time.strip_suffix(" today").unwrap_or(time).trim(), false)
+}
+
+/// Whether a reminder's own text names a day ("call Sam tomorrow", "pay rent on Friday"). The day
+/// may be part of the when, which only the model can tell.
+fn names_a_day(task: &str) -> bool {
+    task.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "today" | "tonight" | "tomorrow" | "week" | "weekend" | "month" | "monday" | "tuesday"
+                | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+        )
+    })
 }
 
 /// Parses `"6:30 am"`, `"7 am"`, `"3:15 p.m."`, `"12 pm"` into `(hour_24, minute)`.
@@ -574,17 +596,14 @@ pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOr
         "alarm for ",
     ] {
         if let Some(rest) = low.strip_prefix(prefix) {
-            let time_str = rest
-                .strip_suffix(" tomorrow")
-                .or_else(|| rest.strip_suffix(" today"))
-                .unwrap_or(rest)
-                .trim();
+            let (time_str, tomorrow) = split_day(rest);
             if let Some((hour_24, minute)) = parse_clock_time_12h(time_str) {
                 return Some(AlarmOrReminderCommand {
                     message: "Alarm".to_owned(),
                     is_alarm: true,
                     hour_24,
                     minute,
+                    tomorrow,
                 });
             }
         }
@@ -595,13 +614,15 @@ pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOr
         if let Some(after_at) = rest.strip_prefix("at ") {
             if let Some((time_part, task_part)) = after_at.split_once(" to ") {
                 let task = task_part.trim();
-                if !task.is_empty() {
-                    if let Some((hour_24, minute)) = parse_clock_time_12h(time_part) {
+                let (time_str, tomorrow) = split_day(time_part);
+                if !task.is_empty() && !names_a_day(task) {
+                    if let Some((hour_24, minute)) = parse_clock_time_12h(time_str) {
                         return Some(AlarmOrReminderCommand {
                             message: capitalize_first(task),
                             is_alarm: false,
                             hour_24,
                             minute,
+                            tomorrow,
                         });
                     }
                 }
@@ -609,18 +630,15 @@ pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOr
         } else if let Some(after_to) = rest.strip_prefix("to ") {
             if let Some((task_part, time_part)) = after_to.rsplit_once(" at ") {
                 let task = task_part.trim();
-                let time_str = time_part
-                    .strip_suffix(" tomorrow")
-                    .or_else(|| time_part.strip_suffix(" today"))
-                    .unwrap_or(time_part)
-                    .trim();
-                if !task.is_empty() {
+                let (time_str, tomorrow) = split_day(time_part);
+                if !task.is_empty() && !names_a_day(task) {
                     if let Some((hour_24, minute)) = parse_clock_time_12h(time_str) {
                         return Some(AlarmOrReminderCommand {
                             message: capitalize_first(task),
                             is_alarm: false,
                             hour_24,
                             minute,
+                            tomorrow,
                         });
                     }
                 }
@@ -639,17 +657,22 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-/// Computes the next local occurrence of `(hour_24, minute)` strictly after `now_local`.
-fn next_local_clock_utc(hour_24: u32, minute: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+/// Computes the next local occurrence of `(hour_24, minute)` strictly after `now_local`, or the one
+/// on the following calendar day for `tomorrow`.
+fn next_local_clock_utc(
+    now_local: chrono::DateTime<chrono::Local>,
+    hour_24: u32,
+    minute: u32,
+    tomorrow: bool,
+) -> Option<chrono::DateTime<chrono::Utc>> {
     use chrono::{Local, TimeZone};
-    let now_local = Local::now();
     let today = now_local.date_naive();
     let naive_today = today.and_hms_opt(hour_24, minute, 0)?;
     let cand_today = Local
         .from_local_datetime(&naive_today)
         .earliest()
         .or_else(|| Local.from_local_datetime(&naive_today).latest())?;
-    let chosen = if cand_today > now_local {
+    let chosen = if cand_today > now_local && !tomorrow {
         cand_today
     } else {
         let tomorrow = today.succ_opt()?;
@@ -673,8 +696,12 @@ pub(crate) async fn try_handle_alarm_or_reminder(
     if !allow_vault {
         return Some("Personal vault access isn't enabled on this speaker.".to_owned());
     }
-    let due_utc = next_local_clock_utc(cmd.hour_24, cmd.minute)?;
-    let spoken_time = format_clock_time_12h(cmd.hour_24, cmd.minute);
+    let due_utc =
+        next_local_clock_utc(chrono::Local::now(), cmd.hour_24, cmd.minute, cmd.tomorrow)?;
+    let mut spoken_time = format_clock_time_12h(cmd.hour_24, cmd.minute);
+    if cmd.tomorrow {
+        spoken_time.push_str(" tomorrow");
+    }
     let mut args = serde_json::Map::new();
     args.insert("message".to_owned(), serde_json::Value::String(cmd.message.clone()));
     args.insert(
@@ -922,6 +949,7 @@ mod tests {
                 is_alarm: true,
                 hour_24: 6,
                 minute: 30,
+                tomorrow: false,
             })
         );
         assert_eq!(
@@ -931,6 +959,7 @@ mod tests {
                 is_alarm: true,
                 hour_24: 7,
                 minute: 0,
+                tomorrow: false,
             })
         );
         assert_eq!(
@@ -940,6 +969,7 @@ mod tests {
                 is_alarm: false,
                 hour_24: 15,
                 minute: 0,
+                tomorrow: false,
             })
         );
         assert_eq!(
@@ -949,12 +979,46 @@ mod tests {
                 is_alarm: false,
                 hour_24: 20,
                 minute: 15,
+                tomorrow: false,
             })
         );
         assert_eq!(parse_alarm_or_reminder_command("What time is it?"), None);
+        for said in [
+            "wake me up at 6:30 am tomorrow",
+            "remind me at 3 pm tomorrow to call the dentist",
+            "remind me to call the dentist at 3 pm tomorrow",
+        ] {
+            let command = parse_alarm_or_reminder_command(said).expect(said);
+            assert!(command.tomorrow, "{said}");
+        }
+        // A day anywhere else is left to the model.
+        for said in [
+            "Remind me to call Sam tomorrow at 9am",
+            "remind me to pay rent on friday at 9 am",
+            "remind me at 9 am to call Sam on monday",
+        ] {
+            assert_eq!(parse_alarm_or_reminder_command(said), None, "{said}");
+        }
         assert!(is_morning_briefing_utterance("Good morning!"));
         assert!(is_morning_briefing_utterance("Give me my morning briefing."));
         assert!(!is_morning_briefing_utterance("Good night"));
+    }
+
+    #[test]
+    fn tomorrow_is_the_next_day_even_when_the_time_is_still_ahead() {
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 1, 14, 9, 0, 0).single().expect("time");
+        let day = |hour, tomorrow| {
+            next_local_clock_utc(now, hour, 0, tomorrow)
+                .expect("due")
+                .with_timezone(&Local)
+                .format("%d %H")
+                .to_string()
+        };
+        assert_eq!(day(15, false), "14 15");
+        assert_eq!(day(15, true), "15 15");
+        assert_eq!(day(8, false), "15 08");
+        assert_eq!(day(8, true), "15 08");
     }
 
     #[tokio::test]
