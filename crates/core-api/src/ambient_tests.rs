@@ -1046,3 +1046,50 @@ async fn an_owned_smart_home_reminder_stays_under_smart_home() {
     assert_eq!(turn.stored.len(), 1, "{}", turn.sse);
     assert_eq!(turn.stored[0].domain, DomainTag::SmartHome, "{:?}", turn.stored[0]);
 }
+
+/// ADR-077: the same for the digest of a thread with an instant briefing stored as only `public`
+/// before such replies kept their domains. Fails without `relabel_instant_turns` in `ambient.rs`.
+#[tokio::test]
+async fn an_old_briefing_thread_digest_keeps_storage_lock_on_ambient_turn() {
+    let turn = reminder_turn_with(
+        "Remind me to buy coffee beans tomorrow",
+        "Buy coffee beans",
+        |state| async move {
+            let old = thread(&state, "morning").await;
+            let said = "Good morning! It's Monday, June 1. You have 1 open task: OLD_BRIEFING_TASK.";
+            for (role, text, model) in [
+                (ChatRole::User, "Good morning", None),
+                (ChatRole::Assistant, said, Some("reflex".to_owned())),
+            ] {
+                state
+                    .store
+                    .append_message(&ChatMessage {
+                        id: Uuid::new_v4(),
+                        thread_id: old,
+                        role,
+                        content: text.to_owned(),
+                        domains: BTreeSet::from([DomainTag::Public]),
+                        trust: TrustTaint::TrustedUser,
+                        model_used: model,
+                        created_at: Utc::now(),
+                        cards: Vec::new(),
+                        pinned_local: false,
+                    })
+                    .await
+                    .expect("message");
+            }
+            // A digest as it was made then: without the mark of a pinned source.
+            let mut digest = memory(
+                "Thread digest: x",
+                "- Noted: OLD_BRIEFING_TASK",
+                DomainTag::Notes,
+                &[format!("{THREAD_DISTILL_REF_PREFIX}{old}")],
+            );
+            digest.id = thread_digest_id(old);
+            state.store.upsert_memory(&digest).await.expect("digest");
+        },
+    )
+    .await;
+    assert!(turn.first_prompt.contains("OLD_BRIEFING_TASK"), "{}", turn.first_prompt);
+    assert!(turn.stored.is_empty(), "{:?}", turn.stored);
+}

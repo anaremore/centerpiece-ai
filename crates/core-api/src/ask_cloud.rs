@@ -1444,7 +1444,8 @@ pub async fn draft(
         .get_thread(thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
-    let messages = state.store.list_messages(thread_id, None).await?;
+    let mut messages = state.store.list_messages(thread_id, None).await?;
+    core_router::relabel_instant_turns(&mut messages);
     let target_idx = messages
         .iter()
         .position(|m| m.id == body.message_id)

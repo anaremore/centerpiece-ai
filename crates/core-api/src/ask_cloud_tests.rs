@@ -1950,3 +1950,45 @@ async fn round1_concurrent_double_execute_allows_exactly_one_cloud_call() {
         "concurrent double /execute must dispatch cloud at most once"
     );
 }
+
+/// ADR-077: a draft about an instant briefing stored as only `public` before such replies kept
+/// their domains knows what the briefing quoted. Fails without `relabel_instant_turns` in `draft`.
+#[tokio::test]
+async fn a_draft_about_an_old_briefing_knows_its_domains() {
+    let h = harness(PrivacyPolicy::default(), Some("cloud reply"), None).await;
+    let (thread_id, _) =
+        seed_private_turn(&h.state.store, "Private q", "Local answer", DomainTag::Public).await;
+    let said = "Good morning! It's Monday, June 1. You have 1 open task: Call the bank.";
+    let mut asked = Uuid::nil();
+    for (role, text, model) in [
+        (ChatRole::User, "Good morning", None),
+        (ChatRole::Assistant, said, Some("reflex".to_owned())),
+    ] {
+        asked = Uuid::new_v4();
+        let message = ChatMessage {
+            id: asked,
+            thread_id,
+            role,
+            content: text.to_owned(),
+            domains: BTreeSet::from([DomainTag::Public]),
+            trust: TrustTaint::TrustedUser,
+            model_used: model,
+            created_at: Utc::now(),
+            cards: Vec::new(),
+            pinned_local: false,
+        };
+        h.state.store.append_message(&message).await.expect("message");
+    }
+    h.local.will_say("How do people plan a morning?");
+    let (status, body) = api_post(
+        &h.router_app,
+        &format!("/api/v1/threads/{thread_id}/ask-cloud/draft"),
+        json!({ "message_id": asked }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let draft_id: Uuid = body["draft_id"].as_str().expect("id").parse().expect("uuid");
+    let draft = h.state.ask_cloud_drafts.take_for_execute(draft_id, thread_id, Utc::now());
+    let Ok(draft) = draft else { panic!("no draft") };
+    assert!(draft.private_domains.contains(&DomainTag::Tasks), "{draft:?}");
+}

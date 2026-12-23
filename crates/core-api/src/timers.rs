@@ -766,9 +766,11 @@ pub(crate) async fn try_handle_alarm_or_reminder(
                 reply(&format!("Reminder set for {spoken_time}: {}.", cmd.message))
             }
         }
-        // Why a locked conversation refuses it, in the tool's words.
+        // A refusal must not read like "saved, but only here": say first that nothing is set, then
+        // why, in the tool's words.
         Ok(core_mcp::McpInvokeOutcome::Completed { output }) if origin.local_only => {
-            reply(output.as_local_ref().text().trim())
+            let what = if cmd.is_alarm { "alarm" } else { "reminder" };
+            reply(&format!("No {what} was set. {}", output.as_local_ref().text().trim()))
         }
         _ => reply("I couldn't save that reminder right now."),
     }
@@ -1200,7 +1202,11 @@ mod tests {
             try_handle_alarm_or_reminder(&daemon.state, "remind me at 3 pm to call Bo", true, &locked)
                 .await
                 .expect("refused");
-        assert!(refused.text.contains("nothing was saved"), "{}", refused.text);
+        assert!(refused.text.starts_with("No reminder was set. "), "{}", refused.text);
+        let refused = try_handle_alarm_or_reminder(&daemon.state, "wake me up at 5 am", true, &locked)
+            .await
+            .expect("refused");
+        assert!(refused.text.starts_with("No alarm was set. "), "{}", refused.text);
         assert!(refused.local_only);
         let tasks = daemon
             .store
