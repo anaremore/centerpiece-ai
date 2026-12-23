@@ -2543,7 +2543,9 @@ impl SatelliteBrain for StateBrain {
         if let Some(local_reply) = crate::reflex::match_local_reply(effective) {
             return Some(local_reply);
         }
-        let origin = crate::timers::CommandOrigin::spoken(effective);
+        let allow_vault =
+            satellite.vault_access == core_satellites::SatelliteVaultAccess::Personal;
+        let origin = crate::timers::CommandOrigin::spoken(effective, !allow_vault);
         if let Some(timer_reply) = crate::timers::try_handle_timer(
             &self.state,
             effective,
@@ -2552,8 +2554,6 @@ impl SatelliteBrain for StateBrain {
         ) {
             return Some(timer_reply.text);
         }
-        let allow_vault =
-            satellite.vault_access == core_satellites::SatelliteVaultAccess::Personal;
         if let Some(alarm_reply) =
             crate::timers::try_handle_alarm_or_reminder(&self.state, effective, allow_vault, &origin)
                 .await

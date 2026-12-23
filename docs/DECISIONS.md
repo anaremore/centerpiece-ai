@@ -551,3 +551,11 @@ Short, durable records of *why* core bets were made so future agents and contrib
   4. Turns already stored as only `public` are relabelled when read, not migrated: the user's message and the reply are both classified, and the fixed wording of briefings, reminders and alarms adds `calendar` / `tasks`. A turn found private is pinned whole.
 - **Limits:** the classifier is English and heuristic. A private word it does not know, in an old timer turn or in a new one outside a locked thread or Space, still counts as `public`.
 - **Not chosen:** pinning every instant reply (the time or a plain timer would needlessly drop out of cloud context); a vault migration (the same recognition, but irreversible).
+
+### ADR-078: Shared Speakers Reach Only Timers Set on Shared Speakers (Tier A)
+
+- **Context:** timers are kept in one list. A `Household` speaker, which may not read anything personal, could name, count and cancel a timer set in chat or on a `Personal` speaker ("20 minutes left on your insulin timer").
+- **Decision:** a timer remembers whether it was set on a `Household` speaker (`CommandOrigin::household`). A command from such a speaker reaches only those; to it the others do not exist, and its answers are the same words either way. Chat and `Personal` speakers reach all.
+- **Cost:** a harmless timer set in chat or on a `Personal` speaker cannot be asked about or cancelled in the kitchen.
+- **Limit:** the maximum number of timers counts all of them, so a shared speaker can refuse a new timer because of ones it does not mention.
+- **Not chosen:** hiding only timers with a private-sounding name. The classifier is heuristic, and a name it does not know would be read out.

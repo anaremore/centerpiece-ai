@@ -2599,6 +2599,62 @@ async fn household_satellite_blocks_personal_vault_and_allows_timers_and_followu
     assert_eq!(cancel_reply, "Cancelled your pasta timer.");
 }
 
+/// ADR-078 (Tier A): anyone in the room can talk to a shared speaker, so it neither names, counts
+/// nor cancels a timer set in chat or on a personal speaker, and answers as if there were none.
+/// Fails without the `may_reach` filter in `TimerRegistry::list` and `cancel`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_household_speaker_never_reveals_or_cancels_a_private_timer() {
+    use core_satellites::SatelliteVaultAccess;
+
+    let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
+    let brain = StateBrain::new(daemon.state.clone());
+    let speaker = |id: &str, vault_access| SatelliteContext {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        room: None,
+        host_ip: lan(54),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access,
+    };
+    let kitchen = speaker("kitchen", SatelliteVaultAccess::Household);
+    let hall = speaker("hall", SatelliteVaultAccess::Household);
+    let bedroom = speaker("bedroom", SatelliteVaultAccess::Personal);
+    let ask = |at: &SatelliteContext, text: &'static str| {
+        let (brain, at) = (&brain, at.clone());
+        async move { brain.reflex(text, &at).await.expect(text) }
+    };
+    let questions = [
+        ("What timers are running?", "No timers are running on the shared speakers."),
+        ("How much time is left on my timer?", "No timers are running on the shared speakers."),
+        ("Cancel all timers", "No timers are running on the shared speakers."),
+        ("Cancel the timer", "No timers are running on the shared speakers."),
+        ("Cancel the insulin timer", "I couldn't find a insulin timer to cancel."),
+    ];
+
+    // The answers without any timer are the answers with private ones.
+    for (text, answer) in questions {
+        assert_eq!(ask(&kitchen, text).await, answer, "{text}");
+    }
+    ask(&bedroom, "Set an insulin timer for 20 minutes").await;
+    let chat = crate::timers::CommandOrigin::default();
+    crate::timers::try_handle_timer(&daemon.state, "Set a therapy timer for 30 minutes", None, &chat)
+        .expect("chat timer");
+    for (text, answer) in questions {
+        assert_eq!(ask(&kitchen, text).await, answer, "{text}");
+    }
+    let named = ask(&kitchen, "How much time is left on the insulin timer?").await;
+    assert!(!named.contains(" left on your "), "{named}");
+
+    // Shared speakers share theirs, and "all" on one means those only.
+    ask(&hall, "Set a pasta timer for 8 minutes").await;
+    assert!(ask(&kitchen, "How much time is left on my timer?").await.contains("pasta"));
+    let all = ask(&bedroom, "What timers are running?").await;
+    assert!(["pasta", "insulin", "therapy"].iter().all(|label| all.contains(label)), "{all}");
+    assert_eq!(ask(&kitchen, "Cancel all timers").await, "Cancelled your pasta timer.");
+    assert_eq!(ask(&bedroom, "Cancel all timers").await, "Cancelled 2 timers.");
+}
+
 /// Tier A privacy & fast-path test: when Brave Search is configured and `allow_cloud_web_search`
 /// is enabled on a `Public == CloudAllowed` policy, a pure-Public satellite query uses Brave
 /// Search + local LLM synthesis (zero cloud LLM calls, zero orphan threads), while personal turns

@@ -32,15 +32,24 @@ pub struct CommandOrigin {
     pub thread_id: Option<Uuid>,
     /// The thread is locked, or its Space never leaves this device.
     pub local_only: bool,
+    /// Said to a shared `Household` speaker, where anyone in the room may be listening.
+    pub household: bool,
 }
 
 impl CommandOrigin {
     /// A command outside a chat thread (a voice satellite).
-    pub(crate) fn spoken(utterance: &str) -> Self {
+    pub(crate) fn spoken(utterance: &str, household: bool) -> Self {
         Self {
             domains: crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL),
+            household,
             ..Self::default()
         }
+    }
+
+    /// Whether a command from here may name or cancel a timer set at `timer` (ADR-078): on a
+    /// shared speaker, only one that was set on a shared speaker too.
+    fn may_reach(&self, timer: &Self) -> bool {
+        !self.household || timer.household
     }
 }
 
@@ -144,58 +153,55 @@ impl TimerRegistry {
         })
     }
 
-    /// Lists all active timers, soonest first.
+    /// Lists the active timers a command from `asker` may know of, soonest first.
     #[must_use]
-    pub fn list(&self) -> Vec<ActiveTimerView> {
+    pub fn list(&self, asker: &CommandOrigin) -> Vec<ActiveTimerView> {
         let now = Instant::now();
         let guard = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<ActiveTimerView> = guard.iter().map(|t| t.view(now)).collect();
+        let mut out: Vec<ActiveTimerView> = guard
+            .iter()
+            .filter(|t| asker.may_reach(&t.origin))
+            .map(|t| t.view(now))
+            .collect();
         out.sort_by_key(|t| t.remaining_secs);
         out
     }
 
     /// Cancels timers matching `label` (or all if `all` is true, or the soonest timer when
-    /// `label` is `None`). Returns the cancelled timers.
-    pub fn cancel(&self, label: Option<&str>, all: bool) -> Vec<ActiveTimerView> {
+    /// `label` is `None`), out of those a command from `asker` may know of. Returns the cancelled
+    /// timers.
+    pub fn cancel(
+        &self,
+        label: Option<&str>,
+        all: bool,
+        asker: &CommandOrigin,
+    ) -> Vec<ActiveTimerView> {
+        let wanted = label
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !all && !l.is_empty());
         let mut guard = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_empty() {
-            return Vec::new();
-        }
-        if all {
-            return guard.drain(..).map(ActiveTimer::stop).collect();
-        }
-        if let Some(wanted) = label.map(str::trim).filter(|s| !s.is_empty()) {
-            let wanted_low = wanted.to_ascii_lowercase();
-            let mut removed = Vec::new();
-            let mut kept = Vec::with_capacity(guard.len());
-            for t in guard.drain(..) {
-                let low = t.label.to_ascii_lowercase();
-                if low == wanted_low || low.contains(&wanted_low) {
-                    removed.push(t.stop());
-                } else {
-                    kept.push(t);
-                }
-            }
-            *guard = kept;
-            return removed;
-        }
-        // No label: cancel the soonest-expiring timer.
-        if let Some((idx, _)) = guard
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, t)| t.fire_at)
-        {
-            vec![guard.remove(idx).stop()]
+        let reachable = guard.iter().filter(|t| asker.may_reach(&t.origin));
+        let chosen: Vec<Uuid> = if all {
+            reachable.map(|t| t.id).collect()
+        } else if let Some(wanted) = wanted {
+            reachable
+                .filter(|t| t.label.to_ascii_lowercase().contains(&wanted))
+                .map(|t| t.id)
+                .collect()
         } else {
-            Vec::new()
-        }
+            // No label: the soonest-expiring timer.
+            reachable.min_by_key(|t| t.fire_at).map(|t| t.id).into_iter().collect()
+        };
+        let (stopped, kept) = guard.drain(..).partition(|t| chosen.contains(&t.id));
+        *guard = kept;
+        let stopped: Vec<ActiveTimer> = stopped;
+        stopped.into_iter().map(ActiveTimer::stop).collect()
     }
-
 }
 
 impl Drop for TimerRegistry {
     fn drop(&mut self) {
-        let _ = self.cancel(None, true);
+        let _ = self.cancel(None, true, &CommandOrigin::default());
     }
 }
 
@@ -442,6 +448,12 @@ pub fn try_handle_timer(
     origin: &CommandOrigin,
 ) -> Option<InstantReply> {
     let cmd = parse_timer_command(utterance)?;
+    // The same words whether or not there are timers this speaker must not mention.
+    let none_running = if origin.household {
+        "No timers are running on the shared speakers."
+    } else {
+        "You don't have any timers running."
+    };
     // Every timer the reply names or counts.
     let mut named = Vec::new();
     let text = match cmd {
@@ -475,9 +487,9 @@ pub fn try_handle_timer(
                     t.label
                 )
             };
-            named = state.timers.list();
+            named = state.timers.list(origin);
             if named.is_empty() {
-                "You don't have any timers running.".to_owned()
+                none_running.to_owned()
             } else if let Some(wanted) = label {
                 let wanted_low = wanted.to_ascii_lowercase();
                 named.retain(|t| t.label.to_ascii_lowercase().contains(&wanted_low));
@@ -498,10 +510,10 @@ pub fn try_handle_timer(
             }
         }
         TimerCommand::Cancel { label, all } => {
-            named = state.timers.cancel(label.as_deref(), all);
+            named = state.timers.cancel(label.as_deref(), all, origin);
             match (named.as_slice(), label) {
                 ([], Some(wanted)) => format!("I couldn't find a {wanted} timer to cancel."),
-                ([], None) => "You don't have any timers running.".to_owned(),
+                ([], None) => none_running.to_owned(),
                 ([only], _) => format!("Cancelled your {} timer.", only.label),
                 (many, _) => format!("Cancelled {} timers.", many.len()),
             }
@@ -1025,20 +1037,20 @@ mod tests {
             })
             .expect("set");
         assert_eq!(view.label, "tea");
-        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.list(&CommandOrigin::default()).len(), 1);
         let fired = tokio::time::timeout(Duration::from_secs(3), rx)
             .await
             .expect("fired in time")
             .expect("label");
         assert_eq!(fired, "tea");
-        assert!(reg.list().is_empty());
+        assert!(reg.list(&CommandOrigin::default()).is_empty());
 
         reg.set_timer(Some("pasta".to_owned()), Duration::from_secs(300), CommandOrigin::default(), |_| {})
             .expect("set pasta");
-        let cancelled = reg.cancel(Some("pasta"), false);
+        let cancelled = reg.cancel(Some("pasta"), false, &CommandOrigin::default());
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].label, "pasta");
-        assert!(reg.list().is_empty());
+        assert!(reg.list(&CommandOrigin::default()).is_empty());
     }
 
     #[test]
@@ -1194,6 +1206,7 @@ mod tests {
             domains: BTreeSet::from([DomainTag::Public]),
             thread_id: Some(Uuid::new_v4()),
             local_only: true,
+            household: false,
         };
         try_handle_alarm_or_reminder(&daemon.state, "remind me at 3 pm to call Ana", true, &health)
             .await
