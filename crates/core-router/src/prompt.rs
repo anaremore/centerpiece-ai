@@ -3,7 +3,8 @@ use std::fmt;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use core_types::{
-    preset_label, ChatMessage, ChatRole, CloudConsentGrant, DomainPolicy, DomainSyncState,
+    classify_prompt_with_capabilities, preset_label, ActiveCapabilities, ChatMessage, ChatRole,
+    CloudConsentGrant, DomainPolicy, DomainSyncState,
     DomainTag, EffectiveEffort, HardPiiScrub, HydratedCard, OsTopology, PrivacyPolicy,
     PrivacyPreset, RedactionKind, ResponseCard, StripTools, TrustTaint, TurnSurface, APP_NAME,
     ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
@@ -1834,7 +1835,7 @@ pub fn message_may_leave(
     thread_id: Uuid,
     now: DateTime<Utc>,
 ) -> bool {
-    if msg.pinned_local || msg.domains.is_empty() {
+    if msg.pinned_local || msg.domains.is_empty() || is_mislabelled_instant_reply(msg) {
         return false;
     }
     msg.domains.iter().all(|domain| match policy.policy_for(*domain) {
@@ -1847,6 +1848,28 @@ pub fn message_may_leave(
                 && (!msg.trust.is_untrusted() || grant.allow_untrusted_context)
         }),
     })
+}
+
+/// Instant replies (briefing, reminder, timer) used to be stored as only `public`, although they
+/// quote the calendar, tasks, reminders and timer names. Such rows are still in users' vaults, so
+/// they are recognized here and their whole turn stays out of cloud prompts: briefings and
+/// reminders by how they start, anything else by classifying its text. Replies stored now carry
+/// their real domains; a briefing that is truly only `public` is merely left out.
+fn is_mislabelled_instant_reply(msg: &ChatMessage) -> bool {
+    const QUOTES_THE_VAULT: [&str; 4] = [
+        "Good morning! It's ",
+        "Reminder set for ",
+        "I couldn't schedule that right now.",
+        "I couldn't save that reminder right now.",
+    ];
+    msg.role == ChatRole::Assistant
+        && msg.model_used.as_deref() == Some("reflex")
+        && msg.domains.iter().eq([DomainTag::Public].iter())
+        && (QUOTES_THE_VAULT.iter().any(|start| msg.content.starts_with(start))
+            || classify_prompt_with_capabilities(&msg.content, ActiveCapabilities::ALL)
+                .domains
+                .iter()
+                .any(|domain| *domain != DomainTag::Public))
 }
 
 /// Whether a stored message must stay on the device whatever this turn's consent says: pinned,
@@ -1987,6 +2010,32 @@ mod projection_tests {
     }
 
     /// Issue #38: whole turns are kept or left out; what is kept strictly alternates.
+    /// Rows stored before instant replies carried their real domains.
+    #[test]
+    fn instant_replies_stored_as_public_stay_out_of_cloud_prompts() {
+        let t = Uuid::new_v4();
+        let now = Utc::now();
+        let policy = PrivacyPolicy::default();
+        let projected = |reply: &str, model: &str| {
+            let mut answer = msg(t, ChatRole::Assistant, reply, DomainTag::Public, false);
+            answer.model_used = Some(model.to_owned());
+            let history = [msg(t, ChatRole::User, "u", DomainTag::Public, false), answer];
+            project_cloud_history(&history, &policy, None, t, now).messages.len()
+        };
+        for private in [
+            "Good morning! It's Monday, June 1. You have 1 open task: Ask Sam.",
+            "Reminder set for 3 PM: Ask Sam.",
+            "I couldn't save that reminder right now.",
+            "Set a blood pressure medication timer for 5 minutes.",
+        ] {
+            assert_eq!(projected(private, "reflex"), 0, "{private}");
+        }
+        assert_eq!(projected("It's 3:05 PM.", "reflex"), 2);
+        assert_eq!(projected("Timer set for 5 minutes.", "reflex"), 2);
+        // A model's own answer is judged by its stored domains only.
+        assert_eq!(projected("Good morning! It's a fine day.", "gpt"), 2);
+    }
+
     #[test]
     fn projection_keeps_whole_cleared_turns_and_alternates() {
         let t = Uuid::new_v4();

@@ -3707,3 +3707,70 @@ async fn files_alone_make_a_turn() {
     );
     assert!(!stored[0].content.contains("CSV_ROW_SECRET"));
 }
+
+async fn seed_health_task(store: Arc<SqliteStore>) {
+    let now = Utc::now();
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: "Refill CANARYMEDICINE".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("task");
+}
+
+/// The instant briefing quotes tasks and calendar events, so it carries their domains: the next
+/// public question goes to the cloud without it, even under the most open preset for a health
+/// task. Fails if the reply is stored as `public`, as it once was.
+#[tokio::test]
+async fn an_instant_briefing_never_reaches_a_later_cloud_prompt() {
+    for preset in [PrivacyPreset::BalancedAsk, PrivacyPreset::OpenDefault] {
+        let daemon = Daemon::start_with(None, seed_health_task).await;
+        set_policy(&daemon, preset).await;
+        let thread = daemon.new_thread().await;
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "Good morning" }))
+            .await;
+        assert!(text(&events).contains("CANARYMEDICINE"), "{events:?}");
+        assert_eq!(events[0].1["domains"], json!(["health", "tasks", "public"]));
+        assert_eq!(events[0].1["pinned_local"], true);
+
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "How does X25519 work?", "domains": ["public"] }))
+            .await;
+        assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+        assert_eq!(events[0].1["omitted_turns"], 1);
+        let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+        assert!(sent.contains("X25519"), "{sent}");
+        assert!(!sent.contains("CANARYMEDICINE"), "{sent}");
+    }
+}
+
+/// An instant reminder and a named timer are stored with what the user said, not as `public`.
+#[tokio::test]
+async fn instant_reminders_and_timers_keep_the_domains_of_the_message() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::BalancedAsk).await;
+    for message in ["remind me to take my metformin at 8 pm", "set a metformin timer for 5 minutes"] {
+        let thread = daemon.new_thread().await;
+        let events = daemon.chat(&json!({ "thread_id": thread, "message": message })).await;
+        assert_eq!(events[0].1["model"], "reflex", "{events:?}");
+        assert!(events[0].1["domains"].to_string().contains("health"), "{events:?}");
+        assert_eq!(events[0].1["pinned_local"], true, "{events:?}");
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "How does X25519 work?", "domains": ["public"] }))
+            .await;
+        assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+        let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+        assert!(!sent.contains("metformin"), "{sent}");
+    }
+}

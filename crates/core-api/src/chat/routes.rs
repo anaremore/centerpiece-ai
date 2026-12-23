@@ -36,7 +36,10 @@ use crate::{
 
 use super::{
     active_turns::{run_cancellable, ActiveTurns},
-    reflex_turn::{instant_card_guide, not_connected_guide, run_guide_turn, run_reflex_turn, Guide},
+    reflex_turn::{
+        instant_card_guide, instant_reply, not_connected_guide, run_guide_turn, run_reflex_turn,
+        Guide,
+    },
     request::build_request_with,
     stream::{run_cancellable_turn, TurnGuards},
     ChatRequest,
@@ -106,22 +109,7 @@ pub async fn chat(
         && body.domains.is_none()
         && body.target != RouteTarget::ForceCloud
     {
-        let instant_reply = if let Some(reply) =
-            crate::reflex::match_local_reply(&body.message)
-        {
-            Some(reply)
-        } else if let Some(reply) =
-            crate::timers::try_handle_timer(&state, &body.message, None)
-        {
-            Some(reply)
-        } else if let Some(reply) =
-            crate::timers::try_handle_alarm_or_reminder(&state, &body.message, true).await
-        {
-            Some(reply)
-        } else {
-            crate::timers::try_handle_briefing(&state, &body.message, true).await
-        };
-        if let Some(timer_reply) = instant_reply {
+        if let Some((input_domains, reply)) = instant_reply(&state, &body.message).await {
             let thread = state
                 .store
                 .get_thread(body.thread_id)
@@ -131,11 +119,11 @@ pub async fn chat(
             let mut req = core_router::RouteRequest::new(
                 thread.id,
                 body.message,
-                [core_types::DomainTag::Public],
+                input_domains,
                 core_types::TrustTaint::TrustedUser,
             );
             req.surface = body.surface;
-            let guide = Guide::local_reply(timer_reply, thread.locked_local);
+            let guide = Guide::instant(&state, &thread, &mut req, reply).await?;
             let (events, receiver) = mpsc::channel(32);
             let guard = ActiveTurns::start(&state.turns, thread.id);
             let turn = run_guide_turn(state, actor, req, guide, None, events.clone());

@@ -6,9 +6,11 @@
 //! - When a timer set from a voice satellite expires, fires an announcement (chime + Piper TTS)
 //!   directly on the originating satellite.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use core_types::{ActiveCapabilities, DomainTag, TrustTaint};
 use tokio::task::AbortHandle;
 use tracing::info;
 use uuid::Uuid;
@@ -757,6 +759,29 @@ pub(crate) fn is_morning_briefing_utterance(utterance: &str) -> bool {
     )
 }
 
+/// A deterministic reply together with what it was made from. A chat turn stores these with the
+/// reply, and they alone decide whether it may later be part of a cloud prompt.
+pub(crate) struct InstantReply {
+    pub text: String,
+    pub domains: BTreeSet<DomainTag>,
+    pub trust: TrustTaint,
+}
+
+impl InstantReply {
+    /// A reply made only from the user's own words, which `domains` classifies.
+    pub(crate) fn from_user(text: String, domains: BTreeSet<DomainTag>) -> Self {
+        Self { text, domains, trust: TrustTaint::TrustedUser }
+    }
+
+    /// Adds a record the reply quotes. Its text is classified too: a task filed under `tasks` can
+    /// be about health.
+    fn quote(&mut self, domain: DomainTag, trust: TrustTaint, text: &str) {
+        self.domains.insert(domain);
+        self.domains.extend(crate::chat::turn_domains(text, None, ActiveCapabilities::ALL));
+        self.trust = self.trust.combine(trust);
+    }
+}
+
 /// Builds a concise 2–3 sentence spoken morning briefing (weather + optional Personal calendar &
 /// open tasks/reminders). Strictly respects `allow_vault`: `Household` speakers never read
 /// personal calendar events or tasks aloud.
@@ -764,7 +789,7 @@ pub(crate) async fn try_handle_briefing(
     state: &crate::AppState,
     utterance: &str,
     allow_vault: bool,
-) -> Option<String> {
+) -> Option<InstantReply> {
     if !is_morning_briefing_utterance(utterance) {
         return None;
     }
@@ -775,6 +800,7 @@ pub(crate) async fn try_handle_briefing(
     let now_local = Local::now();
     let day_str = now_local.format("%A, %B %-d").to_string();
     let mut parts = vec![format!("Good morning! It's {day_str}.")];
+    let mut reply = InstantReply::from_user(String::new(), BTreeSet::from([DomainTag::Public]));
 
     // 1. Local weather (if configured)
     let policy = state.router.policy().await;
@@ -782,6 +808,8 @@ pub(crate) async fn try_handle_briefing(
         crate::weather::hydrate_morning_briefing_card(&state.weather, &state.store, &policy, true)
             .await
     {
+        reply.domains.extend(card.taint_domains());
+        reply.trust = reply.trust.combine(card.trust);
         if let ResponseCard::Weather {
             location,
             current_temp,
@@ -822,7 +850,9 @@ pub(crate) async fn try_handle_briefing(
                     ..CalendarEventFilter::default()
                 };
                 if let Ok(events) = state.store.list_calendar_events(&cal_filter).await {
+                    // How many there are is already about the calendar.
                     if let Some(next) = events.first() {
+                        reply.quote(DomainTag::Calendar, next.trust, &next.title);
                         let when = next
                             .starts_at
                             .with_timezone(&Local)
@@ -848,6 +878,10 @@ pub(crate) async fn try_handle_briefing(
             ..TaskFilter::default()
         };
         if let Ok(tasks) = state.store.list_tasks(&task_filter).await {
+            if let Some(task) = tasks.first() {
+                reply.domains.insert(DomainTag::Tasks);
+                reply.quote(task.domain, task.trust, &task.title);
+            }
             if tasks.len() == 1 {
                 parts.push(format!("You have 1 open task: {}.", tasks[0].title));
             } else if tasks.len() > 1 {
@@ -860,7 +894,8 @@ pub(crate) async fn try_handle_briefing(
         }
     }
 
-    Some(parts.join(" "))
+    reply.text = parts.join(" ");
+    Some(reply)
 }
 
 #[cfg(test)]
@@ -1100,6 +1135,8 @@ mod tests {
         let hh_brief = try_handle_briefing(&daemon.state, "Good morning", false)
             .await
             .expect("household briefing");
+        assert_eq!(hh_brief.domains, BTreeSet::from([DomainTag::Public]));
+        let hh_brief = hh_brief.text;
         assert!(hh_brief.starts_with("Good morning!"));
         assert!(
             !hh_brief.contains("open task") && !hh_brief.contains("Secret tax"),
@@ -1109,6 +1146,8 @@ mod tests {
         let pers_brief = try_handle_briefing(&daemon.state, "Good morning", true)
             .await
             .expect("personal briefing");
+        assert!(pers_brief.domains.contains(&DomainTag::Tasks));
+        let pers_brief = pers_brief.text;
         assert!(
             pers_brief.contains("open tasks"),
             "Personal briefing should mention open tasks: {pers_brief}"

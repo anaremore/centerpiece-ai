@@ -354,6 +354,8 @@ pub(super) async fn not_connected_guide(
     };
     Ok(Some(Guide {
         reply,
+        reply_domains: BTreeSet::new(),
+        reply_trust: TrustTaint::TrustedUser,
         local_only: thread.locked_local
             || request.force_local_only
             || space_local_only
@@ -405,6 +407,8 @@ pub(super) async fn instant_card_guide(
     };
     Ok(Some(Guide {
         reply,
+        reply_domains: BTreeSet::new(),
+        reply_trust: TrustTaint::TrustedUser,
         local_only: thread.locked_local
             || request.force_local_only
             || space_local_only
@@ -646,6 +650,9 @@ pub(crate) fn satellite_instant_card_reply(
 /// The deterministic answer of a not-connected turn or local zero-LLM reflex (e.g. timers).
 pub(super) struct Guide {
     reply: String,
+    /// What `reply` was made from, besides the message and the cards.
+    reply_domains: BTreeSet<DomainTag>,
+    reply_trust: TrustTaint,
     /// The turn sees local-only data: shown locked and stored pinned, like a routed turn.
     local_only: bool,
     /// Audit event kind (`chat_not_connected`, `chat_card_fast_path`, or `chat_local_reflex`).
@@ -653,13 +660,61 @@ pub(super) struct Guide {
 }
 
 impl Guide {
-    pub(super) fn local_reply(reply: String, local_only: bool) -> Self {
-        Self {
-            reply,
+    /// A Lane 0 answer (clock, timer, reminder, briefing), stored with the domains it was made
+    /// from and those of the thread's Space, and pinned under the same rule as every other guide.
+    pub(super) async fn instant(
+        state: &AppState,
+        thread: &core_types::ChatThread,
+        request: &mut RouteRequest,
+        reply: crate::timers::InstantReply,
+    ) -> Result<Self, core_store::StoreError> {
+        let policy = state.router.policy().await;
+        let space_local_only = match thread.space_id {
+            Some(space_id) => match state.store.get_space(space_id).await? {
+                Some(space) => {
+                    request.input_domains.insert(space.domain);
+                    space.is_local_only(&policy)
+                }
+                // Missing Space row fails closed.
+                None => true,
+            },
+            None => false,
+        };
+        let local_only = thread.locked_local
+            || space_local_only
+            || policy.contains_local_only(&request.input_domains)
+            || policy.contains_local_only(&reply.domains);
+        Ok(Self {
+            reply: reply.text,
+            reply_domains: reply.domains,
+            reply_trust: reply.trust,
             local_only,
             audit_kind: "chat_local_reflex",
-        }
+        })
     }
+}
+
+/// The Lane 0 answer to `message`, if it is one, and the domains of the message itself.
+pub(super) async fn instant_reply(
+    state: &AppState,
+    message: &str,
+) -> Option<(BTreeSet<DomainTag>, crate::timers::InstantReply)> {
+    use crate::timers::{self, InstantReply};
+    let mut domains = turn_domains(message, None, ActiveCapabilities::ALL);
+    let text = if let Some(text) = crate::reflex::match_local_reply(message) {
+        text
+    } else if let Some(text) = timers::try_handle_timer(state, message, None) {
+        // A status or cancel reply names timers that an earlier message labelled.
+        domains.extend(turn_domains(&text, None, ActiveCapabilities::ALL));
+        text
+    } else if let Some(text) = timers::try_handle_alarm_or_reminder(state, message, true).await {
+        domains.insert(DomainTag::Tasks);
+        text
+    } else {
+        let reply = timers::try_handle_briefing(state, message, true).await?;
+        return Some((domains, reply));
+    };
+    Some((domains.clone(), InstantReply::from_user(text, domains)))
 }
 
 /// Issue #66: answers a not-connected turn like a reflex: `start`, its cards, the guide sentence
@@ -696,7 +751,8 @@ async fn guide_turn(
 ) -> Result<Option<Event>, core_store::StoreError> {
     let request_id = Uuid::new_v4();
     let mut domains = request.input_domains.clone();
-    let mut trust = request.input_trust;
+    domains.extend(guide.reply_domains.iter().copied());
+    let mut trust = request.input_trust.combine(guide.reply_trust);
     for card in &request.verified_cards {
         domains.extend(card.taint_domains());
         trust = trust.combine(card.trust);

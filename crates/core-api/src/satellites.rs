@@ -2558,7 +2558,7 @@ impl SatelliteBrain for StateBrain {
         if let Some(briefing_reply) =
             crate::timers::try_handle_briefing(&self.state, effective, allow_vault).await
         {
-            return Some(briefing_reply);
+            return Some(briefing_reply.text);
         }
         // Zero-LLM in-RAM Hue status queries ("which lights are on?", "are the kitchen lights on?").
         // Respects the owner's `hue.builtin_tools` toggle just like `match_for_state`.

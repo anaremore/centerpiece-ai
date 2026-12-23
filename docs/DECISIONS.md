@@ -540,3 +540,13 @@ Short, durable records of *why* core bets were made so future agents and contrib
   2. **Filler-word speaker fallback:** `spotify_tools::pick` strips `"my"`, `"the"`, `"this"`, `"speaker"`, `"speakers"`, and `"satellite"` when `what == "Spotify device"` and exact/substring matching finds no match, keeping ambiguity rejection intact.
   3. **Zero-LLM satellite `"what's playing?"`:** Headless satellites route unambiguous now-playing queries through `spotify__status` via `mcp.invoke` (preserving `DomainTag::Media` policy gating) and speak only the concise track/artist prefix.
 - **Not chosen:** Matching bare `"repeat"` (conflicts with conversational "say that again") or unconstrained `"put on ..."` (would hijack `"put on the kitchen lights"` or `"put on a timer"`).
+
+### ADR-077: Instant Replies Carry the Domains of What They Quote (Tier A)
+
+- **Context:** Lane 0 chat replies (clock, timer, reminder, briefing) were stored as `public`, whatever they contained. After "Good morning", the next cloud-eligible question sent the briefing, with its task and event titles, to the cloud provider as chat history.
+- **Decision:**
+  1. A handler that reads the vault returns `InstantReply { text, domains, trust }`; the turn is stored with those domains, the message's own and the Space's, and pinned by the same rule as every other guide turn.
+  2. Quoted titles are classified as well as tagged: a task filed under `tasks` can be about health.
+  3. Rows already stored as only `public` are recognized when a cloud prompt is built, not migrated: briefings, reminders and their failure replies by how they start, other instant replies by classifying their text.
+- **Limits:** the classifier is English and heuristic. An old timer reply whose name it does not recognize as private still counts as `public`. An old briefing with nothing private in it is left out too.
+- **Not chosen:** pinning every instant reply (the time or a plain timer would needlessly drop out of cloud context); a vault migration (the same recognition, but irreversible).
