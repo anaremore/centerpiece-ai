@@ -2678,7 +2678,8 @@ async fn a_household_speaker_never_reveals_or_cancels_a_private_timer() {
 }
 
 /// ADR-078 (Tier A): a speaker made shared while its private timer runs says that time is up, not
-/// what the timer is called, and starts a new conversation. Fails when `Control::Announce` does
+/// what the timer is called, says nothing of a private reminder, and starts a new conversation.
+/// Fails when `Control::Announce` does
 /// not look at the vault access, or the thread is kept by speaker id only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_speaker_made_shared_keeps_what_was_private_to_itself() {
@@ -2693,21 +2694,28 @@ async fn a_speaker_made_shared_keeps_what_was_private_to_itself() {
             assert_eq!(status, StatusCode::OK, "{body}");
         }
     };
-    let set_timer = |label: &str, household: bool| {
+    let set_timer = |label: &str, secs: u32, household: bool| {
         let origin = crate::timers::CommandOrigin::spoken("", household);
-        let said = format!("Set a {label} timer for 1 second");
+        let said = format!("Set a {label} timer for {secs} seconds");
         crate::timers::try_handle_timer(&state, &said, Some("kitchen".to_owned()), &origin)
             .expect("timer");
     };
     let mut expected = Vec::new();
-    for (access, label, shared_timer, spoken) in [
-        ("personal", "insulin", false, "Time's up! Your insulin timer is done."),
-        ("household", "insulin", false, "Time's up!"),
-        ("household", "pasta", true, "Time's up! Your pasta timer is done."),
+    // The speaker must be shared before the timer ends, also on a busy machine.
+    for (access, label, secs, shared_timer, spoken) in [
+        ("personal", "insulin", 1, false, "Time's up! Your insulin timer is done."),
+        ("household", "insulin", 3, false, "Time's up!"),
+        ("household", "pasta", 3, true, "Time's up! Your pasta timer is done."),
     ] {
         set_access("personal").await;
-        set_timer(label, shared_timer);
+        set_timer(label, secs, shared_timer);
         set_access(access).await;
+        if access == "household" {
+            // A reminder that was on its way while the speaker was still personal.
+            let personal = "Reminder: take your insulin.".to_owned();
+            let reminder = crate::satellites::Announcement { personal, household: None };
+            state.satellites().announce("kitchen", reminder);
+        }
         until_run_end(&mut device).await;
         expected.push(spoken.to_owned());
         assert_eq!(voice.log(|log| log.spoken.clone()), expected, "{access} {label}");
@@ -2951,6 +2959,20 @@ async fn voice_followup_memory_resolves_clarifications_and_enforces_privacy_fire
         .await
         .expect("turn 1");
     while rx.recv().await.is_some() {}
+
+    // The same speaker made shared remembers neither the topic nor the question it asked.
+    let shared = SatelliteContext { vault_access: SatelliteVaultAccess::Household, ..office.clone() };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What channel is that on?", &shared, tx)
+        .await
+        .expect("shared turn");
+    while rx.recv().await.is_some() {}
+    let query = net.queries.lock().unwrap().remove(1);
+    assert!(!query.contains("Rockets"), "{query}");
+    assert_eq!(brain.reflex("Set a timer", &office).await.as_deref(), Some("For how long?"));
+    assert_eq!(brain.reflex("5 minutes", &shared).await, None);
+    assert_eq!(brain.reflex("Never mind", &office).await.as_deref(), Some("Okay."));
 
     daemon.local.will_say("It's on Space City Home Network.");
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);

@@ -192,8 +192,9 @@ impl Default for VoiceTimings {
 // What a turn needs from the hub
 // ---------------------------------------------------------------------------------------------
 
-/// The key of a speaker's running conversation. A speaker whose vault access changes starts a new
-/// one, so what was said to it while it was personal is not there once it is shared (ADR-078).
+/// The key of a speaker's running conversation and of its follow-up memory. A speaker has one for
+/// each vault access, so what was said to it while it was personal is not there once it is shared
+/// (ADR-078).
 fn conversation_key(satellite: &SatelliteContext) -> String {
     format!("{}/{}", satellite.vault_access.as_str(), satellite.id)
 }
@@ -2099,13 +2100,13 @@ impl StateBrain {
         }
     }
 
-    fn record_exchange(&self, satellite_id: &str, user: &str, assistant: &str, public_only: bool) {
+    fn record_exchange(&self, satellite: &SatelliteContext, user: &str, assistant: &str, public_only: bool) {
         let mut map = self
             .followups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
-            .entry(satellite_id.to_owned())
+            .entry(conversation_key(satellite))
             .or_insert_with(|| SatelliteFollowupState {
                 updated_at: Instant::now(),
                 exchanges: Vec::new(),
@@ -2132,12 +2133,12 @@ impl StateBrain {
         }
     }
 
-    fn public_followup_history(&self, satellite_id: &str) -> Vec<(String, String)> {
+    fn public_followup_history(&self, satellite: &SatelliteContext) -> Vec<(String, String)> {
         let map = self
             .followups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = map.get(satellite_id) else {
+        let Some(state) = map.get(&conversation_key(satellite)) else {
             return Vec::new();
         };
         if state.updated_at.elapsed() > FOLLOWUP_TTL
@@ -2153,13 +2154,13 @@ impl StateBrain {
             .collect()
     }
 
-    fn set_pending(&self, satellite_id: &str, pending: PendingClarification) {
+    fn set_pending(&self, satellite: &SatelliteContext, pending: PendingClarification) {
         let mut map = self
             .followups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
-            .entry(satellite_id.to_owned())
+            .entry(conversation_key(satellite))
             .or_insert_with(|| SatelliteFollowupState {
                 updated_at: Instant::now(),
                 exchanges: Vec::new(),
@@ -2169,12 +2170,12 @@ impl StateBrain {
         entry.pending = Some(pending);
     }
 
-    fn take_pending(&self, satellite_id: &str) -> Option<PendingClarification> {
+    fn take_pending(&self, satellite: &SatelliteContext) -> Option<PendingClarification> {
         let mut map = self
             .followups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = map.get_mut(satellite_id)?;
+        let state = map.get_mut(&conversation_key(satellite))?;
         if state.updated_at.elapsed() > FOLLOWUP_TTL {
             state.exchanges.clear();
             state.pending = None;
@@ -2242,7 +2243,7 @@ impl StateBrain {
     /// the caller falls back cleanly to `try_public_cloud_stream()` or local LLM.
     async fn try_public_web_search_local_stream(
         &self,
-        satellite_id: &str,
+        satellite: &SatelliteContext,
         transcript: &str,
         policy: &core_types::PrivacyPolicy,
         deltas: &mpsc::Sender<String>,
@@ -2251,7 +2252,7 @@ impl StateBrain {
             return Err(());
         }
         let history = if looks_like_public_followup(transcript) {
-            self.public_followup_history(satellite_id)
+            self.public_followup_history(satellite)
         } else {
             Vec::new()
         };
@@ -2380,7 +2381,7 @@ impl StateBrain {
                 "satellite public web search + local synthesis finished"
             );
             if sent_any {
-                self.record_exchange(satellite_id, transcript, &reply_buf, true);
+                self.record_exchange(satellite, transcript, &reply_buf, true);
                 Ok(())
             } else {
                 Err(())
@@ -2398,7 +2399,7 @@ impl StateBrain {
     /// token, so the caller falls back cleanly to local `qwen3:8b`.
     async fn try_public_cloud_stream(
         &self,
-        satellite_id: &str,
+        satellite: &SatelliteContext,
         transcript: &str,
         deltas: &mpsc::Sender<String>,
     ) -> Result<(), ()> {
@@ -2406,7 +2407,7 @@ impl StateBrain {
             return Err(());
         }
         let history = if looks_like_public_followup(transcript) {
-            self.public_followup_history(satellite_id)
+            self.public_followup_history(satellite)
         } else {
             Vec::new()
         };
@@ -2513,7 +2514,7 @@ impl StateBrain {
                 "satellite public cloud fallback finished"
             );
             if sent_any {
-                self.record_exchange(satellite_id, transcript, &reply_buf, true);
+                self.record_exchange(satellite, transcript, &reply_buf, true);
                 Ok(())
             } else {
                 Err(())
@@ -2541,7 +2542,7 @@ impl SatelliteBrain for StateBrain {
 
     async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String> {
         let rewritten;
-        let effective = if let Some(pending) = self.take_pending(&satellite.id) {
+        let effective = if let Some(pending) = self.take_pending(satellite) {
             if is_clarification_cancel(utterance) {
                 return Some("Okay.".to_owned());
             }
@@ -2561,7 +2562,7 @@ impl SatelliteBrain for StateBrain {
                 .tools_registered
                 .load(std::sync::atomic::Ordering::Relaxed);
             if let Some((pending, prompt)) = detect_clarification_prompt(utterance, spotify_avail) {
-                self.set_pending(&satellite.id, pending);
+                self.set_pending(satellite, pending);
                 return Some(prompt.to_owned());
             }
             utterance
@@ -2898,7 +2899,7 @@ impl SatelliteBrain for StateBrain {
                     && self.state.web_images.search.configured(&self.state.store).await
                 {
                     if let Ok(()) = self
-                        .try_public_web_search_local_stream(&satellite.id, transcript, &policy, &deltas)
+                        .try_public_web_search_local_stream(satellite, transcript, &policy, &deltas)
                         .await
                     {
                         drop(deltas);
@@ -2906,7 +2907,7 @@ impl SatelliteBrain for StateBrain {
                     }
                 }
                 if let Ok(()) = self
-                    .try_public_cloud_stream(&satellite.id, transcript, &deltas)
+                    .try_public_cloud_stream(satellite, transcript, &deltas)
                     .await
                 {
                     drop(deltas);
@@ -2916,7 +2917,7 @@ impl SatelliteBrain for StateBrain {
 
             // Personal / local turn: establish a hard privacy boundary in the follow-up window
             // so prior or current private context never leaks into a subsequent public turn.
-            self.record_exchange(&satellite.id, transcript, "", false);
+            self.record_exchange(satellite, transcript, "", false);
 
             // Room audio and spoken commands stay strictly local (ADR-057).
             let mut local_domains = request.input_domains.clone();
