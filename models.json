@@ -1,9 +1,9 @@
 {
   "catalog_version": 1,
-  "updated_at": "2026-12-09",
+  "updated_at": "2026-12-10",
   "unknown_hardware_tags": [
     "qwen2.5:3b",
-    "qwen2.5:7b"
+    "qwen3:8b"
   ],
   "tiers": [
     {
@@ -22,12 +22,12 @@
     {
       "tag": "qwen3:8b",
       "fallbacks": [
-        "qwen2.5:7b"
+        "qwen2.5:3b"
       ],
       "min_memory_gib": 8.0,
       "num_ctx": 12288,
       "family": "qwen3",
-      "notes": "8-11.9 GiB usable memory (~5 GB Q4 with 12k KV cache headroom). Initial ADR-031 baseline.",
+      "notes": "8-11.9 GiB usable memory (~5 GB Q4 with 12k KV cache headroom). qwen2.5:7b demoted in favor of qwen3:8b.",
       "eval_verified": {
         "replay_cases": 0,
         "tool_ast_accuracy": null,
@@ -37,12 +37,12 @@
     {
       "tag": "qwen3:8b",
       "fallbacks": [
-        "qwen2.5:7b"
+        "qwen2.5:3b"
       ],
       "min_memory_gib": 12.0,
       "num_ctx": 16384,
       "family": "qwen3",
-      "notes": "12-13.9 GiB usable memory (e.g. RTX 3060 12 GB or 16 GiB unified Apple Silicon at 75%). Fits 8B Q4 with 16k context KV cache. Initial ADR-031 baseline.",
+      "notes": "12-13.9 GiB usable memory (e.g. RTX 3060 12 GB or 16 GiB unified Apple Silicon at 75%). Fits 8B Q4 with 16k context KV cache. qwen2.5:7b demoted in favor of qwen3:8b.",
       "eval_verified": {
         "replay_cases": 0,
         "tool_ast_accuracy": null,

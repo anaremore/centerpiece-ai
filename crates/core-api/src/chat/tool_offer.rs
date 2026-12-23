@@ -696,7 +696,7 @@ fn web_images_offered(
 ///   bare "every" is not enough ([`crate::schedule_tools::asks_for_schedule`]).
 ///
 /// Decided once per turn, from in-RAM state only; the live names never leave this function.
-fn builtin_server_offered(
+pub(crate) fn builtin_server_offered(
     state: &AppState,
     message: &str,
     domains: &BTreeSet<DomainTag>,

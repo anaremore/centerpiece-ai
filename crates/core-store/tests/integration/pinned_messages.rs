@@ -10,7 +10,7 @@ use core_types::{
     ChatMessage, ChatRole, ChatThread, DomainSyncState, DomainTag, HydratedCard, ResponseCard,
     TrustTaint,
 };
-use rusqlite::{params, Connection};
+use rusqlite::params;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -83,8 +83,7 @@ async fn pinned_rows_round_trip_as_aad_version_1() {
 
     let stored = store.list_messages(thread_id, None).await.expect("list");
     assert_eq!(stored, [pinned, plain]);
-    let versions: Vec<(i64, i64)> = Connection::open(&path)
-        .expect("raw")
+    let versions: Vec<(i64, i64)> = crate::raw_open(&path, [38; 32])
         .prepare("SELECT pinned_local, aad_version FROM chat_messages ORDER BY created_at")
         .expect("prepare")
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -120,8 +119,7 @@ async fn tampering_with_the_pin_the_domains_or_the_aad_version_fails_closed() {
             .expect("append");
         assert_eq!(store.list_messages(thread_id, None).await.expect("before").len(), 1);
 
-        let changed = Connection::open(&path)
-            .expect("raw")
+        let changed = crate::raw_open(&path, [38; 32])
             .execute(column_sql, params![])
             .expect("tamper");
         assert_eq!(changed, 1);

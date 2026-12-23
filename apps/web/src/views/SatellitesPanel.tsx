@@ -522,12 +522,15 @@ function SatelliteRow({
   const canTestSpeaker = canTestSatelliteMedia(satellite);
   const speakerLabel = bridgeSpeakerName(satellite);
   const currentSpeaker = resolveRoomSpeakerSelection(satellite);
+  const currentVaultAccess = satellite.vault_access ?? "household";
   const speakerSelectId = useId();
+  const vaultSelectId = useId();
   const [editingRoom, setEditingRoom] = useState(false);
   const [roomDraft, setRoomDraft] = useState(satellite.room ?? "");
   const [roomError, setRoomError] = useState<string>();
   const roomAction = useAction();
   const speakerAction = useAction();
+  const vaultAction = useAction();
 
   const chimeAction = useAction();
   const mediaAction = useAction();
@@ -593,9 +596,18 @@ function SatelliteRow({
     });
   }
 
+  function saveVaultAccess(next: "household" | "personal") {
+    if (next === currentVaultAccess) return;
+    void vaultAction.run(async () => {
+      await api.updateSatellite(satellite.id, { vault_access: next });
+      await onUpdated();
+    });
+  }
+
   const chimeErr = chimeAction.error ? message(chimeAction.error) : undefined;
   const mediaErr = mediaAction.error ? message(mediaAction.error) : undefined;
   const speakerErr = speakerAction.error ? message(speakerAction.error) : undefined;
+  const vaultErr = vaultAction.error ? message(vaultAction.error) : undefined;
 
   // Preserve a saved device name even if that Spotify speaker is currently asleep.
   const deviceOptions = spotifyDevices
@@ -724,6 +736,25 @@ function SatelliteRow({
           </p>
         )}
         {speakerErr && <ErrorNote>{speakerErr}</ErrorNote>}
+        <div className="flex flex-wrap items-center gap-2">
+          <label htmlFor={vaultSelectId} className="text-xs font-medium text-muted">
+            Vault access
+          </label>
+          <select
+            id={vaultSelectId}
+            aria-label={`Vault access for ${satellite.name}`}
+            className="min-h-9 rounded-lg border border-line bg-raised px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-50"
+            value={currentVaultAccess}
+            disabled={vaultAction.busy || removing}
+            onChange={(event) =>
+              saveVaultAccess(event.target.value === "personal" ? "personal" : "household")
+            }
+          >
+            <option value="household">Household only (lights, music, timers, weather)</option>
+            <option value="personal">Personal vault (notes, tasks, calendar, email)</option>
+          </select>
+        </div>
+        {vaultErr && <ErrorNote>{vaultErr}</ErrorNote>}
       </div>
 
       {editingRoom && (

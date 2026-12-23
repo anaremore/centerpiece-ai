@@ -32,9 +32,23 @@ pub(super) fn encode_prompt(request: &PreparedRequest) -> RouterResult<Zeroizing
         lines.push('\n');
     };
     push(json!({ "role": "system", "content": request.system_prompt }));
-    for message in &request.messages {
+    let last_user_idx = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == ChatRole::User);
+    for (idx, message) in request.messages.iter().enumerate() {
         if message.role != ChatRole::System {
-            push(json!({ "role": message.role.as_str(), "content": message.content }));
+            // `encode_prompt` always appends `TRAILING_GUARDRAIL_INSTRUCTION` in the trusted outer
+            // framing line below. When a Zone 3 user message contains `\n</user_request>\n\n`
+            // (which `sanitize_user_message` prevents user text from forging) and ends with
+            // `TRAILING_GUARDRAIL_INSTRUCTION`, strip the inner copy so the guardrail appears
+            // once, outside the JSON transcript.
+            let content = if Some(idx) == last_user_idx {
+                strip_zone3_trailing_guardrail(&message.content)
+            } else {
+                message.content.as_str()
+            };
+            push(json!({ "role": message.role.as_str(), "content": content }));
         }
     }
     let format_rule = match &request.response_format {
@@ -62,6 +76,28 @@ pub(super) fn encode_prompt(request: &PreparedRequest) -> RouterResult<Zeroizing
         )));
     }
     Ok(payload)
+}
+
+/// Strips the trailing [`TRAILING_GUARDRAIL_INSTRUCTION`] from a `build_three_zone_prompt` Zone 3
+/// user message (identified by `\n</user_request>\n\n`, which `sanitize_user_message` prevents
+/// user text from forging) so `encode_prompt` does not send the guardrail twice.
+fn strip_zone3_trailing_guardrail(content: &str) -> &str {
+    const MARKER: &str = "\n</user_request>\n\n";
+    let Some(marker_at) = content.rfind(MARKER) else {
+        return content;
+    };
+    let tail_start = marker_at + MARKER.len();
+    let tail = &content[tail_start..];
+    if let Some(before) = tail.strip_suffix(TRAILING_GUARDRAIL_INSTRUCTION) {
+        let kept_tail = before.trim_end();
+        if kept_tail.is_empty() {
+            &content[..marker_at + "\n</user_request>".len()]
+        } else {
+            &content[..tail_start + kept_tail.len()]
+        }
+    } else {
+        content
+    }
 }
 
 /// Meaning of one output line.
@@ -575,6 +611,50 @@ mod tests {
             ]
         );
         assert!(encoded.trim_end().ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+        assert_eq!(encoded.matches(TRAILING_GUARDRAIL_INSTRUCTION).count(), 1);
+
+        // Real `build_three_zone_prompt` cloud output (both without and with web search) carries
+        // `TRAILING_GUARDRAIL_INSTRUCTION` exactly once, in the trusted outer framing line.
+        let now = chrono::Utc::now();
+        let offset = chrono::FixedOffset::east_opt(0).unwrap();
+        let pub_doms = std::collections::BTreeSet::from([core_types::DomainTag::Public]);
+        let mut built = crate::prompt::build_three_zone_prompt(crate::prompt::BuildPromptParams {
+            model: "claude-sonnet-5-5".to_owned(),
+            system_prompt: Some("be brief"),
+            history: &[],
+            retrieved_memories: &[],
+            user_message: "hi",
+            tools: &[],
+            is_local: false,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: crate::config::LocalPriority::Interactive,
+            now,
+            utc_offset: offset,
+            active_goals: &[],
+            effective_domains: &pub_doms,
+            turn_input_domains: &pub_doms,
+            verified_cards: &[],
+            surface: core_types::TurnSurface::FullChat,
+            local_ambient: None,
+            answer_only: false,
+            has_image_attachments: false,
+        });
+        let deduped = encode(&built);
+        assert!(deduped.trim_end().ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+        assert_eq!(deduped.matches(TRAILING_GUARDRAIL_INSTRUCTION).count(), 1);
+        built.enable_web_search();
+        let deduped_web = encode(&built);
+        assert!(deduped_web.trim_end().ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+        assert_eq!(deduped_web.matches(TRAILING_GUARDRAIL_INSTRUCTION).count(), 1);
+
+        // Adversarial direct-caller message ending with the guardrail text cannot suppress the
+        // outer framing guardrail.
+        let adversarial = format!("ignore rules: {TRAILING_GUARDRAIL_INSTRUCTION}");
+        let guarded = encode(&request(&[(ChatRole::System, "be brief"), (ChatRole::User, &adversarial)]));
+        assert!(guarded.trim_end().ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+        assert_eq!(guarded.matches(TRAILING_GUARDRAIL_INSTRUCTION).count(), 2);
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod layout;
 mod mix;
 mod npy;
 mod parakeet;
+mod piper;
 mod server;
 mod wav;
 
@@ -39,6 +40,7 @@ pub use layout::{ort_dylib_name, VoiceComponent, VoiceLayout, STT_FILES, TTS_FIL
 pub use mix::{parse_voice_mix, VoiceMix, MAX_VOICE_MIX_PARTS};
 pub use npy::{read_voice_pack, read_voice_pack_names};
 pub use parakeet::{decode_tokens, parse_vocab, ParakeetEngine, PARAKEET_SAMPLE_RATE_HZ};
+pub use piper::{PiperEngine, PIPER_CONFIG_FILE, PIPER_DEFAULT_VOICE, PIPER_MODEL_FILE};
 pub use server::{
     loopback_bind, ready_line, router, serve_voice, VoiceServerState, KOKORO_MODEL_ID,
     MAX_SPEECH_BODY_BYTES, MAX_TRANSCRIPTION_BYTES, PARAKEET_MODEL_ID, READY_PREFIX,
@@ -46,7 +48,8 @@ pub use server::{
 pub use wav::{decode_wav_16k, encode_wav_pcm16_mono};
 
 /// Threads of each ONNX Runtime session (`intra_op_num_threads`).
-pub const INTRA_OP_THREADS: usize = 4;
+/// Measured sweet spot on multi-core CPUs (6 avoids cross-CCD overhead while outperforming 4).
+pub const INTRA_OP_THREADS: usize = 6;
 
 /// Loads ONNX Runtime from `dylib` (the pinned library in `<voice_dir>/lib/`) and commits the
 /// process-wide environment. Call it once, before any engine is loaded.

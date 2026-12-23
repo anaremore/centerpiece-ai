@@ -790,6 +790,32 @@ async fn morphological_stem_rescue_matches_inflected_queries_end_to_end() {
         .await
         .expect("bu");
     assert!(bu_hits.iter().all(|h| h.entry.id != bus.id));
+    // Nor may such lookalikes, which FTS5 ranks first, use up the limit of a real hit.
+    let filler = "and a much longer text about other matters entirely ".repeat(20);
+    let real = memory_with(
+        "University",
+        &format!("Classes at BU start in fall {filler}"),
+        DomainTag::Notes,
+        TrustTaint::TrustedUser,
+        Vec::new(),
+        now,
+    );
+    store.upsert_memory(&real).await.expect("upsert");
+    for _ in 0..3 {
+        let lookalike = memory_with(
+            "Bus",
+            "bus bus bus",
+            DomainTag::Notes,
+            TrustTaint::TrustedUser,
+            Vec::new(),
+            now,
+        );
+        store.upsert_memory(&lookalike).await.expect("upsert");
+    }
+    let one = MemoryFilter { limit: Some(1), ..MemoryFilter::default() };
+    let bu_hits = store.search_memories_fts("bu", &one).await.expect("bu");
+    let ids: Vec<Uuid> = bu_hits.iter().map(|h| h.entry.id).collect();
+    assert_eq!(ids, [real.id]);
 
     // Captures & tasks also rescue inflections via `salient::overlap`.
     let cap = capture_with(
@@ -953,4 +979,20 @@ async fn equal_score_memories_tie_break_newest_first() {
         hybrid[0].entry.id, ids_newest_first[0],
         "newest equal-score memory must rank first in hybrid search"
     );
+}
+
+/// The words a short query token is checked against end where FTS5 ends them.
+#[test]
+fn short_tokens_follow_fts5_word_boundaries() {
+    use super::memory_search::{is_short_token, short_tokens_match};
+    let found = |text: &str, tok: &str| {
+        assert!(is_short_token(tok), "{tok}");
+        short_tokens_match(text, &[&tok.to_owned()])
+    };
+    assert!(found("set db_url first", "db"));
+    assert!(found("voil\u{e0}, l\u{e0}", "la"));
+    assert!(found("Classes at BU", "bu"));
+    assert!(!found("Take bus route 42", "bu"));
+    assert!(!found("his notes", "hi"));
+    assert!(!is_short_token("bus") && !is_short_token("42"));
 }

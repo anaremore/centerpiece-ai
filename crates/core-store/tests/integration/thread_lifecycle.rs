@@ -22,7 +22,7 @@ fn open(dir: &TempDir) -> (SqliteStore, std::path::PathBuf) {
 }
 
 fn raw(path: &std::path::Path) -> Connection {
-    Connection::open(path).expect("raw open")
+    crate::raw_open(path, [7; 32])
 }
 
 async fn thread(store: &SqliteStore, title: &str, age_minutes: i64) -> ChatThread {

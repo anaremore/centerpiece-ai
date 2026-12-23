@@ -78,7 +78,7 @@ impl Default for LocalProviderConfig {
         Self {
             backend: LocalBackendKind::LlamaServer,
             base_url: "http://127.0.0.1:8080".to_owned(),
-            model: "qwen3.5:9b".to_owned(),
+            model: "qwen3:8b".to_owned(),
             allow_non_loopback: false,
             max_concurrency: 1,
             ollama_keep_alive: DEFAULT_OLLAMA_KEEP_ALIVE.to_owned(),

@@ -118,6 +118,35 @@ pub fn id_of_vault_key(key: &str) -> Option<&str> {
     key.strip_prefix(VAULT_PREFIX).filter(|id| valid_id(id))
 }
 
+/// What encrypted vault data a paired voice satellite may access.
+///
+/// Defaults to [`Self::Household`] (fail-closed) so shared-room speakers (living room, kitchen,
+/// guest room) cannot read personal emails, notes, tasks, calendar, or finance records aloud.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SatelliteVaultAccess {
+    /// Room/household controls only: Smart Home, Media, Timers, Weather, Public lookups.
+    #[default]
+    Household,
+    /// Explicit opt-in for trusted private rooms: full local vault recall, cards, and tools.
+    Personal,
+}
+
+impl SatelliteVaultAccess {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Household => "household",
+            Self::Personal => "personal",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Household)
+    }
+}
+
 /// One configured satellite. `Debug` never shows the PSK.
 #[derive(Clone)]
 pub struct SatelliteConfig {
@@ -130,6 +159,7 @@ pub struct SatelliteConfig {
     psk: SatellitePsk,
     spotify_device_id: Option<String>,
     spotify_bridge_enabled: bool,
+    vault_access: SatelliteVaultAccess,
 }
 
 impl fmt::Debug for SatelliteConfig {
@@ -144,6 +174,7 @@ impl fmt::Debug for SatelliteConfig {
             .field("psk", &"[REDACTED]")
             .field("spotify_device_id", &self.spotify_device_id)
             .field("spotify_bridge_enabled", &self.spotify_bridge_enabled)
+            .field("vault_access", &self.vault_access)
             .finish()
     }
 }
@@ -182,6 +213,7 @@ impl SatelliteConfig {
             psk,
             spotify_device_id: None,
             spotify_bridge_enabled: false,
+            vault_access: SatelliteVaultAccess::Household,
         })
     }
 
@@ -244,8 +276,24 @@ impl SatelliteConfig {
         bridge_speaker_name(&self.name, self.room.as_deref())
     }
 
+    /// Whether this satellite may access personal vault data (`Personal`) or only household
+    /// controls (`Household`, default fail-closed).
+    #[must_use]
+    pub const fn vault_access(&self) -> SatelliteVaultAccess {
+        self.vault_access
+    }
+
+    /// This configuration with updated vault access posture.
+    #[must_use]
+    pub fn with_vault_access(&self, vault_access: SatelliteVaultAccess) -> Self {
+        Self {
+            vault_access,
+            ..self.clone()
+        }
+    }
+
     /// This configuration with another display name and room (validated like [`Self::new`]),
-    /// preserving its Spotify routing settings.
+    /// preserving its Spotify routing and vault access settings.
     pub fn with_labels(&self, name: &str, room: Option<&str>) -> SatelliteResult<Self> {
         let mut next = Self::new(
             &self.id,
@@ -258,6 +306,7 @@ impl SatelliteConfig {
         )?;
         next.spotify_device_id = self.spotify_device_id.clone();
         next.spotify_bridge_enabled = self.spotify_bridge_enabled;
+        next.vault_access = self.vault_access;
         Ok(next)
     }
 
@@ -308,6 +357,7 @@ impl SatelliteConfig {
             psk_base64: psk.as_str(),
             spotify_device_id: self.spotify_device_id.as_deref(),
             spotify_bridge_enabled: self.spotify_bridge_enabled,
+            vault_access: self.vault_access,
         };
         serde_json::to_vec(&stored)
             .map(Zeroizing::new)
@@ -332,10 +382,11 @@ impl SatelliteConfig {
             &stored.mac,
             psk,
         )?;
-        config.with_spotify(
+        let config = config.with_spotify(
             stored.spotify_device_id.as_deref(),
             stored.spotify_bridge_enabled,
-        )
+        )?;
+        Ok(config.with_vault_access(stored.vault_access))
     }
 }
 
@@ -354,6 +405,8 @@ struct StoredSatelliteRef<'a> {
     spotify_device_id: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     spotify_bridge_enabled: bool,
+    #[serde(skip_serializing_if = "SatelliteVaultAccess::is_default")]
+    vault_access: SatelliteVaultAccess,
 }
 
 #[derive(Deserialize)]
@@ -372,6 +425,8 @@ struct StoredSatellite {
     spotify_device_id: Option<String>,
     #[serde(default)]
     spotify_bridge_enabled: bool,
+    #[serde(default)]
+    vault_access: SatelliteVaultAccess,
 }
 
 impl Drop for StoredSatellite {

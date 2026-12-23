@@ -230,6 +230,31 @@ pub(super) fn sanitize_salient_fts_query(tokens: &[String]) -> String {
         .join(" OR ")
 }
 
+/// FTS5's `porter` tokenizer stems even three-letter words (`bus` is indexed as `bu`, `gas` as
+/// `ga`), so a query token of one or two letters also hits words it is only the start of. Such a
+/// token must really occur in the entry, as in a build without FTS5.
+#[cfg(any(test, feature = "sqlcipher"))]
+pub(super) fn is_short_token(tok: &str) -> bool {
+    tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Whether each of the short query tokens is a word of `text`. Words end where FTS5 ends them (also
+/// at `_`), and one with an accent (`la` finds `là`) is left to FTS5, which folds it.
+#[cfg(any(test, feature = "sqlcipher"))]
+pub(super) fn short_tokens_match(text: &str, short_tokens: &[&String]) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    short_tokens.iter().all(|tok| {
+        words.iter().any(|word| {
+            salient::same_word(word, tok)
+                || (!word.is_ascii() && word.chars().count() == tok.len())
+        })
+    })
+}
+
 #[cfg(not(feature = "sqlcipher"))]
 fn entry_matches_all_tokens(entry: &MemoryEntry, query_tokens: &[String]) -> Option<f64> {
     if query_tokens.is_empty() {
@@ -877,6 +902,9 @@ fn fts_hits(
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
+        let query_tokens = tokenize_text(query);
+        let short_tokens: Vec<&String> =
+            query_tokens.iter().filter(|tok| is_short_token(tok)).collect();
         let filter = filter.clone();
         {
             let mut sql = String::from(
@@ -925,15 +953,26 @@ fn fts_hits(
             }
             sql.push_str(" ORDER BY rank_score ASC, m.updated_at DESC, m.id ASC");
             let limit = filter.limit.unwrap_or(20);
-            sql.push_str(" LIMIT ?");
-            p.push(Value::Integer(limit_to_i64(limit)));
+            // With a short token the limit counts only the rows kept below, or stem lookalikes
+            // (`his` for `hi`) could fill it and hide the real hits.
+            if short_tokens.is_empty() {
+                sql.push_str(" LIMIT ?");
+                p.push(Value::Integer(limit_to_i64(limit)));
+            }
 
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
             let mut hits = Vec::new();
             let mut idx = 1_usize;
-            while let Some(row) = rows.next()? {
+            while hits.len() < limit {
+                let Some(row) = rows.next()? else { break };
                 let entry = read_memory_row(row, cipher)?;
+                if !short_tokens.is_empty() {
+                    let text = format!("{} {}", entry.title, entry.content);
+                    if !short_tokens_match(&text, &short_tokens) {
+                        continue;
+                    }
+                }
                 let bm25_raw: f64 = row.get(9)?;
                 hits.push(MemorySearchHit {
                     entry,

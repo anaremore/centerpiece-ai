@@ -41,6 +41,7 @@ mod use_tools;
 // What the rest of the crate calls. `lib.rs` mounts the handlers; `jobs.rs` and `satellites.rs`
 // use the rest.
 pub use active_turns::ActiveTurns;
+pub(crate) use reflex_turn::{instant_card_domain, satellite_instant_card_reply};
 pub use retrieval::memory_context;
 pub use routes::{cancel_thread, chat, delete_thread, list_threads, search_threads, update_thread};
 pub use use_tools::tainted_call;
@@ -114,6 +115,46 @@ pub struct ChatRequest {
     /// this device; only a badge per file is stored with the message.
     #[serde(default)]
     attachments: Vec<ChatAttachmentInput>,
+}
+
+impl ChatRequest {
+    /// Builds a standard turn request for a voice satellite so voice and chat share the exact same
+    /// Stage 1 / Stage 2 (vault entities) / Stage 3 (intent) / Layer B (recall) / tool-offer
+    /// pipeline (`request::build_request_with`). When `allow_vault` is `false` (Household-only
+    /// satellite), `use_memory` is forced `false` in code so no personal vault recall runs.
+    pub(crate) fn for_voice(thread_id: Uuid, message: String, allow_vault: bool) -> Self {
+        Self {
+            thread_id,
+            message,
+            domains: None,
+            target: RouteTarget::ForceLocal,
+            use_memory: allow_vault,
+            consent_token: None,
+            local_model: None,
+            effort: ReasoningEffort::Off,
+            surface: TurnSurface::QuickChat,
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// Runs the shared chat turn-preparation pipeline (Stage 1/2/3 domains, Layer B vault recall,
+/// verified cards, tool offers, and local ambient context) for a voice satellite turn.
+pub(crate) async fn prepare_voice_request(
+    state: &crate::AppState,
+    thread_id: Uuid,
+    transcript: &str,
+    allow_vault: bool,
+) -> Result<(core_router::RouteRequest, bool), crate::error::ApiError> {
+    let body = ChatRequest::for_voice(thread_id, transcript.to_owned(), allow_vault);
+    let (req, _, stage3) = request::build_request_with_stage3(state, &body, None).await?;
+    let needs_web_search = match stage3 {
+        intent::Stage3::Answered(verdict) => {
+            verdict.intent == intent::Intent::World && verdict.needs_web_search
+        }
+        intent::Stage3::Skipped | intent::Stage3::Unavailable => true,
+    };
+    Ok((req, needs_web_search))
 }
 
 const fn yes() -> bool {

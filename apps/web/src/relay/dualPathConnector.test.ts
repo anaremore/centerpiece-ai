@@ -276,14 +276,16 @@ describe("dualPathConnector", () => {
     const { lan } = fakeLan({ open: { [`/v1/lan/${tagA}`]: silent } });
     const device = fakeDevice();
     const relay = controlled();
-    const started = Date.now();
     const result = dualPathConnector({
       relay: relay.connect,
       lan: lanConnector({ device, lan, hub: () => HUB, now: NOW }),
       timers: clock.timers,
     })(new AbortController().signal);
-    for (let i = 0; i < 100 && silent.sent.length === 0; i++) await tick();
+    // The tag is hashed on another thread, so this takes real time, not a number of ticks.
+    const deadline = Date.now() + 5_000;
+    while (silent.sent.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 1));
     assert.deepEqual(silent.sent, [new Uint8Array([1])], "the LAN handshake is under way");
+    const started = Date.now();
     clock.fire();
     const viaRelay = connection();
     relay.attempts[0]!.resolve(viaRelay);

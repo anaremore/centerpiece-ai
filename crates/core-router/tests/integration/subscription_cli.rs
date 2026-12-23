@@ -934,8 +934,12 @@ async fn an_exhausted_pool_answers_auto_turns_locally_without_locking_the_thread
         Some(local_model.as_str())
     );
     let failovers = audit_details(&store, "cloud_failover").await;
-    let to_local = failovers.last().expect("audited");
-    assert_eq!(to_local["backend"], "local");
+    // Both switches of the turn carry the turn's timestamp, so their order is not defined.
+    assert_eq!(failovers.len(), 2);
+    let to_local = failovers
+        .iter()
+        .find(|failover| failover["backend"] == "local")
+        .expect("audited");
     assert_eq!(to_local["reason"], "cloud_exhausted");
     assert_eq!(to_local["locked_local"], false);
 

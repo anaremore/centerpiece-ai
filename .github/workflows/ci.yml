@@ -31,7 +31,7 @@ jobs:
       - name: Clippy (with core-store/sqlcipher)
         run: cargo clippy --workspace --all-targets --locked --features core-store/sqlcipher -- -D warnings
       - name: Test (with core-store/sqlcipher)
-        run: cargo test --workspace --locked --features core-store/sqlcipher
+        run: cargo test --workspace --locked --no-fail-fast --features core-store/sqlcipher
 
   rust-windows:
     name: Rust (Windows MSVC default)
@@ -55,7 +55,7 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test (default features)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   web:
     name: Web app (typecheck + tests + build with gzip budget)
@@ -133,4 +133,4 @@ jobs:
       - name: Clippy
         run: cargo clippy --manifest-path apps/desktop-agent/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --manifest-path apps/desktop-agent/Cargo.toml --locked
+        run: cargo test --manifest-path apps/desktop-agent/Cargo.toml --locked --no-fail-fast

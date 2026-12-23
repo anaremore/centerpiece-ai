@@ -1339,8 +1339,14 @@ async fn anthropic_sse_streaming_and_json_schema_wire_format_work_end_to_end() {
         let bodies = anthropic_mock.captured_bodies.lock().await;
         assert_eq!(bodies[0]["model"], json!("claude-sonnet-4-20250514"));
         assert_eq!(bodies[0]["stream"], json!(true));
-        // Issue #96 (`ADR-058`): Zone 1 is one cached text block.
-        assert!(bodies[0]["system"][0]["text"].as_str().unwrap().contains(APP_NAME));
+        // Issue #96 (`ADR-058`) + ADR-075: Cloud Zone 1 is one cached slim text block (no local
+        // OS topology boilerplate).
+        let cloud_sys = bodies[0]["system"][0]["text"].as_str().unwrap();
+        assert!(cloud_sys.contains(APP_NAME));
+        assert!(
+            !cloud_sys.contains("Connected sources:"),
+            "cloud turn must use compile_cloud_zone1, got: {cloud_sys}"
+        );
         assert_eq!(
             bodies[0]["system"][0]["cache_control"],
             json!({ "type": "ephemeral" })
@@ -1382,6 +1388,11 @@ async fn anthropic_sse_streaming_and_json_schema_wire_format_work_end_to_end() {
 
     {
         let bodies = local_mock.captured_bodies.lock().await;
+        let local_sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            local_sys.contains("Connected sources:"),
+            "local turn must keep full compile_zone1, got: {local_sys}"
+        );
         assert_eq!(bodies[0]["response_format"]["type"], json!("json_schema"));
         assert_eq!(
             bodies[0]["response_format"]["json_schema"]["name"],

@@ -67,6 +67,7 @@ mod tools;
 mod usage;
 mod voice_install;
 mod weather;
+mod timers;
 mod web_images;
 mod web_search;
 
@@ -302,6 +303,8 @@ pub struct AppState {
     memory_embeddings: Arc<MemoryEmbeddings>,
     /// Paired ESPHome voice satellites and their supervisors (Issue #92).
     satellites: Arc<satellites::SatelliteManager>,
+    /// Shared in-daemon named timers registry (used by both Chat and Voice satellites).
+    timers: Arc<timers::TimerRegistry>,
     /// Issue #63a: the owner's optional `quota_probe_cmd`. `None` (the default): never spawned.
     quota_probe: Option<Arc<QuotaProbe>>,
     /// Issue #99 (`ADR-060`): Stage 2, the RAM-only vault entity index.
@@ -385,6 +388,7 @@ impl AppState {
         ));
         let hue = Arc::new(hue::HueManager::new(hue::HueNet::default()));
         let weather = Arc::new(weather::WeatherService::production());
+        let satellites: Arc<satellites::SatelliteManager> = Arc::default();
         let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
             store: &store,
             router: &router,
@@ -395,6 +399,7 @@ impl AppState {
             hue: &hue,
             spotify: &spotify,
             weather: &weather,
+            satellites: &satellites,
             push: None,
         });
         let passkeys = match passkey::PasskeyService::new(&access) {
@@ -442,7 +447,8 @@ impl AppState {
             web_images: Arc::new(web_images::WebImages::production()),
             weather,
             memory_embeddings,
-            satellites: Arc::default(),
+            satellites,
+            timers: Arc::default(),
             quota_probe: None,
             entities: Arc::default(),
             intent,
@@ -604,6 +610,7 @@ impl AppState {
     #[must_use]
     pub(crate) fn with_satellites(mut self, manager: satellites::SatelliteManager) -> Self {
         self.satellites = Arc::new(manager);
+        self.rebuild_jobs();
         self
     }
 
@@ -642,6 +649,7 @@ impl AppState {
             hue: &self.hue,
             spotify: &self.spotify,
             weather: &self.weather,
+            satellites: &self.satellites,
             push: self.push.clone(),
         });
         self.heartbeat = heartbeat;
@@ -943,6 +951,7 @@ struct JobParts<'a> {
     spotify: &'a Arc<SpotifyOAuth>,
     /// For a morning briefing's optional `weather` card (Issue #109).
     weather: &'a Arc<weather::WeatherService>,
+    satellites: &'a Arc<satellites::SatelliteManager>,
     push: Option<Arc<PushDispatcher>>,
 }
 
@@ -967,6 +976,7 @@ fn heartbeat_and_scheduler(
         hue: Arc::clone(parts.hue),
         spotify: Arc::clone(parts.spotify),
         weather: Arc::clone(parts.weather),
+        satellites: Arc::clone(parts.satellites),
         push: parts.push,
         running: Arc::default(),
     });
@@ -1382,6 +1392,9 @@ mod usage_tests;
 
 #[cfg(test)]
 mod satellites_tests;
+
+#[cfg(test)]
+mod satellites_eval_tests;
 
 #[cfg(test)]
 mod diagnostics_tests;
@@ -1904,29 +1917,56 @@ END:VCALENDAR
     #[tokio::test]
     async fn an_abandoned_pull_request_does_not_wedge_the_slot() {
         use futures_util::FutureExt;
-        let state = state().await;
+        // Never the real Ollama of the machine running the tests, which would download the model.
+        let options = SetupOptions {
+            targets: DiscoveryTargets {
+                ollama_url: "http://127.0.0.1:9".to_owned(),
+                ..DiscoveryTargets::default()
+            },
+            ..SetupOptions::default()
+        };
+        let state = state().await.with_setup(options);
         let local = app(state.clone());
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/setup/ollama/pull")
-            .header(header::HOST, "127.0.0.1:8420")
-            .header(
-                header::AUTHORIZATION,
-                "Bearer 0123456789abcdef0123456789abcdef",
-            )
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
-            .expect("request");
-        // Polled once, then dropped, like a browser tab closed mid-request.
-        let _ = local.oneshot(request).now_or_never();
-        let slot = state
-            .setup
-            .pull
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|status| status.state);
-        assert_ne!(slot, Some("running"));
+        let request = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/setup/ollama/pull")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer 0123456789abcdef0123456789abcdef",
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
+                .expect("request")
+        };
+        let running = || {
+            let slot = state
+                .setup
+                .pull
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().is_some_and(|status| status.state == "running")
+        };
+        // Polled once, then dropped, like a browser tab closed mid-request. On a fast machine that
+        // one poll may already answer; such a request was not abandoned, so another one is tried
+        // once its download has ended (nothing listens).
+        let mut abandoned = false;
+        for _ in 0..50 {
+            abandoned = local.clone().oneshot(request()).now_or_never().is_none();
+            let released = async {
+                while running() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), released)
+                .await
+                .expect("the slot is free again");
+            if abandoned {
+                break;
+            }
+        }
+        assert!(abandoned, "every request was answered in one poll");
     }
 
     /// Issue #12d, narrowed by Issue #65: a paired device can never add to the profile (approve a

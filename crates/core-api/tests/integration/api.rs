@@ -2834,7 +2834,7 @@ async fn cards_alone_are_a_complete_answer() {
     })
     .await;
     let thread = daemon.new_thread().await;
-    let request = json!({ "thread_id": thread, "message": "what are my open tasks?", "target": "force_local" });
+    let request = json!({ "thread_id": thread, "message": "check my open tasks", "target": "force_local" });
     let events = daemon.chat(&request).await;
     assert_eq!(names(&events), ["start", "cards", "done"], "{events:?}");
     let card = &cards_of(&events)[0]["cards"][0];
@@ -2942,7 +2942,7 @@ async fn hanging_up_after_the_cards_stores_no_empty_answer() {
         .http
         .post(format!("http://{addr}/api/v1/chat"))
         .bearer_auth(TOKEN)
-        .json(&json!({ "thread_id": thread, "message": "what are my open tasks?", "target": "force_local" }))
+        .json(&json!({ "thread_id": thread, "message": "check my open tasks", "target": "force_local" }))
         .send()
         .await
         .expect("response");
@@ -2978,7 +2978,7 @@ async fn hanging_up_after_the_cards_stores_no_empty_answer() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let messages = daemon.store.list_messages(thread, None).await.expect("messages");
     assert_eq!(messages.len(), 1, "only the user's message: {messages:?}");
-    assert_eq!(messages[0].content, "what are my open tasks?");
+    assert_eq!(messages[0].content, "check my open tasks");
 }
 
 // ---------------------------------------------------------------------------------------------

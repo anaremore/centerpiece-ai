@@ -135,7 +135,7 @@ impl Default for AppConfig {
             preset: None,
             privacy: PrivacyPolicy::default(),
             local_llm_base_url: "http://127.0.0.1:11434".to_owned(),
-            local_llm_model: "qwen2.5:14b".to_owned(),
+            local_llm_model: "qwen3:8b".to_owned(),
             relay_url: None,
             raw_capture_ttl_hours: 48,
         }

@@ -79,6 +79,7 @@ fn timings() -> VoiceTimings {
         keepalive: Duration::from_secs(60),
         dead_after: Duration::from_secs(120),
         tts_prebuffer: Duration::from_millis(100),
+        backchannel_delay: None,
         backoff_min: Duration::from_millis(30),
         backoff_max: Duration::from_millis(120),
     }
@@ -494,10 +495,20 @@ async fn satellite_barge_in_cancels_the_streaming_reply() {
     device.send_message(&mic(3200, true)).await;
     let second = until_run_end(&mut device).await;
     assert!(events(&second).contains(&VoiceAssistantEvent::TtsEnd));
-    // The short reply is synthesized as one 3 s chunk, played out in full this time.
-    assert_eq!(audio_bytes(&second), 3 * 32_000, "turn 2 plays its reply in full");
+    // Turn 2 runs to its end: each sentence is synthesized individually for lowest TTFA
+    // ("Once upon a time." then "The end."), so two 3 s chunks play out in full.
+    assert_eq!(audio_bytes(&second), 6 * 32_000, "turn 2 plays its reply in full");
     brain.log(|log| {
-        assert_eq!(log.spoken, vec!["Once upon a time. The end."; 2]);
+        assert_eq!(
+            log.spoken.first().map(String::as_str),
+            Some("Once upon a time."),
+            "turn 1 starts with sentence 1 alone"
+        );
+        assert!(
+            log.spoken.ends_with(&["Once upon a time.".to_owned(), "The end.".to_owned()]),
+            "turn 2 speaks both sentences in order: {:?}",
+            log.spoken
+        );
         assert_eq!(log.chats.len(), 2, "both turns reached the local chat");
         assert_eq!(log.chats[0], ("Tell me a story".to_owned(), Some("Kitchen".to_owned())));
         assert_eq!(log.outcomes, vec!["chat_local"], "turn 1 was aborted, not finished");
@@ -546,6 +557,7 @@ async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     });
     let (_control_tx, mut control) = tokio::sync::mpsc::channel(1);
     let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
@@ -956,6 +968,7 @@ async fn satellite_api_validates_and_never_returns_the_psk() {
             "spotify_bridge_speaker_name",
             "spotify_device_id",
             "state",
+            "vault_access",
         ]
     );
 
@@ -1200,6 +1213,7 @@ async fn satellite_chat_turn_is_local_only_even_when_the_policy_allows_cloud() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     let answer = brain.chat_local(question, &satellite).await.expect("local answer");
     assert_eq!(answer, "Paris.");
@@ -1237,6 +1251,7 @@ async fn satellite_brain_without_engines_fails_closed() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     assert_eq!(brain.reflex("turn off the lights", &satellite).await, None, "no Hue, no reflex");
 }
@@ -1688,6 +1703,7 @@ fn satellite_room_spotify_device_resolution_follows_precedence() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     // Neither configured -> None (falls back to global preferred speaker).
     assert_eq!(resolve_satellite_spotify_device(&base), None);
@@ -1771,6 +1787,7 @@ async fn satellite_turn_spotify_device_overrides_global_preferred_speaker() {
         host_ip: lan(50),
         spotify_device_id: None,
         spotify_bridge_enabled: true,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
     };
     let room_target = resolve_satellite_spotify_device(&kitchen);
     assert_eq!(room_target.as_deref(), Some("Kitchen Speaker"));
@@ -1950,13 +1967,53 @@ async fn satellite_create_and_patch_normalize_empty_spotify_device_id() {
     state.satellites().shutdown().await;
 }
 
-/// Issue #116 (SF-2): `StateBrain::reflex` preserves `ADR-057`'s strict `force_local()` privacy
-/// boundary on voice satellite turns, blocking `RemoteCloud` Spotify Web API calls even when
-/// `DomainPolicy::CloudAllowed` is configured (zero outbound Spotify requests).
+/// Issue #116 / `ADR-057` Media amendment: Spotify reflexes on voice satellites honor
+/// `Settings -> Privacy -> Media`:
+/// - When `Media` is `LocalOnly`, the remote Spotify Web API call is refused (zero outbound writes).
+/// - When `Media` is `CloudAllowed`, the Spotify reflex runs and targets the satellite's room
+///   speaker, while all room audio, transcripts, and LLM chat turns remain strictly `force_local()`.
 #[tokio::test]
 async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
     use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
 
+    let satellite = SatelliteContext {
+        id: "kitchen".into(),
+        name: "Kitchen Satellite".into(),
+        room: Some("Kitchen".into()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: true,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Media = LocalOnly -> refused, zero outbound Spotify requests.
+    let mut local_media_policy = open_policy();
+    local_media_policy.set_policy(DomainTag::Media, DomainPolicy::LocalOnly);
+    let daemon = crate::test_support::TestDaemon::with_policy(local_media_policy).await;
+    let web = FakeSpotifyWeb::new();
+    web.on("PUT", "/v1/me/player/pause", 204, "");
+    let state = daemon
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web) as _);
+    connect_account(state.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state).await;
+
+    let brain = StateBrain::new(state);
+    let reply = brain
+        .reflex("pause", &satellite)
+        .await
+        .expect("spotify reflex matched");
+    assert!(
+        reply.contains("only use this hub"),
+        "LocalOnly media policy must refuse remote Spotify call: {reply}"
+    );
+    assert!(
+        web.writes().is_empty(),
+        "zero outbound Spotify HTTP requests when Media is LocalOnly"
+    );
+
+    // 2. Media = CloudAllowed -> Spotify reflex runs cleanly against the API.
     let daemon = crate::test_support::TestDaemon::with_policy(open_policy()).await;
     let web = FakeSpotifyWeb::new();
     web.on("PUT", "/v1/me/player/pause", 204, "");
@@ -1968,24 +2025,1060 @@ async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
     crate::spotify_tools::sync_spotify_tools(&state).await;
 
     let brain = StateBrain::new(state);
-    let satellite = SatelliteContext {
-        id: "kitchen".into(),
-        name: "Kitchen Satellite".into(),
-        room: Some("Kitchen".into()),
-        host_ip: lan(50),
-        spotify_device_id: None,
-        spotify_bridge_enabled: true,
-    };
     let reply = brain
         .reflex("pause", &satellite)
         .await
         .expect("spotify reflex matched");
-    assert!(
-        reply.contains("only use this hub"),
-        "ADR-057 must refuse remote Spotify call on satellite turn: {reply}"
+    assert_eq!(reply, "Paused.");
+    assert_eq!(web.writes().len(), 1, "CloudAllowed media reflex calls Spotify");
+}
+
+/// Streaming LLM tokens into `SatelliteChunker` + pipelined Kokoro TTS must start synthesizing
+/// and streaming sentence 1 BEFORE the LLM finishes generating sentence 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_streaming_llm_speaks_first_sentence_before_reply_finishes() {
+    struct StreamingBrain {
+        sent1_spoken: Arc<tokio::sync::Notify>,
+        allow_sent2: Arc<tokio::sync::Notify>,
+        spoken: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SatelliteBrain for StreamingBrain {
+        async fn transcribe(&self, _wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+            Ok(Zeroizing::new("Give me a coffee tip.".to_owned()))
+        }
+        async fn reflex(&self, _utterance: &str, _sat: &SatelliteContext) -> Option<String> {
+            None
+        }
+        async fn chat_local(
+            &self,
+            _transcript: &str,
+            _sat: &SatelliteContext,
+        ) -> Result<String, TurnError> {
+            unreachable!("streaming turn must use chat_local_stream")
+        }
+        async fn chat_local_stream(
+            &self,
+            _transcript: &str,
+            _sat: &SatelliteContext,
+            deltas: tokio::sync::mpsc::Sender<String>,
+        ) -> Result<(), TurnError> {
+            deltas.send("Use fresh beans. ".to_owned()).await.unwrap();
+            // Block sentence 2 until sentence 1 has actually entered TTS!
+            self.allow_sent2.notified().await;
+            deltas.send("Grind them right before brewing.".to_owned()).await.unwrap();
+            Ok(())
+        }
+        async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+            self.spoken.lock().unwrap().push(sentence.to_owned());
+            if sentence.contains("fresh beans") {
+                self.sent1_spoken.notify_one();
+            }
+            let tone = vec![1000i16; 24 * 120];
+            Ok(pcm16_wav(&tone, 24_000))
+        }
+    }
+
+    let sent1_spoken = Arc::new(tokio::sync::Notify::new());
+    let allow_sent2 = Arc::new(tokio::sync::Notify::new());
+    let spoken = Arc::new(StdMutex::new(Vec::new()));
+    let brain = Arc::new(StreamingBrain {
+        sent1_spoken: Arc::clone(&sent1_spoken),
+        allow_sent2: Arc::clone(&allow_sent2),
+        spoken: Arc::clone(&spoken),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(71), addr)], Vec::new()),
+        timings(),
     );
-    assert!(
-        web.writes().is_empty(),
-        "zero outbound Spotify HTTP requests from local-only satellite turn"
+    manager.set_brain(brain);
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.71", Some("Office"))),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+
+    // Sentence 1 MUST enter TTS while sentence 2 is still blocked in the LLM stream!
+    tokio::time::timeout(Duration::from_secs(3), sent1_spoken.notified())
+        .await
+        .expect("sentence 1 entered TTS before sentence 2 finished generating");
+    allow_sent2.notify_one();
+
+    let turn = until_run_end(&mut device).await;
+    assert!(events(&turn).contains(&VoiceAssistantEvent::TtsStreamStart));
+    assert!(events(&turn).contains(&VoiceAssistantEvent::TtsStreamEnd));
+    assert_eq!(
+        *spoken.lock().unwrap(),
+        vec!["Use fresh beans.", "Grind them right before brewing."]
     );
+    state.satellites().shutdown().await;
+}
+
+/// When `backchannel_delay` is configured and a non-reflex turn takes longer than that delay,
+/// the satellite emits a subtle in-RAM thinking cue before the spoken answer streams. When the
+/// turn is fast, zero thinking cue audio is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_backchannel_fires_only_on_slow_turns() {
+    struct DelayedBrain {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl SatelliteBrain for DelayedBrain {
+        async fn transcribe(&self, _wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+            Ok(Zeroizing::new("Explain quantum tunneling.".to_owned()))
+        }
+        async fn reflex(&self, _u: &str, _s: &SatelliteContext) -> Option<String> {
+            None
+        }
+        async fn chat_local(&self, _t: &str, _s: &SatelliteContext) -> Result<String, TurnError> {
+            tokio::time::sleep(self.delay).await;
+            Ok("Particles can cross barriers.".to_owned())
+        }
+        async fn synthesize(&self, _sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+            let tone = vec![500i16; 24 * 100]; // 100 ms = 3200 bytes at 16 kHz
+            Ok(pcm16_wav(&tone, 24_000))
+        }
+    }
+
+    let cue_len = core_satellites::audio::thinking_cue_pcm().len();
+    assert!(cue_len > 0);
+
+    // 1. Slow turn (120 ms > 30 ms backchannel_delay): plays cue + spoken sentence.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut t = timings();
+    t.backchannel_delay = Some(Duration::from_millis(30));
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(72), addr)], Vec::new()),
+        t,
+    );
+    manager.set_brain(Arc::new(DelayedBrain {
+        delay: Duration::from_millis(120),
+    }));
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.72", None)),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let slow_turn = until_run_end(&mut device).await;
+    assert_eq!(
+        audio_bytes(&slow_turn),
+        cue_len + 3200,
+        "slow turn must emit thinking cue + spoken sentence"
+    );
+    state.satellites().shutdown().await;
+
+    // 2. Fast turn (0 ms < 500 ms backchannel_delay): zero thinking cue.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut t = timings();
+    t.backchannel_delay = Some(Duration::from_millis(500));
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(73), addr)], Vec::new()),
+        t,
+    );
+    manager.set_brain(Arc::new(DelayedBrain {
+        delay: Duration::ZERO,
+    }));
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.73", None)),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let fast_turn = until_run_end(&mut device).await;
+    assert_eq!(
+        audio_bytes(&fast_turn),
+        3200,
+        "fast turn must NOT emit thinking cue"
+    );
+    state.satellites().shutdown().await;
+}
+
+/// Early clause-1 splitting breaks a long opening sentence on `,` after 28+ chars so Kokoro
+/// starts speaking the opening phrase immediately, while never packing subsequent sentences.
+#[test]
+fn satellite_chunker_splits_first_clause_early_and_never_packs() {
+    let mut chunker = crate::satellites::SatelliteChunker::new(1200);
+    let first = chunker.push("To make better pour-over coffee, use a gooseneck kettle. ");
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].as_str(), "To make better pour-over coffee,");
+    assert_eq!(first[1].as_str(), "use a gooseneck kettle.");
+    let rest = chunker.push("Keep water near 200 degrees.");
+    let tail = chunker.finish();
+    let all_rest: Vec<String> = rest.into_iter().chain(tail).map(|s| s.to_string()).collect();
+    assert_eq!(all_rest, vec!["Keep water near 200 degrees."]);
+
+    // Review SF-1: a reply starting with a fenced code block must drop the code and still speak
+    // the prose that follows it (never inverting fence state).
+    let mut fenced = crate::satellites::SatelliteChunker::new(1200);
+    let mut spoken: Vec<String> = fenced
+        .push("```python\nprint(\"hello\")\n```\nHere is the explanation.")
+        .into_iter()
+        .chain(fenced.finish())
+        .map(|s| s.to_string())
+        .collect();
+    spoken.retain(|s| !s.is_empty());
+    assert_eq!(spoken, vec!["Here is the explanation."]);
+}
+
+/// Tier A privacy invariants for isolated `DomainTag::Public` cloud voice fallback:
+/// 1. Pure `Public` utterance with `Public = CloudAllowed` routes ONLY the isolated question to
+///    cloud on a zero-history ephemeral thread that is deleted immediately afterward.
+/// 2. Any personal-domain utterance (e.g. Calendar, Tasks, Finance, Email) NEVER reaches cloud
+///    even when `Public = CloudAllowed` (and even with `open_policy()`).
+/// 3. Pure `Public` utterance with `Public = LocalOnly` NEVER reaches cloud and falls back to
+///    local.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_public_cloud_fallback_enforces_strict_privacy_isolation() {
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(51),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
+    };
+
+    // --- Case 1: Pure Public + Public=CloudAllowed -> isolated ephemeral cloud turn ---
+    let mut public_only_cloud = PrivacyPolicy::default();
+    public_only_cloud.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(public_only_cloud).await;
+    let brain = StateBrain::new(daemon.state.clone());
+
+    // Seed prior personal satellite history first to prove it is NOT leaked to cloud.
+    daemon.local.will_say("You have a dentist appointment at 3 PM.");
+    let _ = brain
+        .chat_local("what is on my calendar today", &satellite)
+        .await
+        .expect("local calendar turn");
+    assert!(daemon.cloud.requests().is_empty(), "calendar turn must stay local");
+    daemon.local.clear_requests();
+    daemon.cloud.clear_requests();
+
+    // Now ask a pure Public open-world question via streaming satellite turn.
+    daemon.cloud.will_say("NVIDIA is trading around 135 dollars.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("what is nvidia trading at right now", &satellite, tx)
+        .await
+        .expect("public cloud stream");
+    let mut spoken = String::new();
+    while let Some(chunk) = rx.recv().await {
+        spoken.push_str(&chunk);
+    }
+    assert_eq!(spoken, "NVIDIA is trading around 135 dollars.");
+    assert_eq!(daemon.cloud.requests().len(), 1, "pure public turn uses cloud");
+    assert!(daemon.local.requests().is_empty(), "local model was not invoked");
+
+    // Verify zero prior satellite history leaked into the cloud request body.
+    let cloud_req = format!("{:?}", daemon.cloud.requests()[0]);
+    assert!(
+        !cloud_req.contains("dentist"),
+        "ephemeral cloud turn must NOT include prior satellite thread history: {cloud_req}"
+    );
+
+    // Verify ephemeral thread was deleted immediately after the turn.
+    let threads = daemon.store.list_threads(50).await.expect("threads");
+    assert!(
+        !threads.iter().any(|t| t.title == "Voice public lookup"),
+        "ephemeral public lookup thread must be deleted after turn"
+    );
+
+    // --- Case 2: Personal domain utterance NEVER goes to cloud even when Public=CloudAllowed ---
+    daemon.cloud.clear_requests();
+    daemon.local.clear_requests();
+    daemon.local.will_say("Your next meeting is at 2 PM.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("check my calendar for meetings", &satellite, tx)
+        .await
+        .expect("personal turn stays local");
+    let mut personal_reply = String::new();
+    while let Some(chunk) = rx.recv().await {
+        personal_reply.push_str(&chunk);
+    }
+    assert_eq!(personal_reply, "Your next meeting is at 2 PM.");
+    assert!(
+        daemon.cloud.requests().is_empty(),
+        "personal calendar turn must NEVER hit cloud"
+    );
+    assert_eq!(daemon.local.requests().len(), 1);
+
+    // --- Case 3: Pure Public with Public=LocalOnly NEVER reaches cloud ---
+    let mut strict_local = PrivacyPolicy::default();
+    strict_local.set_policy(DomainTag::Public, DomainPolicy::LocalOnly);
+    let local_daemon = crate::test_support::TestDaemon::with_policy(strict_local).await;
+    let local_brain = StateBrain::new(local_daemon.state.clone());
+    local_daemon.local.will_say("Paris is the capital of France.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    local_brain
+        .chat_local_stream("what is the capital of france", &satellite, tx)
+        .await
+        .expect("strict local stream");
+    let mut local_reply = String::new();
+    while let Some(chunk) = rx.recv().await {
+        local_reply.push_str(&chunk);
+    }
+    assert_eq!(local_reply, "Paris is the capital of France.");
+    assert!(
+        local_daemon.cloud.requests().is_empty(),
+        "Public=LocalOnly must fail closed to local"
+    );
+    assert_eq!(local_daemon.local.requests().len(), 1);
+}
+
+/// Regression test: with built-in Spotify + Personal (`os_tools`) registered (just like the live
+/// daemon), common words like "the" or "in" in pure `Public` questions ("What's the NVIDIA stock
+/// price?", "What's the weather in Tokyo?") must NOT match Spotify/Personal tools, must NOT offer
+/// music, and MUST route to the isolated `Public` cloud fallback when `Public = CloudAllowed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_public_cloud_not_hijacked_by_spotify_or_personal_tool_stopwords() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    // Register real built-in Personal (`os_tools`) and Spotify MCP servers — the exact setup that
+    // previously caused `"the"` in `"What's the NVIDIA stock price?"` to match Spotify/Personal
+    // descriptions and block `try_public_cloud_stream()`.
+    crate::os_tools::register_personal_tools(&daemon.state.mcp, daemon.state.store.clone())
+        .await
+        .expect("personal tools");
+    crate::spotify_tools::register_spotify_tools(
+        &daemon.state.mcp,
+        daemon.state.spotify.api.clone(),
+        daemon.state.store.clone(),
+    )
+    .await
+    .expect("spotify tools");
+    daemon
+        .state
+        .spotify
+        .tools_registered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(52),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
+    };
+
+    for (prompt, expected_reply) in [
+        (
+            "What's the NVIDIA stock price?",
+            "NVIDIA is trading at 135 dollars.",
+        ),
+        (
+            "What's the weather in Tokyo?",
+            "It is 62 degrees and clear in Tokyo.",
+        ),
+    ] {
+        daemon.cloud.clear_requests();
+        daemon.local.clear_requests();
+        daemon.cloud.will_say(expected_reply);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        brain
+            .chat_local_stream(prompt, &satellite, tx)
+            .await
+            .expect("public cloud stream");
+        let mut spoken = String::new();
+        while let Some(chunk) = rx.recv().await {
+            spoken.push_str(&chunk);
+        }
+        assert_eq!(spoken, expected_reply, "prompt={prompt}");
+        assert_eq!(
+            daemon.cloud.requests().len(),
+            1,
+            "pure public prompt `{prompt}` must reach cloud even with Spotify + Personal registered"
+        );
+        assert!(
+            daemon.local.requests().is_empty(),
+            "pure public prompt `{prompt}` must not fall back to local with Spotify tools"
+        );
+    }
+}
+
+/// Regression tests for the unified Chat+Voice turn-prep pipeline and Round-2 deadlock fix:
+/// 1. Voice satellites retrieve personal vault memories via shared Layer B (`build_request_with`)
+///    and include them in the local prompt (never sent to cloud).
+/// 2. A non-direct-write MCP tool call that enters Round 2 (`route_stream(follow)`) completes
+///    promptly without deadlocking on Round 1's per-thread mutex (`drop(stream)`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_unified_turn_prep_recalls_vault_and_round2_tool_followup_does_not_deadlock() {
+    use core_store::MemoryStore;
+    use core_types::{FactKey, MemoryEntry, TrustTaint};
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    // Seed a personal memory in the encrypted vault.
+    let now = chrono::Utc::now();
+    let mem = MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Home gate code".to_owned(),
+        content: "The home gate code is 4829.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec!["user:note".to_owned()],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let key = FactKey::exact("Home gate code", "The home gate code is 4829.").expect("key");
+    daemon
+        .store
+        .remember_memory(&mem, &key)
+        .await
+        .expect("remember");
+
+    crate::os_tools::start_personal_tools(&daemon.state).await;
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let satellite = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office Satellite".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(53),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: core_satellites::SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Vault memory recall: "What's my gate code?" must retrieve "4829" locally and never hit cloud.
+    daemon.local.will_say("Your gate code is 4829.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What's my gate code?", &satellite, tx)
+        .await
+        .expect("recall stream");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "Your gate code is 4829.");
+    assert!(daemon.cloud.requests().is_empty(), "vault recall stays local");
+    let local_req_str = format!("{:?}", daemon.local.requests()[0]);
+    assert!(
+        local_req_str.contains("4829"),
+        "shared Layer B retrieval must inject vault memory into voice prompt: {local_req_str}"
+    );
+
+    // 2. Round-2 tool follow-up deadlock regression:
+    // Round 1 calls `personal__search_conversations` (a ReadOnly tool, NOT a direct-write skip),
+    // which enters Round 2 `route_stream(follow)`. Without `drop(stream)`, this deadlocked forever!
+    daemon.local.clear_requests();
+    daemon.local.will_call(
+        "personal__search_conversations",
+        &json!({ "query": "gate code" }),
+    );
+    daemon.local.will_say("No earlier chats mentioned that.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        brain.chat_local_stream("Search my past chats for gate code", &satellite, tx),
+    )
+    .await
+    .expect("Round-2 tool follow-up must NOT deadlock on thread_guard")
+    .expect("tool follow-up stream");
+    let mut reply2 = String::new();
+    while let Some(c) = rx.recv().await {
+        reply2.push_str(&c);
+    }
+    assert_eq!(reply2, "No earlier chats mentioned that.");
+    assert_eq!(daemon.local.requests().len(), 2, "Round 1 + Round 2 both ran");
+}
+
+/// Tier A privacy boundary: a `Household` (default) satellite MUST refuse personal vault queries
+/// strictly in code without invoking the LLM, cloud, or reading vault records, while still
+/// allowing household timers and public lookups. Also verifies `reply_asks_followup` detection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn household_satellite_blocks_personal_vault_and_allows_timers_and_followup_detection() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::MemoryStore;
+    use core_types::{FactKey, MemoryEntry, TrustTaint};
+
+    assert!(crate::satellites::reply_asks_followup("Which speaker did you want?"));
+    assert!(crate::satellites::reply_asks_followup("Did you mean \"Office\"?"));
+    assert!(!crate::satellites::reply_asks_followup("Timer set for 5 minutes."));
+    assert!(!crate::satellites::reply_asks_followup("Paused."));
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+
+    let now = chrono::Utc::now();
+    let mem = MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Home gate code".to_owned(),
+        content: "The home gate code is 4829.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec!["user:note".to_owned()],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let key = FactKey::exact("Home gate code", "The home gate code is 4829.").expect("key");
+    daemon.store.remember_memory(&mem, &key).await.expect("remember");
+
+    let brain = StateBrain::new(daemon.state.clone());
+    let living_room = SatelliteContext {
+        id: "living-room".to_owned(),
+        name: "Living Room".to_owned(),
+        room: Some("Living Room".to_owned()),
+        host_ip: lan(54),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Household,
+    };
+
+    // 1. Personal vault query is refused strictly in code (zero LLM or cloud calls).
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for today", &living_room, tx)
+        .await
+        .expect("refused cleanly");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "Personal vault access isn't enabled on this speaker.");
+    assert!(daemon.local.requests().is_empty(), "LLM must not be called on refused vault turn");
+    assert!(daemon.cloud.requests().is_empty(), "cloud must not be called on refused vault turn");
+
+    // 2. Household timer reflex works instantly (< 5ms) even on a Household satellite.
+    let timer_reply = brain
+        .reflex("Set a pasta timer for 8 minutes", &living_room)
+        .await
+        .expect("timer reflex");
+    assert_eq!(timer_reply, "Set a pasta timer for 8 minutes.");
+    let cancel_reply = brain
+        .reflex("Cancel the pasta timer", &living_room)
+        .await
+        .expect("cancel reflex");
+    assert_eq!(cancel_reply, "Cancelled your pasta timer.");
+}
+
+/// Tier A privacy & fast-path test: when Brave Search is configured and `allow_cloud_web_search`
+/// is enabled on a `Public == CloudAllowed` policy, a pure-Public satellite query uses Brave
+/// Search + local LLM synthesis (zero cloud LLM calls, zero orphan threads), while personal turns
+/// or turns with `allow_cloud_web_search == false` NEVER touch Brave Search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_brave_web_search_fast_path_respects_policy_and_synthesizes_locally() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::SecretVaultStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        VoiceTimings::default().backchannel_delay,
+        Some(Duration::from_millis(1_200))
+    );
+
+    struct StubBraveNet {
+        hits: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WebSearchNet for StubBraveNet {
+        async fn get_json(
+            &self,
+            _url: &url::Url,
+            _headers: &[(&'static str, Zeroizing<String>)],
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "web": {
+                    "results": [{
+                        "title": "NVIDIA Stock Price",
+                        "url": "https://finance.example.com/nvda",
+                        "description": "NVIDIA (NVDA) is trading at $132.45 today."
+                    }]
+                }
+            }))
+        }
+
+        async fn get_searxng_json(
+            &self,
+            _target: &crate::SearxngTarget,
+            _url: &url::Url,
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            unreachable!("Brave path only")
+        }
+    }
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.allow_cloud_web_search = true;
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+    let net = Arc::new(StubBraveNet {
+        hits: AtomicUsize::new(0),
+    });
+    let state = daemon.state.clone().with_web_search_net(net.clone());
+    daemon
+        .store
+        .put_secret(crate::BRAVE_VAULT_KEY, b"brave-test-key")
+        .await
+        .expect("put brave key");
+
+    let brain = StateBrain::new(state);
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(55),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Pure-Public query with Brave configured + allow_cloud_web_search = true -> hits Brave
+    //    and synthesizes locally without calling the cloud LLM.
+    daemon.local.will_say("NVIDIA is trading at $132.45 today.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What is the NVIDIA stock price?", &office, tx)
+        .await
+        .expect("brave fast path");
+    let mut reply = String::new();
+    while let Some(c) = rx.recv().await {
+        reply.push_str(&c);
+    }
+    assert_eq!(reply, "NVIDIA is trading at $132.45 today.");
+    assert_eq!(net.hits.load(Ordering::SeqCst), 1, "Brave Search must run once");
+    assert!(
+        daemon.cloud.requests().is_empty(),
+        "cloud LLM must not be called when Brave + local synthesis succeeds"
+    );
+    let local_prompt = format!("{:?}", daemon.local.requests()[0]);
+    assert!(
+        local_prompt.contains("132.45"),
+        "Brave snippet must be passed to local synthesizer: {local_prompt}"
+    );
+
+    // 2. Personal domain query ("Check my calendar") MUST NEVER hit Brave Search.
+    daemon.local.clear_requests();
+    daemon.local.will_say("You have no events.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for today", &office, tx)
+        .await
+        .expect("personal stays local");
+    while rx.recv().await.is_some() {}
+    assert_eq!(
+        net.hits.load(Ordering::SeqCst),
+        1,
+        "personal query must never hit Brave Search"
+    );
+}
+
+/// Tier A multi-turn voice follow-up & privacy firewall test:
+/// 1. Ambiguous `"Set a timer"` asks `"For how long?"` (`reply_asks_followup == true`), and the
+///    next reply (`"5 minutes"`) resolves cleanly into a live timer (or `"Never mind"` cancels).
+/// 2. Public Brave follow-up (`"When do the Rockets play next?"` -> `"What channel is that on?"`)
+///    carries the prior public topic into Brave Search + local synthesis.
+/// 3. A personal turn (`"Check my calendar"`) wipes the follow-up window so private context NEVER
+///    leaks into a subsequent public Brave/cloud query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_followup_memory_resolves_clarifications_and_enforces_privacy_firewall() {
+    use core_satellites::SatelliteVaultAccess;
+    use core_store::SecretVaultStore;
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingBraveNet {
+        queries: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WebSearchNet for RecordingBraveNet {
+        async fn get_json(
+            &self,
+            url: &url::Url,
+            _headers: &[(&'static str, Zeroizing<String>)],
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            let q = url
+                .query_pairs()
+                .find(|(k, _)| k == "q")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            self.queries.lock().unwrap().push(q);
+            Ok(json!({
+                "web": {
+                    "results": [{
+                        "title": "Rockets Broadcast",
+                        "url": "https://sports.example.com/rockets",
+                        "description": "Rockets play at Clippers tomorrow on Space City Home Network."
+                    }]
+                }
+            }))
+        }
+
+        async fn get_searxng_json(
+            &self,
+            _target: &crate::SearxngTarget,
+            _url: &url::Url,
+        ) -> Result<serde_json::Value, crate::WebImageError> {
+            unreachable!("Brave path only")
+        }
+    }
+
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    policy.allow_cloud_web_search = true;
+    let daemon = crate::test_support::TestDaemon::with_policy(policy).await;
+    let net = Arc::new(RecordingBraveNet {
+        queries: StdMutex::new(Vec::new()),
+    });
+    let state = daemon.state.clone().with_web_search_net(net.clone());
+    daemon
+        .store
+        .put_secret(crate::BRAVE_VAULT_KEY, b"brave-test-key")
+        .await
+        .expect("put brave key");
+
+    let brain = StateBrain::new(state);
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(56),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Ambiguous timer clarification -> follow-up duration -> timer set.
+    let ask = brain
+        .reflex("Set a timer", &office)
+        .await
+        .expect("clarify timer");
+    assert_eq!(ask, "For how long?");
+    assert!(crate::satellites::reply_asks_followup(&ask));
+    let set = brain
+        .reflex("5 minutes", &office)
+        .await
+        .expect("resolved timer");
+    assert_eq!(set, "Timer set for 5 minutes.");
+    let _ = brain.reflex("Cancel all timers", &office).await;
+
+    // Cancel path on pending clarification.
+    assert_eq!(
+        brain.reflex("Set a timer", &office).await.as_deref(),
+        Some("For how long?")
+    );
+    assert_eq!(
+        brain.reflex("Never mind", &office).await.as_deref(),
+        Some("Okay.")
+    );
+
+    // 2. Public Brave follow-up carries prior public topic.
+    daemon
+        .local
+        .will_say("The Rockets play tomorrow at the Clippers.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("When do the Houston Rockets play next?", &office, tx)
+        .await
+        .expect("turn 1");
+    while rx.recv().await.is_some() {}
+
+    daemon.local.will_say("It's on Space City Home Network.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What channel is that on?", &office, tx)
+        .await
+        .expect("turn 2 followup");
+    while rx.recv().await.is_some() {}
+    {
+        let qs = net.queries.lock().unwrap();
+        assert_eq!(qs.len(), 2);
+        assert!(
+            qs[1].contains("Houston Rockets"),
+            "public follow-up must carry prior public topic: {:?}",
+            qs[1]
+        );
+    }
+
+    // 3. Personal turn establishes a hard privacy firewall: subsequent public follow-up MUST NOT
+    //    carry any personal utterance into Brave Search.
+    daemon.local.will_say("You have a dentist appointment.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("Check my calendar for dentist appointment", &office, tx)
+        .await
+        .expect("personal turn");
+    while rx.recv().await.is_some() {}
+
+    daemon.local.will_say("Tomorrow looks clear.");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    brain
+        .chat_local_stream("What is the weather in Tokyo?", &office, tx)
+        .await
+        .expect("public turn after personal");
+    while rx.recv().await.is_some() {}
+    {
+        let qs = net.queries.lock().unwrap();
+        assert_eq!(qs.len(), 3);
+        assert!(
+            !qs[2].to_ascii_lowercase().contains("dentist")
+                && !qs[2].to_ascii_lowercase().contains("calendar"),
+            "personal turn must NEVER leak into subsequent public search: {:?}",
+            qs[2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn satellite_instant_card_respects_vault_access_and_skips_llm() {
+    use core_satellites::SatelliteVaultAccess;
+
+    // Zero-I/O domain matcher checks.
+    assert_eq!(
+        crate::chat::instant_card_domain("which lights are on?"),
+        Some(DomainTag::SmartHome)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("show my tasks"),
+        Some(DomainTag::Tasks)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("whats on the calendar?"),
+        Some(DomainTag::Calendar)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("what's playing?"),
+        Some(DomainTag::Media)
+    );
+    assert_eq!(
+        crate::chat::instant_card_domain("show my tasks and email bob"),
+        None
+    );
+
+    let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
+    let now = chrono::Utc::now();
+    use core_store::TaskStore;
+    daemon
+        .store
+        .upsert_task(&core_types::TaskItem {
+            id: uuid::Uuid::new_v4(),
+            title: "Water the plants".to_owned(),
+            notes: None,
+            status: core_types::TaskStatus::Open,
+            priority: 0,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: core_types::TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed open task");
+    let brain = StateBrain::new(daemon.state.clone());
+
+    let guest = SatelliteContext {
+        id: "guest".to_owned(),
+        name: "Living Room".to_owned(),
+        room: Some("Living Room".to_owned()),
+        host_ip: lan(57),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Household,
+    };
+    let personal = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(58),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // Household satellites must NEVER touch personal Tasks records (non-vacuous: store has 1 task).
+    assert_eq!(brain.reflex("how many tasks do i have?", &guest).await, None);
+    assert_eq!(brain.reflex("show my tasks", &guest).await, None);
+
+    // Personal satellites get an immediate zero-LLM reply for pure count queries, while non-empty
+    // list queries ("show my tasks") fall through so the local LLM can read the tasks aloud.
+    assert_eq!(
+        brain
+            .reflex("how many tasks do i have?", &personal)
+            .await
+            .as_deref(),
+        Some("You have 1 open task.")
+    );
+    assert_eq!(brain.reflex("show my tasks", &personal).await, None);
+
+    // Media status queries always fall through on satellites so the actual track/artist is spoken.
+    assert_eq!(brain.reflex("what's playing?", &personal).await, None);
+}
+
+#[test]
+fn pcm_cache_excludes_dynamic_clock_and_calculator_replies() {
+    use crate::satellites::is_pcm_cacheable;
+
+    for static_phrase in [
+        "Done.",
+        "Paused.",
+        "You have no open tasks.",
+        "Spotify is currently playing.",
+        "All lights are off.",
+    ] {
+        assert!(
+            is_pcm_cacheable(static_phrase, true),
+            "expected static reflex phrase to be cacheable: {static_phrase}"
+        );
+        assert!(
+            !is_pcm_cacheable(static_phrase, false),
+            "non-reflex turn must never be cached: {static_phrase}"
+        );
+    }
+
+    for dynamic_phrase in [
+        "It's 2:04 PM.",
+        "Today is Thursday, December 10.",
+        "15% of 84 is 12.6.",
+        "72°F is 22.2°C.",
+        "12 × 4 = 48.",
+    ] {
+        assert!(
+            !is_pcm_cacheable(dynamic_phrase, true),
+            "dynamic reply must never pollute PCM cache: {dynamic_phrase}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn satellite_spotify_status_reflex_enforces_policy_and_speaks_concisely() {
+    use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
+    use core_satellites::SatelliteVaultAccess;
+
+    let player_json = r#"{
+        "is_playing": true, "progress_ms": 63000,
+        "device": {"id": "dev1", "name": "Centerpiece Office", "type": "Speaker", "is_active": true, "volume_percent": 40},
+        "item": {"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "name": "Time", "duration_ms": 275000,
+                 "artists": [{"name": "Hans Zimmer"}], "album": {"name": "Inception", "images": []}}
+    }"#;
+    let devices_json = r#"{"devices":[{"id":"dev1","name":"Centerpiece Office","type":"Speaker","is_active":true,"volume_percent":40}]}"#;
+
+    let office = SatelliteContext {
+        id: "office".to_owned(),
+        name: "Office".to_owned(),
+        room: Some("Office".to_owned()),
+        host_ip: lan(59),
+        spotify_device_id: None,
+        spotify_bridge_enabled: false,
+        vault_access: SatelliteVaultAccess::Personal,
+    };
+
+    // 1. Under `LocalOnly`, `"what's playing?"` is refused without calling Spotify.
+    let mut local_policy = PrivacyPolicy::default();
+    local_policy.set_policy(DomainTag::Media, DomainPolicy::LocalOnly);
+    let daemon_local = crate::test_support::TestDaemon::with_policy(local_policy).await;
+    let web_local = FakeSpotifyWeb::new();
+    web_local.on("GET", "/v1/me/player", 200, player_json);
+    web_local.on("GET", "/v1/me/player/devices", 200, devices_json);
+    let state_local = daemon_local
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web_local) as _);
+    connect_account(state_local.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state_local).await;
+    let brain_local = StateBrain::new(state_local);
+    let refused = brain_local
+        .reflex("What's playing?", &office)
+        .await
+        .expect("refusal message");
+    assert!(
+        !refused.contains("Hans Zimmer") && !refused.contains("Time"),
+        "LocalOnly policy must block Spotify status read: {refused}"
+    );
+
+    // 2. Under `CloudAllowed`, `"what's playing?"` speaks concise `"Now playing \"Time\" by Hans Zimmer."`
+    //    without verbose progress timestamps or device volume.
+    let mut cloud_policy = PrivacyPolicy::default();
+    cloud_policy.set_policy(DomainTag::Media, DomainPolicy::CloudAllowed);
+    let daemon_cloud = crate::test_support::TestDaemon::with_policy(cloud_policy).await;
+    let web_cloud = FakeSpotifyWeb::new();
+    web_cloud.on("GET", "/v1/me/player", 200, player_json);
+    web_cloud.on("GET", "/v1/me/player/devices", 200, devices_json);
+    let state_cloud = daemon_cloud
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web_cloud) as _);
+    connect_account(state_cloud.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state_cloud).await;
+    let brain_cloud = StateBrain::new(state_cloud);
+    let spoken = brain_cloud
+        .reflex("What's playing?", &office)
+        .await
+        .expect("spoken status");
+    assert_eq!(spoken, "Now playing \"Time\" by Hans Zimmer.");
+}
+
+#[test]
+fn room_hinted_expands_bare_hue_echo_parity_commands() {
+    for (said, expected) in [
+        ("please lights off", "please kitchen lights off"),
+        ("turn off my lights", "turn off my kitchen lights"),
+        ("dim", "dim kitchen"),
+        ("dimmer", "dim kitchen"),
+        ("brighter", "brighten kitchen"),
+        ("dim to 30%", "dim kitchen to 30%"),
+        ("dim by 20%", "dim kitchen by 20%"),
+        ("make it warmer", "make kitchen warmer"),
+        ("make it purple", "make kitchen purple"),
+        ("set to relax", "set kitchen to relax"),
+        ("movie mode", "movie mode in kitchen"),
+    ] {
+        assert_eq!(
+            room_hinted(said, "Kitchen").as_deref(),
+            Some(expected),
+            "{said}"
+        );
+    }
+    // Must not hijack commands that already name a room, singular "lamp", or Spotify transport.
+    assert_eq!(room_hinted("turn off the office lights", "Kitchen"), None);
+    assert_eq!(room_hinted("turn off the lamp", "Kitchen"), None);
+    assert_eq!(room_hinted("turn it up", "Kitchen"), None);
 }

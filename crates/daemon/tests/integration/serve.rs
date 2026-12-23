@@ -1,7 +1,6 @@
 //! Starts the real binary with a relay of its own.
 
 use std::{
-    env,
     io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -9,7 +8,9 @@ use std::{
 };
 
 use core_e2ee::QrInvite;
-use core_types::{env_var_name, DAEMON_NAME};
+use core_types::env_var_name;
+
+use super::binary;
 
 const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 
@@ -20,15 +21,6 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// Cargo puts the package's binaries one level above its test executables. `CARGO_BIN_EXE_*` would need
-/// the product's name in the source.
-fn binary() -> PathBuf {
-    let test = env::current_exe().expect("test executable");
-    let dir = test.parent().and_then(|deps| deps.parent());
-    dir.expect("target directory")
-        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
 }
 
 #[tokio::test]
@@ -170,6 +162,15 @@ async fn check_config_lists_cli_profiles_and_checks_installed_local_models() {
         .expect("bind");
     let ollama = format!("http://{}", listener.local_addr().expect("addr"));
     tokio::spawn(async move { axum::serve(listener, app).await });
+    let app = Router::new().route(
+        "/api/tags",
+        get(|| async { Json(serde_json::json!({"models": [{"name": "llama3.2:3b"}]})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let without_default = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
     let closed = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         format!("http://{}", listener.local_addr().expect("addr"))
@@ -210,9 +211,9 @@ async fn check_config_lists_cli_profiles_and_checks_installed_local_models() {
     );
 
     // The default is not installed and the file names none: an installed one will be used.
-    let stdout = run(format!("local_llm_base_url = {ollama:?}"), "");
+    let stdout = run(format!("local_llm_base_url = {without_default:?}"), "");
     assert!(
-        stdout.contains("not installed; qwen3:8b will be used at start"),
+        stdout.contains("not installed; llama3.2:3b will be used at start"),
         "{stdout}"
     );
 

@@ -179,7 +179,6 @@ fn anything_uncertain_falls_through_to_the_model() {
         "turn off the office light",
         // Unknown.
         "turn off the attic lights",
-        "turn off all the lights",
         "lights off",
         // Relax is in two rooms.
         "activate relax",
@@ -207,8 +206,8 @@ fn anything_uncertain_falls_through_to_the_model() {
         "dim office to 30.5%",
         "volume 101",
         "make the office #ff00ff",
-        // Not a transport command.
-        "play some jazz",
+        // Not a playback/transport command.
+        "play chess",
         "pause the office lights",
         "what's next",
         "",
@@ -218,6 +217,21 @@ fn anything_uncertain_falls_through_to_the_model() {
     }
     let long = format!("turn off the office lights {}", "x".repeat(MAX_REFLEX_CHARS));
     assert_eq!(match_reflex(&long, &sources(&home)), None);
+
+    // ASR pause commas in verbless commands ("Office lights, purple.") match cleanly, while
+    // multi-clause comma sentences still fall through to the model.
+    for (msg, expected_color) in [
+        ("Office lights purple.", "purple"),
+        ("Office lights, purple.", "purple"),
+        ("Office lights to purple.", "purple"),
+    ] {
+        let action = match_reflex(msg, &sources(&home)).expect(msg);
+        assert_eq!(action.arguments["color"], json!(expected_color), "{msg}");
+    }
+    assert_eq!(
+        match_reflex("turn off the office lights, play jazz", &sources(&home)),
+        None
+    );
 }
 
 /// No paired bridge, no built-in Hue tools, or no Spotify tools: no reflex for that device.
@@ -626,4 +640,498 @@ async fn a_spotify_reflex_that_needs_approval_waits_for_it() {
     let note = &stored.last().expect("note").content;
     assert_eq!(note, "Waiting for your approval: `control` on `spotify`.");
     assert!(!note.contains("[Action run:"));
+}
+
+#[test]
+fn local_time_and_date_reflexes_answer_unambiguous_queries_and_skip_ambiguous_ones() {
+    use chrono::TimeZone;
+    let fixed = chrono::Local
+        .with_ymd_and_hms(2026, 12, 9, 16, 5, 0)
+        .single()
+        .expect("valid local timestamp");
+
+    for q in [
+        "What time is it?",
+        "what's the time",
+        "Please tell me the time.",
+        "current time",
+    ] {
+        assert_eq!(
+            match_local_reply_at(q, fixed).as_deref(),
+            Some("It's 4:05 PM."),
+            "{q}"
+        );
+    }
+
+    for q in [
+        "What's the date?",
+        "What day is it?",
+        "what is today's date",
+        "today's date please",
+    ] {
+        assert_eq!(
+            match_local_reply_at(q, fixed).as_deref(),
+            Some("Today is Wednesday, December 9."),
+            "{q}"
+        );
+    }
+
+    // Ambiguous / timezone / relative queries MUST fall through to the model.
+    for q in [
+        "What time is it in Tokyo?",
+        "What day is tomorrow?",
+        "Set a timer for 5 minutes",
+        "What time is my next meeting?",
+    ] {
+        assert_eq!(match_local_reply_at(q, fixed), None, "{q}");
+    }
+}
+
+#[test]
+fn spotify_play_reflex_matches_queries_and_rejects_non_playback_idioms() {
+    let sources = ReflexSources {
+        hue: None,
+        spotify: true,
+    };
+
+    let stones = match_reflex("Play the Rolling Stones on Spotify.", &sources)
+        .expect("rolling stones matched");
+    assert_eq!(stones.server, "spotify");
+    assert_eq!(stones.tool, "play");
+    assert_eq!(stones.arguments.get("query"), Some(&json!("the rolling stones")));
+    assert_eq!(stones.arguments.get("device_name"), None);
+
+    let on_speaker = match_reflex("Play The Rolling Stones on Office Speaker", &sources)
+        .expect("rolling stones on office speaker matched");
+    assert_eq!(on_speaker.tool, "play");
+    assert_eq!(on_speaker.arguments.get("query"), Some(&json!("the rolling stones")));
+    assert_eq!(on_speaker.arguments.get("device_name"), Some(&json!("office speaker")));
+
+    let song_with_on = match_reflex("play knockin on heavens door", &sources)
+        .expect("song with 'on' stays in query");
+    assert_eq!(song_with_on.arguments.get("query"), Some(&json!("knockin on heavens door")));
+    assert_eq!(song_with_on.arguments.get("device_name"), None);
+
+    let playlist = match_reflex("play my chill vibes playlist", &sources)
+        .expect("playlist matched");
+    assert_eq!(playlist.tool, "play");
+    assert_eq!(playlist.arguments.get("query"), Some(&json!("chill vibes")));
+    assert_eq!(playlist.arguments.get("kind"), Some(&json!("playlist")));
+
+    let bare = match_reflex("play some music", &sources).expect("bare music matched");
+    assert_eq!(bare.tool, "play");
+    assert!(bare.arguments.is_empty());
+
+    for non_music in [
+        "play chess",
+        "play around with rust",
+        "play games",
+        "play that song",
+        "play this song",
+        "play it",
+    ] {
+        assert_eq!(match_reflex(non_music, &sources), None, "{non_music}");
+    }
+
+    let up = match_reflex("Turn the volume up", &sources).expect("volume up matched");
+    assert_eq!(up.server, "spotify");
+    assert_eq!(up.tool, "control");
+    assert_eq!(up.arguments.get("action"), Some(&json!("volume")));
+    assert_eq!(up.arguments.get("volume_change"), Some(&json!(15)));
+
+    let down = match_reflex("turn the volume down", &sources).expect("volume down matched");
+    assert_eq!(down.tool, "control");
+    assert_eq!(down.arguments.get("volume_change"), Some(&json!(-15)));
+}
+
+
+#[test]
+fn quick_calc_and_unit_conversions_match_deterministically() {
+    assert_eq!(
+        match_local_reply("15% of 84").as_deref(),
+        Some("15% of 84 is 12.6.")
+    );
+    assert_eq!(
+        match_local_reply("what is 20% of $150?").as_deref(),
+        Some("20% of $150 is $30.00.")
+    );
+    assert_eq!(
+        match_local_reply("72 F to C").as_deref(),
+        Some("72°F is 22.2°C.")
+    );
+    assert_eq!(
+        match_local_reply("convert 22°C to F").as_deref(),
+        Some("22°C is 71.6°F.")
+    );
+    assert_eq!(
+        match_local_reply("48 * 12").as_deref(),
+        Some("48 × 12 = 576.")
+    );
+    assert_eq!(
+        match_local_reply("1250 / 4").as_deref(),
+        Some("1250 ÷ 4 = 312.5.")
+    );
+    // Division by zero, extreme magnitudes, sub-1e-4 precision, decimal commas, year ranges,
+    // scientific notation, multi-step expressions, and non-math fall through to the model.
+    assert_eq!(match_local_reply("0 * -1").as_deref(), Some("0 × -1 = 0."));
+    for fallthrough in [
+        "10 / 0",
+        "2 + 2 * 3",
+        "what is 15% of my budget?",
+        "hello",
+        "0.00001 * 3",
+        "1 / 3000000",
+        "1 - 1.00000001",
+        "99999999999999999 + 1",
+        "1.7e308 c to f",
+        "1e300 * 2",
+        "4,5 + 1",
+        "2024 - 2025",
+    ] {
+        assert_eq!(match_local_reply(fallthrough), None, "{fallthrough}");
+    }
+}
+
+/// Clock, date, and quick arithmetic reflexes run in Lane 0 on `POST /chat` with zero model calls.
+#[tokio::test]
+async fn text_chat_local_reflexes_bypass_the_model() {
+    let rig = rig_without_devices().await;
+    let thread = rig.thread().await;
+    for msg in ["what time is it?", "15% of 84", "72 F to C"] {
+        let events = rig.chat(thread, msg).await;
+        assert_eq!(rig.model_calls(), 0, "{msg}: {events:?}");
+        assert!(
+            !data(&events, "delta")["text"].as_str().unwrap_or("").is_empty(),
+            "{msg}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn spotify_echo_parity_reflexes_cover_transport_volume_shuffle_repeat_transfer_and_play() {
+    let sources = ReflexSources {
+        hue: None,
+        spotify: true,
+    };
+
+    // Transport, mute, Echo 1–10 volume scale vs explicit %, shuffle, repeat, transfer.
+    let control_cases: &[(&str, Value, &str)] = &[
+        ("stop", json!({"action": "pause"}), "Stopped."),
+        ("stop playing", json!({"action": "pause"}), "Stopped."),
+        ("continue", json!({"action": "resume"}), "Playing."),
+        ("go back", json!({"action": "previous"}), "Back one track."),
+        ("last song", json!({"action": "previous"}), "Back one track."),
+        ("mute", json!({"action": "volume", "volume_percent": 0}), "Muted."),
+        // Echo 1–10 scale without `%`: 4 -> 40%, 10 -> 100%; explicit `%` stays exact.
+        ("volume 4", json!({"action": "volume", "volume_percent": 40}), "Volume is at 40%."),
+        ("set volume to 10", json!({"action": "volume", "volume_percent": 100}), "Volume is at 100%."),
+        ("volume 4%", json!({"action": "volume", "volume_percent": 4}), "Volume is at 4%."),
+        ("volume 5 percent", json!({"action": "volume", "volume_percent": 5}), "Volume is at 5%."),
+        ("shuffle", json!({"action": "shuffle", "on": true}), "Shuffle is on."),
+        ("turn shuffle off", json!({"action": "shuffle", "on": false}), "Shuffle is off."),
+        ("repeat this song", json!({"action": "repeat", "mode": "track"}), "Repeating this track."),
+        ("loop this", json!({"action": "repeat", "mode": "track"}), "Repeating this track."),
+        ("repeat playlist", json!({"action": "repeat", "mode": "context"}), "Repeat is on."),
+        ("repeat off", json!({"action": "repeat", "mode": "off"}), "Repeat is off."),
+        (
+            "move music to the kitchen",
+            json!({"action": "transfer", "device_name": "kitchen"}),
+            "Moved playback to kitchen.",
+        ),
+        (
+            "transfer spotify to my office speaker",
+            json!({"action": "transfer", "device_name": "office speaker"}),
+            "Moved playback to office speaker.",
+        ),
+        (
+            "play this on my office speaker",
+            json!({"action": "transfer", "device_name": "office speaker"}),
+            "Moved playback to office speaker.",
+        ),
+    ];
+    for (msg, expected_args, expected_confirm) in control_cases {
+        let action = match_reflex(msg, &sources).unwrap_or_else(|| panic!("expected reflex: {msg}"));
+        assert_eq!((action.server, action.tool), (SPOTIFY_SERVER_ID, CONTROL), "{msg}");
+        assert_eq!(action.arguments, args(expected_args.clone()), "{msg}");
+        assert_eq!(action.confirmation, *expected_confirm, "{msg}");
+    }
+
+    // Play expansions: `"my office speaker"` strips `"my "`, `"put on"`, `"play artist"`, `"by"`.
+    let office_resume = match_reflex("Play Spotify on my office speaker.", &sources)
+        .expect("play spotify on my office speaker");
+    assert_eq!(office_resume.tool, crate::spotify_tools::PLAY);
+    assert_eq!(
+        office_resume.arguments,
+        args(json!({"device_name": "office speaker"}))
+    );
+
+    let put_on = match_reflex("put on some chill jazz", &sources).expect("put on");
+    assert_eq!(put_on.tool, crate::spotify_tools::PLAY);
+    assert_eq!(put_on.arguments, args(json!({"query": "chill jazz"})));
+
+    let artist = match_reflex("play artist miles davis", &sources).expect("artist");
+    assert_eq!(
+        artist.arguments,
+        args(json!({"query": "miles davis", "kind": "artist"}))
+    );
+
+    let song_by = match_reflex("play bohemian rhapsody by queen", &sources).expect("song by artist");
+    assert_eq!(
+        song_by.arguments,
+        args(json!({"query": "bohemian rhapsody queen"}))
+    );
+    // Song titles containing `"by <pronoun>"` are NOT mangled; `"stand by me by ben e king"`
+    // only strips the final `" by "`.
+    let stand_by_me = match_reflex("play stand by me", &sources).expect("stand by me");
+    assert_eq!(stand_by_me.arguments, args(json!({"query": "stand by me"})));
+    let stand_by_king = match_reflex("play stand by me by ben e king", &sources)
+        .expect("stand by me by ben e king");
+    assert_eq!(
+        stand_by_king.arguments,
+        args(json!({"query": "stand by me ben e king"}))
+    );
+
+    // `"play this on repeat"` / `"loop"` route to repeat, never transfer; bare `"repeat"` falls
+    // through; non-musical `"put on ..."` phrases never hijack lights/timers/chat.
+    let on_repeat = match_reflex("play this on repeat", &sources).expect("play this on repeat");
+    assert_eq!(
+        on_repeat.arguments,
+        args(json!({"action": "repeat", "mode": "track"}))
+    );
+    for fallthrough in [
+        "repeat",
+        "put on the kitchen lights",
+        "put on my shoes",
+        "put on a timer",
+        "play this on vinyl",
+    ] {
+        assert_eq!(match_reflex(fallthrough, &sources), None, "{fallthrough}");
+    }
+
+    // Now-playing spoken query helper.
+    for q in [
+        "What's playing?",
+        "what song is this?",
+        "Who sings this?",
+        "what album is this",
+    ] {
+        assert!(crate::reflex::is_spotify_status_query(q), "{q}");
+    }
+    for non_q in ["who is this?", "what time is it?", "play some music"] {
+        assert!(!crate::reflex::is_spotify_status_query(non_q), "{non_q}");
+    }
+}
+
+#[test]
+fn hue_echo_parity_reflexes_and_status_replies() {
+    let home = home();
+    let src = sources(&home);
+
+    let cases: &[(&str, &str, Value)] = &[
+        // Prepositional "lights in <room>", "shut X off", singular "lamp"
+        ("turn off the lights in the office", SET_ROOM_LIGHT, json!({"room": "Office", "on": false})),
+        ("shut the office lights off", SET_ROOM_LIGHT, json!({"room": "Office", "on": false})),
+        ("desk lamp off", SET_LIGHT, json!({"light": "Desk lamp", "on": false})),
+        // Relative dim/brighten
+        ("dim office", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": -20})),
+        ("brighten living room", SET_ROOM_LIGHT, json!({"room": "Living room", "brightness_delta": 20})),
+        ("dim office by 30%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": -30})),
+        ("make office brighter", SET_ROOM_LIGHT, json!({"room": "Office", "brightness_delta": 20})),
+        // Named brightness & flexible syntax
+        ("set office to full brightness", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 100})),
+        ("office half brightness", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 50})),
+        ("set office 40%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 40})),
+        ("turn office down to 30%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 30})),
+        // Warmer / cooler / Kelvin / expanded colors
+        ("make office warmer", SET_ROOM_LIGHT, json!({"room": "Office", "color": "warm white"})),
+        ("make office cooler", SET_ROOM_LIGHT, json!({"room": "Office", "color": "cool white"})),
+        ("set office to 2700k", SET_ROOM_LIGHT, json!({"room": "Office", "color_temp_k": 2700})),
+        ("set office to 3500 kelvin", SET_ROOM_LIGHT, json!({"room": "Office", "color_temp_k": 3500})),
+        ("change office to gold", SET_ROOM_LIGHT, json!({"room": "Office", "color": "gold"})),
+        ("set office sky blue", SET_ROOM_LIGHT, json!({"room": "Office", "color": "sky blue"})),
+        ("make office lavender", SET_ROOM_LIGHT, json!({"room": "Office", "color": "lavender"})),
+        // Combined brightness + color in one call
+        (
+            "set office to warm white at 30%",
+            SET_ROOM_LIGHT,
+            json!({"room": "Office", "brightness": 30, "color": "warm white"}),
+        ),
+        (
+            "make office purple at 50%",
+            SET_ROOM_LIGHT,
+            json!({"room": "Office", "brightness": 50, "color": "purple"}),
+        ),
+        // Whole-home all-lights-off (smart plugs strictly excluded).
+        ("all lights off", ALL_LIGHTS_OFF, json!({})),
+        ("turn off all the lights", ALL_LIGHTS_OFF, json!({})),
+        ("lights out", ALL_LIGHTS_OFF, json!({})),
+        // Natural scene triggers (resolved against live HueSnapshot scenes only)
+        ("set living room to relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
+        ("put living room on relax", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"})),
+        ("turn on concentrate", ACTIVATE_SCENE, json!({"scene": "Concentrate"})),
+        ("concentrate mode", ACTIVATE_SCENE, json!({"scene": "Concentrate"})),
+    ];
+
+    for (msg, expected_tool, expected_args) in cases {
+        let action = match_reflex(msg, &src).unwrap_or_else(|| panic!("expected Hue reflex: {msg}"));
+        assert_eq!(action.server, HUE_SERVER_ID, "{msg}");
+        assert_eq!(action.tool, *expected_tool, "{msg}");
+        assert_eq!(action.arguments, args(expected_args.clone()), "{msg}");
+    }
+
+    // Zero-LLM Hue status replies directly from in-RAM HueSnapshot.
+    let mut snap = HueSnapshot::default();
+    snap.rooms.insert(
+        "r1".to_owned(),
+        HueGroup {
+            id: "r1".to_owned(),
+            name: "Office".to_owned(),
+            archetype: None,
+            children: vec![core_connectors::hue::HueRef {
+                rid: "l1".to_owned(),
+                rtype: "light".to_owned(),
+            }],
+            grouped_light: None,
+        },
+    );
+    snap.lights.insert(
+        "l1".to_owned(),
+        HueLight {
+            id: "l1".to_owned(),
+            name: "Desk lamp".to_owned(),
+            archetype: None,
+            on: true,
+            brightness: Some(60.0),
+            owner: None,
+            supports_color: true,
+            supports_color_temp: true,
+        },
+    );
+    snap.lights.insert(
+        "p1".to_owned(),
+        HueLight {
+            id: "p1".to_owned(),
+            name: "Coffee machine".to_owned(),
+            archetype: Some("plug".to_owned()),
+            on: true,
+            brightness: None,
+            owner: None,
+            supports_color: false,
+            supports_color_temp: false,
+        },
+    );
+    let snaps = [snap];
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("which lights are on?", &snaps).as_deref(),
+        Some("Office lights are on.")
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("are the office lights on?", &snaps).as_deref(),
+        Some("Office lights are on at 60%.")
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the desk lamp on?", &snaps).as_deref(),
+        Some("Desk lamp is on at 60%.")
+    );
+    // Smart plugs are never exposed as lights.
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the coffee machine on?", &snaps),
+        None
+    );
+
+    // Plug-only room returns None instead of falsely saying "off".
+    let mut plug_only = HueSnapshot::default();
+    plug_only.rooms.insert(
+        "r2".to_owned(),
+        HueGroup {
+            id: "r2".to_owned(),
+            name: "Patio".to_owned(),
+            archetype: None,
+            children: vec![core_connectors::hue::HueRef {
+                rid: "p2".to_owned(),
+                rtype: "light".to_owned(),
+            }],
+            grouped_light: None,
+        },
+    );
+    plug_only.lights.insert(
+        "p2".to_owned(),
+        HueLight {
+            id: "p2".to_owned(),
+            name: "Patio heater".to_owned(),
+            archetype: Some("plug".to_owned()),
+            on: true,
+            brightness: None,
+            owner: None,
+            supports_color: false,
+            supports_color_temp: false,
+        },
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("are the patio lights on?", &[plug_only.clone()]),
+        None
+    );
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("which lights are on?", &[plug_only]),
+        None
+    );
+
+    // Negative/adversarial checks: invalid delta/kelvin, unhinted bare phrases, non-light status,
+    // and singular "lamp" never widening "office lamp" to the whole "Office" room.
+    for fallthrough in [
+        "dim office by 0%",
+        "set office to 1999k",
+        "make it warmer",
+        "turn off the office lamp",
+    ] {
+        assert_eq!(match_reflex(fallthrough, &src), None, "{fallthrough}");
+    }
+    assert_eq!(
+        crate::reflex::match_hue_status_reply("is the music on?", &snaps),
+        None
+    );
+    // Expanded named whites & colors from `core_connectors::hue::parse_hue_color`.
+    for color in [
+        "bright white",
+        "natural white",
+        "sunlight",
+        "gold",
+        "lavender",
+        "sky blue",
+        "turquoise",
+        "coral",
+        "hot pink",
+    ] {
+        assert!(
+            core_connectors::hue::parse_hue_color(color).is_some(),
+            "expected color: {color}"
+        );
+    }
+
+    // Unique whole-word fallback: `"office lights purple"` resolves to `"Home Office"` when no
+    // exact `"Office"` room exists, while partial-word `"off lights purple"` does not match.
+    let mut home_office = HueSnapshot::default();
+    home_office.rooms.insert(
+        "r-ho".to_owned(),
+        HueGroup {
+            id: "r-ho".to_owned(),
+            name: "Home Office".to_owned(),
+            archetype: None,
+            children: Vec::new(),
+            grouped_light: None,
+        },
+    );
+    let ho_snaps = [home_office];
+    let ho_src = ReflexSources {
+        hue: Some(&ho_snaps),
+        spotify: false,
+    };
+    let ho_action =
+        match_reflex("office lights purple", &ho_src).expect("office -> Home Office");
+    assert_eq!(ho_action.tool, SET_ROOM_LIGHT);
+    assert_eq!(
+        ho_action.arguments,
+        args(json!({"room": "Home Office", "color": "purple"}))
+    );
+    assert_eq!(match_reflex("off lights purple", &ho_src), None);
 }

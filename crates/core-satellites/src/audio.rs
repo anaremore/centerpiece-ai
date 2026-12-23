@@ -498,6 +498,37 @@ pub fn test_media_chime_wav() -> Zeroizing<Vec<u8>> {
     pcm16_wav(&samples, SATELLITE_SAMPLE_RATE)
 }
 
+/// A subtle 140 ms rising two-note acknowledgement cue (440 Hz A4 -> 554.37 Hz C#5, soft gain)
+/// followed by 60 ms of silence, as 16 kHz 16-bit mono LE PCM in RAM. Played when a voice turn
+/// needs more than ~450 ms before its first spoken sentence is ready, so the user gets immediate
+/// audible feedback without blocking Kokoro TTS.
+#[must_use]
+pub fn thinking_cue_pcm() -> Zeroizing<Vec<u8>> {
+    const NOTE_MS: usize = 70;
+    const TAIL_SILENCE_MS: usize = 60;
+    let per_note = SATELLITE_SAMPLE_RATE as usize * NOTE_MS / 1000;
+    let tail_silence = SATELLITE_SAMPLE_RATE as usize * TAIL_SILENCE_MS / 1000;
+    let fade = per_note / 4;
+    let mut samples = Zeroizing::new(Vec::with_capacity(per_note * 2 + tail_silence));
+    for freq in [440.0f64, 554.37f64] {
+        for i in 0..per_note {
+            let t = i as f64 / f64::from(SATELLITE_SAMPLE_RATE);
+            let envelope = if i < fade {
+                i as f64 / fade as f64
+            } else if i + fade > per_note {
+                (per_note - i) as f64 / fade as f64
+            } else {
+                1.0
+            };
+            let value = (2.0 * std::f64::consts::PI * freq * t).sin() * envelope * 0.18;
+            samples.push((value * f64::from(i16::MAX)) as i16);
+        }
+    }
+    let new_len = samples.len() + tail_silence;
+    samples.resize(new_len, 0);
+    pcm16_le_bytes(&samples)
+}
+
 /// Length of a minimal FLAC stream header (`"fLaC"` + 4-byte metadata block header + 34-byte
 /// `STREAMINFO` block).
 pub const FLAC_STREAMINFO_LEN: usize = 42;

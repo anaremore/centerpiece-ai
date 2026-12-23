@@ -123,3 +123,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.x25519-dalek]
 opt-level = 3
+
+# Unoptimized, the PDF parser is so slow that a hostile file meets the 5 s deadline before the worker's
+# memory limit, and the tests of that limit never reach it.
+[profile.dev.package.lopdf]
+opt-level = 3
+[profile.dev.package.nom]
+opt-level = 3

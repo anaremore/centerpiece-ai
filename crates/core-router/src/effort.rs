@@ -18,12 +18,13 @@ use crate::prompt::RetrievedContext;
 
 /// A message longer than this (in characters) counts as a complex request.
 const LONG_MESSAGE_CHARS: usize = 600;
-/// This many retrieved records make a turn complex.
-const MANY_RETRIEVED: usize = 4;
+/// This many retrieved records make a turn complex. Raised from 4 to 8 so routine local personal
+/// lookups stay `Low` (`think: false` on `qwen3`) instead of triggering slow reasoning loops.
+const MANY_RETRIEVED: usize = 8;
 /// Records from this many distinct domains make a turn complex.
-const MANY_DOMAINS: usize = 2;
+const MANY_DOMAINS: usize = 3;
 /// This many offered tools make a turn complex.
-const MANY_TOOLS: usize = 2;
+const MANY_TOOLS: usize = 4;
 
 /// Phrases that ask for a short, fast answer.
 const BRIEF_CUES: &[&str] = &[
@@ -236,6 +237,30 @@ pub fn claude_model_takes_effort(model: Option<&str>) -> bool {
     !model.is_some_and(|m| m.to_ascii_lowercase().contains("haiku"))
 }
 
+/// The effort level to send to a Claude model (CLI `--effort` or HTTP `output_config.effort`),
+/// or `None` to omit the flag/field:
+///
+/// - Haiku: never sent.
+/// - Opus or account-default (`None`, which may resolve to Opus): `Off` / `Low` are omitted
+///   (measured: `claude-opus-5-5 --effort low` can spend thinking tokens and return an empty
+///   0-word reply on simple turns). `Medium` and `High` pass through.
+/// - Explicit non-Opus, non-Haiku Claude models (e.g. Sonnet): `Off` clamped to `"low"`,
+///   otherwise `"low" | "medium" | "high"`.
+#[must_use]
+pub fn claude_effort_level(
+    model: Option<&str>,
+    effort: EffectiveEffort,
+) -> Option<&'static str> {
+    if !claude_model_takes_effort(model) {
+        return None;
+    }
+    let may_be_opus = model.is_none_or(|m| m.to_ascii_lowercase().contains("opus"));
+    if may_be_opus && matches!(effort, EffectiveEffort::Off | EffectiveEffort::Low) {
+        return None;
+    }
+    Some(effort.as_level())
+}
+
 /// The OpenAI-compatible cloud `reasoning_effort`, or `None`. `medium` is the providers' default
 /// and is left out, so a model without reasoning only sees the field when a non-default level was
 /// asked for (and a `400` for it is retried without).
@@ -423,5 +448,99 @@ mod tests {
         assert!(!claude_model_takes_effort(Some("claude-haiku-4-5")));
         assert!(claude_model_takes_effort(Some("opus")));
         assert!(claude_model_takes_effort(None));
+        // Opus and account-default (`None`) omit Off/Low (measured empty-reply bug on Opus low).
+        assert_eq!(claude_effort_level(Some("claude-opus-5-5"), Off), None);
+        assert_eq!(claude_effort_level(Some("claude-opus-5-5"), Low), None);
+        assert_eq!(claude_effort_level(None, Off), None);
+        assert_eq!(claude_effort_level(None, Low), None);
+        assert_eq!(claude_effort_level(None, Medium), Some("medium"));
+        assert_eq!(
+            claude_effort_level(Some("claude-opus-5-5"), Medium),
+            Some("medium")
+        );
+        assert_eq!(
+            claude_effort_level(Some("claude-opus-5-5"), High),
+            Some("high")
+        );
+        assert_eq!(
+            claude_effort_level(Some("claude-sonnet-5-5"), Low),
+            Some("low")
+        );
+        assert_eq!(claude_effort_level(Some("claude-haiku-5-5"), Medium), None);
+    }
+
+    #[test]
+    fn raised_complexity_thresholds_keep_routine_lookups_low() {
+        // Just below each raised boundary (7 records, 2 domains, 3 tools) stays Low.
+        let seven: Vec<_> = (0..7)
+            .map(|i| {
+                ctx(
+                    if i % 2 == 0 {
+                        DomainTag::Notes
+                    } else {
+                        DomainTag::Tasks
+                    },
+                    TrustTaint::TrustedUser,
+                    "x",
+                )
+            })
+            .collect();
+        assert_eq!(
+            resolve_effort(&EffortSignals::new(
+                ReasoningEffort::Auto,
+                TurnSurface::FullChat,
+                "what's on my list?",
+                TrustTaint::TrustedUser,
+                &seven,
+                3,
+                false,
+            )),
+            ResolvedEffort::new(EffectiveEffort::Low, EffortReason::Default)
+        );
+        // 8 records, 3 domains, or 4 tools each still escalate to Medium.
+        let eight: Vec<_> = (0..8)
+            .map(|_| ctx(DomainTag::Notes, TrustTaint::TrustedUser, "x"))
+            .collect();
+        assert_eq!(
+            resolve_effort(&EffortSignals::new(
+                ReasoningEffort::Auto,
+                TurnSurface::FullChat,
+                "hi",
+                TrustTaint::TrustedUser,
+                &eight,
+                0,
+                false,
+            )),
+            ResolvedEffort::new(EffectiveEffort::Medium, EffortReason::Complex)
+        );
+        let three_domains = vec![
+            ctx(DomainTag::Notes, TrustTaint::TrustedUser, "a"),
+            ctx(DomainTag::Tasks, TrustTaint::TrustedUser, "b"),
+            ctx(DomainTag::Calendar, TrustTaint::TrustedUser, "c"),
+        ];
+        assert_eq!(
+            resolve_effort(&EffortSignals::new(
+                ReasoningEffort::Auto,
+                TurnSurface::FullChat,
+                "hi",
+                TrustTaint::TrustedUser,
+                &three_domains,
+                0,
+                false,
+            )),
+            ResolvedEffort::new(EffectiveEffort::Medium, EffortReason::Complex)
+        );
+        assert_eq!(
+            resolve_effort(&EffortSignals::new(
+                ReasoningEffort::Auto,
+                TurnSurface::FullChat,
+                "hi",
+                TrustTaint::TrustedUser,
+                &[],
+                4,
+                false,
+            )),
+            ResolvedEffort::new(EffectiveEffort::Medium, EffortReason::Complex)
+        );
     }
 }

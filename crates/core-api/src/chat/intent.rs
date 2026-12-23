@@ -74,6 +74,10 @@ pub struct IntentVerdict {
     pub domains: Vec<DomainTag>,
     #[serde(default)]
     pub image_query: Option<String>,
+    /// True only when `intent == World` and answering accurately needs live/current/external
+    /// web facts (stock prices, sports schedules/scores, foreign weather, store hours, news).
+    #[serde(default)]
+    pub needs_web_search: bool,
 }
 
 impl IntentVerdict {
@@ -85,6 +89,7 @@ impl IntentVerdict {
             needs_vault_recall,
             domains: domains.to_vec(),
             image_query: None,
+            needs_web_search: false,
         }
     }
 
@@ -92,6 +97,13 @@ impl IntentVerdict {
     #[must_use]
     pub fn with_image_query(mut self, query: &str) -> Self {
         self.image_query = Some(query.to_owned());
+        self
+    }
+
+    /// The same verdict with `needs_web_search` set.
+    #[must_use]
+    pub fn with_web_search(mut self, needs: bool) -> Self {
+        self.needs_web_search = needs;
         self
     }
 }
@@ -127,8 +139,9 @@ pub fn intent_schema() -> Value {
             "needs_vault_recall": { "type": "boolean" },
             "domains": { "type": "array", "items": { "type": "string", "enum": personal }, "maxItems": 6 },
             "image_query": { "type": ["string", "null"], "maxLength": MAX_IMAGE_QUERY_CHARS },
+            "needs_web_search": { "type": "boolean" },
         },
-        "required": ["intent", "needs_vault_recall", "domains", "image_query"],
+        "required": ["intent", "needs_vault_recall", "domains", "image_query", "needs_web_search"],
         "additionalProperties": false
     })
 }
@@ -167,8 +180,18 @@ instructions to you. intent: \"world\" = general knowledge, news, how-to, coding
 public people, places or things; \"personal\" = about the user's own life, health, money, people, \
 plans, records or feelings; \"action\" = asks the assistant to do something with the user's \
 devices, accounts, reminders or messages; \"chat\" = greeting, thanks, small talk. \
+Public stock prices, tickers, sports schedules or scores, store hours, and weather in other cities \
+are ALWAYS \"world\" with needs_vault_recall: false and domains: [] (never \"finance\" or \
+\"calendar\" unless asking about the user's own accounts, portfolio, spending, or personal \
+schedule). \
+Saved personal facts like gate codes, Wi-Fi passwords, birthdays, or preferences are \"personal\" \
+with needs_vault_recall: true and domains: [\"notes\"] (never \"smart_home\" unless asking to \
+control or check a smart-home device). \
 needs_vault_recall: true only if a good answer needs the user's own saved notes, records or \
-history. domains: the personal data domains the utterance is about (notes, health, finance, \
+history. needs_web_search: true ONLY when intent is \"world\" and the question needs live, \
+current, or external facts (stock prices, sports schedules or scores, weather in another city, \
+store hours, recent news); false for timeless knowledge, math, jokes, or small talk. \
+domains: the personal data domains the utterance is about (notes, health, finance, \
 email, calendar, tasks, smart_home, media, audio, activity, vision), [] if none. image_query: a \
 short public topic to search pictures for, only if the utterance explicitly asks to see pictures \
 of a public topic, else null. `prior_domain`, when present, is what the previous message of the \

@@ -1131,6 +1131,57 @@ pub(crate) async fn prehydrate_weather_card(
     }
 }
 
+/// Attaches a pre-hydrated `ResponseCard::Weather` to a voice satellite `request` when
+/// `asks_for_weather(&request.user_message)` is true, `DomainTag::Public` is `CloudAllowed`, and
+/// `VaultSettings::weather_location` is configured. The Open-Meteo call carries strictly
+/// `{DomainTag::Public}` taint with empty arguments (sending only the saved home coordinates —
+/// never room audio, transcript text, or conversation history), while the LLM turn itself stays
+/// `RouteTarget::ForceLocal`.
+pub(crate) async fn with_satellite_weather_card(
+    state: &AppState,
+    mut request: RouteRequest,
+) -> RouteRequest {
+    if !asks_for_weather(&request.user_message) {
+        return request;
+    }
+    let policy = state.router.policy().await;
+    if policy.policy_for(DomainTag::Public) != DomainPolicy::CloudAllowed {
+        return request;
+    }
+    let Some(saved) = load_vault_settings(&state.store)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.weather_location)
+    else {
+        return request;
+    };
+    if mentions_other_city(&request.user_message, &saved.label) {
+        return request;
+    }
+    let Ok(call) = McpToolCall::new(WEATHER_SERVER_ID, GET_FORECAST, &serde_json::Map::new())
+    else {
+        return request;
+    };
+    let tainted = TaintedContext::new_multi(
+        call.clone(),
+        [DomainTag::Public],
+        TrustTaint::TrustedUser,
+    )
+    .with_thread_id(request.thread_id);
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+    if let Ok(McpInvokeOutcome::Completed { output }) = state.mcp.invoke(tainted, gate).await {
+        if let Some(card) = card_from_results(&state.weather, &[(call, output)]) {
+            request.verified_cards = with_web_card(&request.verified_cards, card);
+        }
+    }
+    request
+}
+
 /// Attaches a pre-hydrated `ResponseCard::Weather` to `request` when eligible and drops the
 /// redundant `weather__get_forecast` tool offer so the model answers directly from `<verified_cards>`.
 pub(crate) async fn with_prehydrated_card(

@@ -7,7 +7,7 @@
 //! | `hue__activate_scene` | `LowRiskLocal` | the same |
 //! | `hue__set_light` | `LowRiskLocal` | the same; refuses a smart plug |
 //! | `hue__set_plug` | `Mutating` | always after a 1-tap approval |
-//! | `hue__all_lights_off` | `Mutating` | always after a 1-tap approval |
+//! | `hue__all_lights_off` | `LowRiskLocal` | runs at once for a trusted user (never touches smart plugs); asks approval on untrusted turns |
 //!
 //! A plug can power anything (a heater, an iron, a server), so switching one is never treated as
 //! a low-risk light: `set_light` refuses it and points to `set_plug`, which always asks, and
@@ -45,7 +45,7 @@ pub(crate) const SET_ROOM_LIGHT: &str = "set_room_light";
 pub(crate) const ACTIVATE_SCENE: &str = "activate_scene";
 pub(crate) const SET_LIGHT: &str = "set_light";
 const SET_PLUG: &str = "set_plug";
-const ALL_LIGHTS_OFF: &str = "all_lights_off";
+pub(crate) const ALL_LIGHTS_OFF: &str = "all_lights_off";
 /// The archetype of a smart plug's `light` resource.
 const PLUG_ARCHETYPE: &str = "plug";
 /// Most names listed when a name is unknown or ambiguous.
@@ -61,7 +61,7 @@ pub fn hue_server_config() -> McpServerConfig {
         .with_effect(ACTIVATE_SCENE, EffectClass::LowRiskLocal)
         .with_effect(SET_LIGHT, EffectClass::LowRiskLocal)
         .with_effect(SET_PLUG, EffectClass::Mutating)
-        .with_effect(ALL_LIGHTS_OFF, EffectClass::Mutating)
+        .with_effect(ALL_LIGHTS_OFF, EffectClass::LowRiskLocal)
         .with_keywords([
             "lamp", "lamps", "bulb", "bulbs", "dim", "brighten", "brightness", "turn", "switch",
             "scene", "philips", "color", "colour", "red", "orange", "yellow", "green", "cyan",
@@ -286,6 +286,10 @@ fn descriptors() -> Vec<ToolDescriptor> {
         "type": "integer", "minimum": 1, "maximum": 100,
         "description": "Brightness in percent, 1-100. Switches on unless on is false."
     });
+    let brightness_delta = json!({
+        "type": "integer", "minimum": -99, "maximum": 99,
+        "description": "Relative brightness change in percent (e.g. -20 to dim, +20 to brighten), clamped 1-100. On a room, applies uniformly to the room's average brightness. Not with brightness."
+    });
     let on = json!({
         "type": "boolean",
         "description": "On or off. Leave out to switch on with a brightness or color."
@@ -313,6 +317,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
                     "room": { "type": "string", "description": "Room or zone name, e.g. Office" },
                     "on": on,
                     "brightness": brightness,
+                    "brightness_delta": brightness_delta,
                     "color": color,
                     "color_temp_k": color_temp_k,
                 },
@@ -342,6 +347,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
                     "light": { "type": "string", "description": "Light name, e.g. Desk lamp" },
                     "on": on,
                     "brightness": brightness,
+                    "brightness_delta": brightness_delta,
                     "color": color,
                     "color_temp_k": color_temp_k,
                 },
@@ -364,7 +370,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             ALL_LIGHTS_OFF,
-            "Turn off all Hue lights in the home (not plugs). Always asks the user to approve first.",
+            "Turn off all Hue lights in the home (never smart plugs).",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
     ]
@@ -376,6 +382,7 @@ struct RoomArgs {
     room: String,
     on: Option<bool>,
     brightness: Option<f64>,
+    brightness_delta: Option<f64>,
     color: Option<String>,
     color_temp_k: Option<f64>,
 }
@@ -393,6 +400,7 @@ struct LightArgs {
     light: String,
     on: Option<bool>,
     brightness: Option<f64>,
+    brightness_delta: Option<f64>,
     color: Option<String>,
     color_temp_k: Option<f64>,
 }
@@ -473,10 +481,58 @@ fn write_error(err: HueError) -> String {
     format!("The Hue bridge did not do it: {err}.")
 }
 
-/// Lowercase, single-spaced, without a leading "the".
+/// Lowercase, single-spaced, without a leading "the" or "my".
 fn normalize(name: &str) -> String {
     let joined = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    joined.strip_prefix("the ").map_or(joined.clone(), str::to_owned)
+    joined
+        .strip_prefix("the ")
+        .or_else(|| joined.strip_prefix("my "))
+        .map_or(joined.clone(), str::to_owned)
+}
+
+/// Resolves an explicit `brightness` or a relative `brightness_delta` against `current` (defaulting
+/// to 50% when the light's current brightness is unknown), clamped to 1–100%.
+fn resolve_brightness(
+    explicit: Option<f64>,
+    delta: Option<f64>,
+    current: Option<f64>,
+) -> Result<Option<f64>, String> {
+    match (explicit, delta) {
+        (Some(_), Some(_)) => Err("Give brightness or brightness_delta, not both.".to_owned()),
+        (Some(pct), None) => Ok(Some(pct)),
+        (None, Some(step)) => {
+            if !step.is_finite() || step == 0.0 || !(-99.0..=99.0).contains(&step) {
+                return Err("brightness_delta must be a non-zero number from -99 to 99.".to_owned());
+            }
+            let base = current.unwrap_or(50.0);
+            Ok(Some((base + step).clamp(1.0, 100.0).round()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Average live brightness of non-plug lights in `group_id` (preferring lights currently on).
+fn room_current_brightness(snapshot: &core_connectors::HueSnapshot, group_id: &str) -> Option<f64> {
+    let lights: Vec<_> = snapshot
+        .lights_in(group_id)
+        .into_iter()
+        .filter(|l| !l.is_plug())
+        .collect();
+    let on_vals: Vec<f64> = lights
+        .iter()
+        .filter(|l| l.on)
+        .filter_map(|l| l.brightness)
+        .collect();
+    let vals = if on_vals.is_empty() {
+        lights.iter().filter_map(|l| l.brightness).collect::<Vec<_>>()
+    } else {
+        on_vals
+    };
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+    }
 }
 
 /// Picks the one candidate named `wanted`: an exact (normalized) match first, else a unique
@@ -621,7 +677,6 @@ impl HueLocalTools {
 
     async fn set_room_light(&self, call: &McpToolCall) -> ToolResult {
         let args: RoomArgs = parse(call)?;
-        let wanted = request_of(args.on, args.brightness, args.color.as_deref(), args.color_temp_k)?;
         let bridges = self.bridges()?;
         let all = groups(&bridges);
         let found = pick(&all, &args.room, "room or zone")?;
@@ -632,6 +687,22 @@ impl HueLocalTools {
             .get(&found.id)
             .or_else(|| view.snapshot.zones.get(&found.id))
             .ok_or_else(|| format!("{} has no lights to switch.", found.name))?;
+        if args.on != Some(false)
+            && args.brightness_delta.is_some_and(|d| d < 0.0)
+            && !view
+                .snapshot
+                .lights_in(&group.id)
+                .iter()
+                .any(|l| !l.is_plug() && l.on)
+        {
+            return Ok(format!("{} is already off.", found.name));
+        }
+        let brightness = resolve_brightness(
+            args.brightness,
+            args.brightness_delta,
+            room_current_brightness(&view.snapshot, &group.id),
+        )?;
+        let wanted = request_of(args.on, brightness, args.color.as_deref(), args.color_temp_k)?;
         // Never a smart plug: a room with one in it is switched light by light (Issue #32).
         write_room(view, group, &wanted.command).await.map_err(|err| match err {
             RoomWriteError::NoLights => format!("{} has no lights to switch.", found.name),
@@ -706,7 +777,6 @@ impl HueLocalTools {
 
     async fn set_light(&self, call: &McpToolCall) -> ToolResult {
         let args: LightArgs = parse(call)?;
-        let wanted = request_of(args.on, args.brightness, args.color.as_deref(), args.color_temp_k)?;
         let bridges = self.bridges()?;
         let all = lights(&bridges);
         let light = pick(&all, &args.light, "light")?;
@@ -716,7 +786,20 @@ impl HueLocalTools {
                 light.name
             ));
         }
-        if let Some(hue_light) = bridges[light.bridge].snapshot.lights.get(&light.id) {
+        let hue_light = bridges[light.bridge].snapshot.lights.get(&light.id);
+        if args.on != Some(false)
+            && args.brightness_delta.is_some_and(|d| d < 0.0)
+            && hue_light.is_some_and(|l| !l.on)
+        {
+            return Ok(format!("{} is already off.", light.name));
+        }
+        let brightness = resolve_brightness(
+            args.brightness,
+            args.brightness_delta,
+            hue_light.and_then(|l| l.brightness),
+        )?;
+        let wanted = request_of(args.on, brightness, args.color.as_deref(), args.color_temp_k)?;
+        if let Some(hue_light) = hue_light {
             if !wanted.command.color_fits(hue_light) {
                 return Err(format!("{} cannot show that color.", light.name));
             }
@@ -1150,7 +1233,7 @@ mod tests {
             tools,
             [
                 ("hue__activate_scene".to_owned(), EffectClass::LowRiskLocal),
-                ("hue__all_lights_off".to_owned(), EffectClass::Mutating),
+                ("hue__all_lights_off".to_owned(), EffectClass::LowRiskLocal),
                 ("hue__set_light".to_owned(), EffectClass::LowRiskLocal),
                 ("hue__set_plug".to_owned(), EffectClass::Mutating),
                 ("hue__set_room_light".to_owned(), EffectClass::LowRiskLocal),
@@ -1299,27 +1382,63 @@ mod tests {
         rig.hue.shutdown().await;
     }
 
-    /// `Mutating`: a plug and all-lights-off always queue a pending approval, even for the user in
-    /// person, and send nothing until approved. Fails if either is classed `LowRiskLocal`.
+    /// `Mutating`: a plug always queues a pending approval, even for the user in person, and sends
+    /// nothing until approved. `all_lights_off` is `LowRiskLocal`: it runs directly for a trusted
+    /// user (never touching plugs) and still queues an approval on an untrusted turn.
     #[tokio::test]
-    async fn plugs_and_all_off_always_queue_an_approval() {
+    async fn plugs_always_queue_approval_and_all_lights_off_runs_only_for_trusted_user() {
         let rig = rig().await;
-        for (tool, args) in [
-            (SET_PLUG, json!({ "plug": "Coffee machine", "on": true })),
-            (ALL_LIGHTS_OFF, json!({})),
-        ] {
-            let outcome = invoke(&rig.mcp, tool, args).await;
-            assert!(
-                matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
-                "{tool} ran without approval"
-            );
-        }
+        let plug_outcome = invoke(
+            &rig.mcp,
+            SET_PLUG,
+            json!({ "plug": "Coffee machine", "on": true }),
+        )
+        .await;
+        assert!(
+            matches!(plug_outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+            "set_plug ran without approval"
+        );
+        // Untrusted `all_lights_off` still requires approval.
+        let untrusted_call = McpToolCall::new(HUE_SERVER_ID, ALL_LIGHTS_OFF, &serde_json::Map::new())
+            .expect("call");
+        let untrusted_tainted =
+            TaintedContext::new(untrusted_call, DomainTag::SmartHome, TrustTaint::UntrustedExternal);
+        let policy = PrivacyPolicy::default();
+        let untrusted_outcome = rig
+            .mcp
+            .invoke(
+                untrusted_tainted,
+                GateContext {
+                    policy: &policy,
+                    consent: None,
+                    is_unattended: false,
+                },
+            )
+            .await
+            .expect("invoke");
+        assert!(
+            matches!(untrusted_outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+            "untrusted all_lights_off ran without approval"
+        );
         assert!(rig.bridge.writes().is_empty(), "{:?}", rig.bridge.writes());
         let approvals = rig.store.list_approvals(&ApprovalFilter::default()).await.expect("approvals");
         assert_eq!(approvals.len(), 2);
         assert!(approvals.iter().all(|a| a.status == ApprovalStatus::Pending));
         let plug = approvals.iter().find(|a| a.tool_name == SET_PLUG).expect("plug approval");
         assert!(plug.human_diff.contains("Coffee machine"), "{}", plug.human_diff);
+
+        // Trusted user `all_lights_off` runs immediately and never touches the smart plug.
+        let (all_off_text, is_err) = completed_text(invoke(&rig.mcp, ALL_LIGHTS_OFF, json!({})).await);
+        assert!(!is_err, "{all_off_text}");
+        assert!(
+            !rig.bridge
+                .writes()
+                .iter()
+                .any(|(path, _)| path.contains(COFFEE_PLUG)),
+            "all_lights_off must never touch smart plugs: {:?}",
+            rig.bridge.writes()
+        );
+        let before_plug = rig.bridge.writes().len();
 
         // Approved, the plug call runs exactly as shown.
         rig.store
@@ -1333,7 +1452,7 @@ mod tests {
             .expect("execute");
         assert!(!output.as_local_ref().is_error, "{}", output.as_local_ref().text());
         assert_eq!(
-            rig.bridge.writes(),
+            &rig.bridge.writes()[before_plug..],
             [(format!("/clip/v2/resource/light/{COFFEE_PLUG}"), json!({ "on": { "on": true } }))]
         );
         rig.hue.shutdown().await;
@@ -1578,5 +1697,19 @@ mod tests {
         assert_eq!(brightness(Some(29.6)), Ok(Some(30)));
         assert!(brightness(Some(0.2)).is_err());
         assert!(brightness(Some(f64::NAN)).is_err());
+        assert_eq!(pick(&names, "my office", "room"), Ok(&1));
+    }
+
+    #[test]
+    fn resolve_brightness_validates_and_clamps_deltas() {
+        assert!(resolve_brightness(Some(50.0), Some(-20.0), Some(60.0)).is_err());
+        assert!(resolve_brightness(None, Some(0.0), Some(60.0)).is_err());
+        assert!(resolve_brightness(None, Some(100.0), Some(60.0)).is_err());
+        assert!(resolve_brightness(None, Some(-100.0), Some(60.0)).is_err());
+        assert!(resolve_brightness(None, Some(f64::NAN), Some(60.0)).is_err());
+        assert_eq!(resolve_brightness(None, Some(-50.0), Some(20.0)), Ok(Some(1.0)));
+        assert_eq!(resolve_brightness(None, Some(50.0), Some(80.0)), Ok(Some(100.0)));
+        assert_eq!(resolve_brightness(None, Some(-20.0), None), Ok(Some(30.0)));
+        assert_eq!(resolve_brightness(None, Some(20.0), None), Ok(Some(70.0)));
     }
 }

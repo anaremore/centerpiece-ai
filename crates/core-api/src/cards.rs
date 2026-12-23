@@ -560,43 +560,65 @@ pub async fn hydrate_cards(
         return Ok(Vec::new());
     }
     let now = Utc::now();
-    let mut cards = Vec::new();
-    for domain in wanted {
-        if domain == DomainTag::SmartHome {
-            if let Some(hue) = sources.hue {
-                let mut card = smart_home_card(&hue.bridges());
-                card.enforce_bounds();
-                cards.push(card);
+    // Hoist store-wide sync cursors and Google OAuth summaries once per turn instead of once per
+    // card, and only when at least one store-backed card domain is requested.
+    let needs_sync_snapshot = wanted.iter().any(|d| {
+        !matches!(
+            d,
+            DomainTag::SmartHome | DomainTag::Media | DomainTag::Vision
+        )
+    });
+    let sync_snapshot = if needs_sync_snapshot {
+        Some(load_sync_snapshot(sources).await?)
+    } else {
+        None
+    };
+
+    let futs = wanted.into_iter().map(|domain| {
+        let snap = sync_snapshot.as_ref();
+        async move {
+            if domain == DomainTag::SmartHome {
+                return Ok(sources.hue.map(|hue| {
+                    let mut card = smart_home_card(&hue.bridges());
+                    card.enforce_bounds();
+                    card
+                }));
             }
-            continue;
-        }
-        if domain == DomainTag::Media {
-            if let Some(spotify) = sources.spotify {
-                let mut card = media_card(sources, spotify).await?;
-                card.enforce_bounds();
-                cards.push(card);
+            if domain == DomainTag::Media {
+                return match sources.spotify {
+                    Some(spotify) => {
+                        let mut card = media_card(sources, spotify).await?;
+                        card.enforce_bounds();
+                        Ok(Some(card))
+                    }
+                    None => Ok(None),
+                };
             }
-            continue;
-        }
-        if domain == DomainTag::Vision {
-            if let Some(mut card) = vault_photos_card(sources, message).await? {
-                card.enforce_bounds();
-                cards.push(card);
+            if domain == DomainTag::Vision {
+                return match vault_photos_card(sources, message).await? {
+                    Some(mut card) => {
+                        card.enforce_bounds();
+                        Ok(Some(card))
+                    }
+                    None => Ok(None),
+                };
             }
-            continue;
+            let (card, trust) = build_card(sources.store, domain, message, now).await?;
+            let facts = snap
+                .ok_or_else(|| ApiError::internal("missing sync snapshot for store-backed card"))?
+                .facts_for(sources, domain);
+            let mut card = HydratedCard {
+                domain,
+                trust,
+                sync: resolve_sync_state(&facts, !card.is_empty()),
+                card,
+            };
+            card.enforce_bounds();
+            Ok::<Option<HydratedCard>, ApiError>(Some(card))
         }
-        let (card, trust) = build_card(sources.store, domain, message, now).await?;
-        let facts = sync_facts(sources, domain).await?;
-        let mut card = HydratedCard {
-            domain,
-            trust,
-            sync: resolve_sync_state(&facts, !card.is_empty()),
-            card,
-        };
-        card.enforce_bounds();
-        cards.push(card);
-    }
-    Ok(cards)
+    });
+    let hydrated: Vec<Option<HydratedCard>> = futures_util::future::try_join_all(futs).await?;
+    Ok(hydrated.into_iter().flatten().collect())
 }
 
 /// The card of `domain` and the least trust of what it shows.
@@ -622,45 +644,67 @@ pub async fn build_card(
     })
 }
 
-async fn sync_facts(sources: CardSources<'_>, domain: DomainTag) -> Result<SyncFacts, ApiError> {
-    let running = sources.connectors.sources_for(domain);
-    let synced = sources
-        .store
-        .list_sync_cursor_statuses()
-        .await?
+struct SyncSnapshot {
+    cursors: Vec<(String, DateTime<Utc>)>,
+    google_reauth: Vec<(String, Vec<DomainTag>)>,
+}
+
+impl SyncSnapshot {
+    fn facts_for(&self, sources: CardSources<'_>, domain: DomainTag) -> SyncFacts {
+        let running = sources.connectors.sources_for(domain);
+        let synced = self
+            .cursors
+            .iter()
+            .filter(|(slug, _)| running.contains(slug))
+            .cloned()
+            .collect();
+        let reauth = self
+            .google_reauth
+            .iter()
+            .find(|(_, domains)| domains.contains(&domain))
+            .map(|(slug, _)| slug.clone());
+        let configured = sources.connectors.is_base_domain(domain);
+        SyncFacts {
+            running,
+            synced,
+            reauth,
+            configured,
+        }
+    }
+}
+
+async fn load_sync_snapshot(sources: CardSources<'_>) -> Result<SyncSnapshot, ApiError> {
+    let (cursors_res, keys_res) = tokio::join!(
+        sources.store.list_sync_cursor_statuses(),
+        sources.store.list_secret_keys(),
+    );
+    let cursors = cursors_res?
         .into_iter()
-        .filter(|status| running.contains(&status.source_slug))
-        .map(|status| (status.source_slug, status.last_synced_at))
+        .map(|s| (s.source_slug, s.last_synced_at))
         .collect();
-    let mut reauth = None;
-    let accounts: BTreeSet<String> = sources
-        .store
-        .list_secret_keys()
-        .await?
+    let accounts: BTreeSet<String> = keys_res?
         .iter()
         .filter_map(|key| match google_of_vault_key(key) {
             Some((slug, GoogleVaultPart::Tokens)) => Some(slug.to_owned()),
             _ => None,
         })
         .collect();
+    let mut google_reauth = Vec::new();
     for slug in accounts {
         let Ok(Some(summary)) = sources.google.provider.summary(&slug).await else {
             continue;
         };
-        let covers = GoogleService::granted(&summary.scopes)
-            .iter()
-            .any(|service| service.domain() == domain);
-        if covers && summary.status == GoogleTokenStatus::ReauthRequired {
-            reauth = Some(slug);
-            break;
+        if summary.status == GoogleTokenStatus::ReauthRequired {
+            let domains = GoogleService::granted(&summary.scopes)
+                .into_iter()
+                .map(GoogleService::domain)
+                .collect();
+            google_reauth.push((slug, domains));
         }
     }
-    let configured = sources.connectors.is_base_domain(domain);
-    Ok(SyncFacts {
-        running,
-        synced,
-        reauth,
-        configured,
+    Ok(SyncSnapshot {
+        cursors,
+        google_reauth,
     })
 }
 
@@ -1877,27 +1921,28 @@ async fn health_card(
     let mut stored = store.list_health_metric_types().await?;
     stored.truncate(MAX_HEALTH_TYPES_SCANNED);
     let focused = focused_metric_types(message, &stored);
-    // The newest reading of every stored type: one indexed query each, so a flood of one type
-    // (phone step samples) can never hide the others.
-    let mut latest = Vec::new();
-    for metric_type in &stored {
+    // The newest reading of every stored type: one indexed query each, run concurrently so a
+    // vault with dozens of metric types does not serialize up to 64 awaits.
+    let metric_futs = stored.iter().map(|metric_type| async move {
         let filter = HealthMetricFilter {
             metric_type: Some(metric_type.clone()),
             domain: Some(DomainTag::Health),
             limit: Some(1),
             ..HealthMetricFilter::default()
         };
-        if let Some(reading) = store
+        let reading = store
             .query_health_metrics(&filter)
             .await?
             .into_iter()
             .next()
-        {
-            if reading.domain == DomainTag::Health {
-                latest.push(reading);
-            }
-        }
-    }
+            .filter(|r| r.domain == DomainTag::Health);
+        Ok::<Option<_>, ApiError>(reading)
+    });
+    let mut latest: Vec<_> = futures_util::future::try_join_all(metric_futs)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     // What was asked about first, in that order; then the rest, newest first, without the
     // nutrition details nobody asked for (they would crowd out sleep and steps).
     let rank = |metric_type: &str| focused.iter().position(|f| f == metric_type);

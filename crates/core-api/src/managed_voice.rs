@@ -116,6 +116,7 @@ pub(crate) fn adopt_managed_url(state: &AppState, url: Option<&str>) {
                 state.set_tts_service(Some(TtsService::new(engine)));
                 voice.tts = Some(endpoint());
                 info!(endpoint = %url, "spoken replies use the managed local text-to-speech");
+                state.satellites.prewarm_pcm_if_ready(state);
             }
             Err(err) => warn!(%err, "the managed text-to-speech is not usable"),
         }

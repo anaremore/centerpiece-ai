@@ -12,7 +12,7 @@ use uuid::Uuid;
 use core_types::EffectiveEffort;
 
 use super::SubscriptionCliProvider;
-use crate::effort::claude_model_takes_effort;
+use crate::effort::claude_effort_level;
 use crate::error::{RouterError, RouterResult};
 
 /// Replaces the CLIs' own coding-agent system prompts where they allow it. Constant on purpose:
@@ -329,7 +329,8 @@ fn npm_entry_point(package_dir: &Path, bin_name: &str) -> Option<PathBuf> {
 
 /// The reasoning-effort flags for a turn (Issue #12e), from a fixed set of values only.
 ///
-/// - Claude: `--effort low|medium|high`, `off` clamped to `low`, never for a Haiku model.
+/// - Claude: `--effort low|medium|high`, never for Haiku, and `off`/`low` omitted for Opus or
+///   account-default (`None`) models (measured empty-reply bug on Opus `--effort low`).
 /// - Codex: `-c model_reasoning_effort="low|medium|high"`, `off` clamped to `low`.
 /// - Gemini: nothing; its CLI has no such control.
 pub(super) fn effort_arguments(
@@ -342,14 +343,15 @@ pub(super) fn effort_arguments(
     };
     let level = effort.as_level();
     match provider {
-        SubscriptionCliProvider::Claude if claude_model_takes_effort(model) => {
-            vec!["--effort".to_owned(), level.to_owned()]
-        }
+        SubscriptionCliProvider::Claude => match claude_effort_level(model, effort) {
+            Some(claude_level) => vec!["--effort".to_owned(), claude_level.to_owned()],
+            None => Vec::new(),
+        },
         SubscriptionCliProvider::Codex => {
             // A quoted TOML string, which is what `-c` expects.
             vec!["-c".to_owned(), format!("model_reasoning_effort=\"{level}\"")]
         }
-        SubscriptionCliProvider::Claude | SubscriptionCliProvider::Gemini => Vec::new(),
+        SubscriptionCliProvider::Gemini => Vec::new(),
     }
 }
 
@@ -721,8 +723,16 @@ mod tests {
                         .map(str::to_owned);
                     match provider {
                         SubscriptionCliProvider::Claude => {
-                            let haiku = model.is_some_and(|m| m.contains("haiku"));
-                            let want = if haiku { None } else { level.map(str::to_owned) };
+                            let want = match (model, effort) {
+                                (Some(m), _) if m.contains("haiku") => None,
+                                (None, Some(EffectiveEffort::Off | EffectiveEffort::Low)) => None,
+                                (Some(m), Some(EffectiveEffort::Off | EffectiveEffort::Low))
+                                    if m.contains("opus") =>
+                                {
+                                    None
+                                }
+                                _ => level.map(str::to_owned),
+                            };
                             assert_eq!(claude_effort, want, "{model:?} {effort:?}");
                             assert!(codex_effort.is_none());
                             assert!(has_pair(&args, "--tools", ""));

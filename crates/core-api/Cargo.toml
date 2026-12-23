@@ -82,6 +82,7 @@ default = []
 test-support = ["dep:tempfile"]
 
 [dev-dependencies]
+chrono-tz.workspace = true
 # The integration tests use `test_support` (Issue #73).
 core-api = { path = ".", features = ["test-support"] }
 # The in-process mock ESPHome device and loopback dial path for the satellite tests (Issue #92).

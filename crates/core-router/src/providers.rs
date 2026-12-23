@@ -21,7 +21,8 @@ use crate::config::{
 };
 use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
 use crate::effort::{
-    claude_model_takes_effort, local_reasoning_effort, ollama_think, openai_cloud_reasoning_effort,
+    claude_effort_level, claude_model_takes_effort, local_reasoning_effort, ollama_think,
+    openai_cloud_reasoning_effort,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::ledger::{parse_rate_limit_headers, RateLimitBook};
@@ -1001,7 +1002,7 @@ fn openai_tools(request: &PreparedRequest) -> Value {
 }
 
 pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
-    let messages: Vec<Value> = request
+    let mut messages: Vec<Value> = request
         .messages
         .iter()
         .filter(|m| m.role != ChatRole::System)
@@ -1016,6 +1017,25 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
             })
         })
         .collect();
+
+    // Multi-turn Zone 2 prompt-cache breakpoint: when a thread has prior turns (`len >= 3`),
+    // mark the last Zone 2 history message with `cache_control: { "type": "ephemeral" }` so
+    // Anthropic reuses the entire Zone 1 + Zone 2 conversation prefix across turns.
+    if messages.len() >= 3 {
+        let penult_idx = messages.len() - 2;
+        if let Some(text) = messages[penult_idx]
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+        {
+            messages[penult_idx]["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": { "type": "ephemeral" },
+            }]);
+        }
+    }
 
     let mut map = serde_json::Map::new();
     map.insert("model".to_owned(), Value::String(request.model.clone()));
@@ -1066,9 +1086,11 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
             }),
         );
     }
-    let effort = request.effort.filter(|_| anthropic_effort_applies(request));
-    if let Some(effort) = effort {
-        output_config.insert("effort".to_owned(), Value::from(effort.as_level()));
+    let claude_level = request
+        .effort
+        .and_then(|eff| claude_effort_level(Some(&request.model), eff));
+    if let (Some(effort), Some(level)) = (request.effort, claude_level) {
+        output_config.insert("effort".to_owned(), Value::from(level));
         if matches!(effort, EffectiveEffort::Medium | EffectiveEffort::High) {
             map.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
         }
@@ -1077,17 +1099,21 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
         map.insert("output_config".to_owned(), Value::Object(output_config));
     }
 
-    // Models that take an effort think, and thinking refuses sampling parameters.
-    if let Some(temp) = request.temperature.filter(|_| effort.is_none()) {
+    // Models that support effort/thinking refuse sampling parameters even when effort is omitted.
+    let drop_temp = request.effort.is_some() && claude_model_takes_effort(Some(&request.model));
+    if let Some(temp) = request.temperature.filter(|_| !drop_temp) {
         map.insert("temperature".to_owned(), json!(temp));
     }
 
     Value::Object(map)
 }
 
-/// Whether the Anthropic request carries an effort: one was resolved and the model is not Haiku.
+/// Whether the Anthropic request carries an effort (false for Haiku, and for Opus at Off/Low).
 fn anthropic_effort_applies(request: &PreparedRequest) -> bool {
-    request.effort.is_some() && claude_model_takes_effort(Some(&request.model))
+    request
+        .effort
+        .and_then(|eff| claude_effort_level(Some(&request.model), eff))
+        .is_some()
 }
 
 fn parse_openai_sse_stream(
@@ -1625,6 +1651,36 @@ mod tests {
         );
         let empty = build_anthropic_request_body(&bare_request("claude-sonnet-5-5"));
         assert_eq!(empty["system"], json!(""));
+    }
+
+    #[test]
+    fn anthropic_zone2_history_breakpoint_is_cached_on_multi_turn() {
+        let mut request = bare_request("claude-sonnet-5-5");
+        request.messages = vec![
+            crate::PromptMessage {
+                role: ChatRole::User,
+                content: "first question".to_owned(),
+            },
+            crate::PromptMessage {
+                role: ChatRole::Assistant,
+                content: "first answer".to_owned(),
+            },
+            crate::PromptMessage {
+                role: ChatRole::User,
+                content: "follow-up".to_owned(),
+            },
+        ];
+        let body = build_anthropic_request_body(&request);
+        assert_eq!(body["messages"][0]["content"], json!("first question"));
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{
+                "type": "text",
+                "text": "first answer",
+                "cache_control": { "type": "ephemeral" },
+            }])
+        );
+        assert_eq!(body["messages"][2]["content"], json!("follow-up"));
     }
 
     #[test]

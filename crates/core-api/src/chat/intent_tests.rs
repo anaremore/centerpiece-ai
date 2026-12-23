@@ -92,7 +92,13 @@ fn the_schema_is_closed_and_never_offers_public() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["required"],
-        json!(["intent", "needs_vault_recall", "domains", "image_query"])
+        json!([
+            "intent",
+            "needs_vault_recall",
+            "domains",
+            "image_query",
+            "needs_web_search"
+        ])
     );
     let domains = schema["properties"]["domains"]["items"]["enum"]
         .as_array()
