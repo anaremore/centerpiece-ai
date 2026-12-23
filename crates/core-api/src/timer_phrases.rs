@@ -25,7 +25,7 @@ pub(crate) fn without_please(low: &str) -> &str {
 pub(crate) fn parse_set_command(low: &str) -> Option<(Option<String>, Duration)> {
     let words: Vec<&str> = low
         .split_whitespace()
-        .map(|word| word.trim_matches(',').trim_end_matches('.'))
+        .map(|word| word.trim_matches(',').trim_end_matches(['.', ':']))
         .filter(|word| !word.is_empty())
         .collect();
     let words = match words.as_slice() {
@@ -77,12 +77,22 @@ impl Found {
 /// `"a 5 minute"`, `"a pasta"`, `"a 5 minute pasta"`, `"an hour and a half"`: what stands before
 /// the word "timer". `more` says whether anything stands after it.
 fn before_timer(words: &[&str], more: bool, found: &mut Found) -> Option<()> {
-    // "A second timer" is one more timer.
-    if words.is_empty() || words == ["a", "second"] {
+    let bare = without_articles(words);
+    if bare.is_empty() {
         return Some(());
     }
-    let articles = words.len() - without_articles(words).len();
-    for start in 0..=articles {
+    // "A second timer" is one more timer, never one of a second.
+    if let ["second", rest @ ..] = bare {
+        if rest.is_empty() || read_duration(without_articles(rest)).is_some() {
+            return before_timer(rest, more, found);
+        }
+        if (1..rest.len()).any(|i| read_duration(&rest[i..]).is_some()) {
+            return None;
+        }
+        found.set_name(bare);
+        return more.then_some(());
+    }
+    for start in 0..=words.len() - bare.len() {
         let words = &words[start..];
         let Some(read) = read_duration(words) else {
             continue;
@@ -94,10 +104,10 @@ fn before_timer(words: &[&str], more: bool, found: &mut Found) -> Option<()> {
         if read.abbreviated {
             break;
         }
-        if looks_like_time(&read.rest) {
+        let rest: Vec<&str> = read.rest.iter().map(String::as_str).collect();
+        if !is_name(&rest, false) {
             return None;
         }
-        let rest: Vec<&str> = read.rest.iter().map(String::as_str).collect();
         found.set_name(&rest);
         return found.set_secs(read.secs);
     }
@@ -110,29 +120,29 @@ fn before_timer(words: &[&str], more: bool, found: &mut Found) -> Option<()> {
     more.then_some(())
 }
 
-/// `"for 5 minutes"`, `"to 5 minutes"`, `"for pasta for 5 minutes"`, or nothing.
+/// `"for 5 minutes"`, `"to 5 minutes"`, `"for pasta for 5 minutes"`, `"right now"`, or nothing.
 fn after_timer(words: &[&str], found: &mut Found) -> Option<()> {
+    if found.secs.is_some() && is_harmless_tail(words) {
+        return Some(());
+    }
+    let fillers = words
+        .iter()
+        .take_while(|word| matches!(**word, "please" | "right" | "now" | "here"))
+        .count();
+    let words = &words[fillers..];
     let time = without_lead_in(words);
     if let Some(read) = read_duration(time) {
-        let next = read.rest.first().map_or("", String::as_str);
-        let harmless = matches!(
-            next,
-            "" | "for" | "from" | "on" | "in" | "now" | "right" | "starting" | "thanks" | "thank"
-        );
-        return (harmless && !contains_duration(&read.rest))
-            .then(|| found.set_secs(read.secs))
-            .flatten();
+        let rest: Vec<&str> = read.rest.iter().map(String::as_str).collect();
+        return is_harmless_tail(&rest).then(|| found.set_secs(read.secs)).flatten();
     }
-    if let Some((name, secs)) = name_then_duration(time, &["for"]) {
-        if found.name.is_none() {
+    if let ["for", about @ ..] = words {
+        let (name, secs) = name_then_duration(about, &["for"])?;
+        if found.name.is_none() && !matches!(name, ["me" | "us" | "myself"]) {
             found.set_name(name);
         }
         return found.set_secs(secs);
     }
-    // "A 5 minute timer for the pasta" has its time already.
-    let has_time = found.secs.is_some();
-    let about = words.is_empty() || (words[0] == "for" && has_time && !looks_like_time(time));
-    about.then_some(())
+    words.is_empty().then_some(())
 }
 
 /// `"pasta"`, or `"pasta for 10 minutes"` when the time has not been said yet.
@@ -141,7 +151,7 @@ fn after_called(words: &[&str], found: &mut Found) -> Option<()> {
         found.set_name(name);
         return found.set_secs(secs);
     }
-    if read_duration(without_lead_in(words)).is_some() {
+    if contains_duration(words) {
         return None;
     }
     found.set_name(words);
@@ -158,12 +168,87 @@ fn name_then_duration<'a>(words: &'a [&'a str], joints: &[&str]) -> Option<(&'a 
             return None;
         }
         let read = read_duration(if joined { without_lead_in(rest) } else { rest })?;
-        let last = *name.last()?;
-        // "Twenty five minutes" is not five minutes for "twenty", nor "5 or 10 minutes" ten.
-        let unclear = !read.rest.is_empty()
-            || looks_like_time(name)
-            || (!joined && (is_number_word(last) || matches!(last, "or" | "to" | "of" | "and")));
-        (!unclear).then_some((name, read.secs))
+        let tail: Vec<&str> = read.rest.iter().map(String::as_str).collect();
+        let clear = is_name(name, joined && rest[0] == "for")
+            && (tail.is_empty() || (!joints.is_empty() && is_harmless_tail(&tail)));
+        clear.then_some((name, read.secs))
+    })
+}
+
+/// Whether words next to a duration are a name, and not more of that duration: `"pasta"`, but not
+/// `"30"`, `"and 30"`, `"5 or"`, `"pasta for 5"` or `"1/2"`. A name may start or end with a number
+/// (`"batch 2"`) only if `apart`, that is if "for" stands between it and the duration.
+fn is_name(words: &[&str], apart: bool) -> bool {
+    let connects = |word: &str| {
+        matches!(
+            word,
+            "for" | "to" | "of" | "or" | "and" | "in" | "at" | "about" | "by" | "than" | "not"
+                | "no"
+        )
+    };
+    let clear_number = |(i, word): (usize, &&str)| {
+        let alone = words.len() == 1;
+        let edge = i == 0 || i + 1 == words.len();
+        !is_number_like(word) || (!alone && (apart || !edge) && (i == 0 || !connects(words[i - 1])))
+    };
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return false;
+    };
+    !connects(first)
+        && !connects(last)
+        && !looks_like_time(words)
+        && !names_a_moment(words)
+        && words.iter().enumerate().all(clear_number)
+}
+
+/// Whether what follows a duration leaves it as it is: `"for two eggs"`, `"from now"`, `"thanks"`.
+fn is_harmless_tail(words: &[&str]) -> bool {
+    let harmless = match words {
+        [] => true,
+        ["from" | "starting", rest @ ..] => matches!(rest, ["now", ..]),
+        // Not "on the 3rd".
+        ["on" | "in", rest @ ..] => !rest.iter().any(|w| w.starts_with(|c: char| c.is_ascii_digit())),
+        ["to", rest @ ..] => {
+            !rest.is_empty() && !looks_like_time(rest) && !rest.iter().any(|w| is_number_like(w))
+        }
+        ["for", rest @ ..] => match rest {
+            [] => false,
+            // "For 10" may be another time, "for 2 eggs" is not.
+            [only] => !is_number_like(only),
+            [first, second, ..] => {
+                !is_number_like(first) || !(is_number_like(second) || is_joint(second))
+            }
+        },
+        [first, ..] => matches!(*first, "now" | "right" | "thanks" | "thank" | "please"),
+    };
+    harmless && !contains_duration(words) && !names_a_moment(words) && !names_a_part(words)
+}
+
+fn is_joint(word: &str) -> bool {
+    matches!(word, "to" | "or" | "of" | "and")
+}
+
+/// Words for a time of day, a day or a repetition, none of which a timer has.
+fn names_a_moment(words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        matches!(
+            *word,
+            "am" | "pm" | "a.m" | "p.m" | "o'clock" | "noon" | "midnight" | "today" | "tonight"
+                | "tomorrow" | "later" | "every" | "each" | "daily" | "monday" | "tuesday"
+                | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+        ) || word.strip_suffix("am").or_else(|| word.strip_suffix("pm")).is_some_and(is_number_like)
+            || (word.contains(':') && is_number_like(word))
+    })
+}
+
+/// "Half", "a couple" and the like, which leave open how long is meant.
+fn names_a_part(words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        matches!(
+            *word,
+            "half" | "halves" | "quarter" | "quarters" | "third" | "thirds" | "hundred"
+                | "thousand" | "point" | "couple" | "few" | "while" | "bit" | "or" | "plus" | "minus"
+        )
     })
 }
 
@@ -194,22 +279,17 @@ fn without_lead_in<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     &words[skipped..]
 }
 
-/// Whether a name holds words that belong to a time ("half of", "5 or").
-fn looks_like_time<T: AsRef<str>>(words: &[T]) -> bool {
-    words.iter().any(|word| {
-        let word = word.as_ref();
-        unit_seconds(word).is_some_and(|_| word.len() > 1)
-            || matches!(
-                word,
-                "half" | "halves" | "quarter" | "quarters" | "third" | "thirds" | "hundred"
-                    | "thousand" | "point" | "couple" | "few" | "or" | "plus" | "minus" | "every"
-            )
-    })
+/// Whether some words belong to a time ("half of", "5 or", "minutes").
+fn looks_like_time(words: &[&str]) -> bool {
+    names_a_part(words) || words.iter().any(|word| word.len() > 1 && unit_seconds(word).is_some())
 }
 
-fn contains_duration(words: &[String]) -> bool {
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    (0..words.len()).any(|i| read_duration(&words[i..]).is_some())
+/// Whether a duration stands anywhere in some words. One like `"90s"` counts only if it ends them:
+/// else it is part of a name.
+fn contains_duration(words: &[&str]) -> bool {
+    (0..words.len()).any(|i| {
+        read_duration(&words[i..]).is_some_and(|read| !read.abbreviated || read.rest.is_empty())
+    })
 }
 
 /// A duration at the start of some words.
@@ -290,6 +370,15 @@ fn unit_seconds(word: &str) -> Option<f64> {
 
 fn is_number_word(word: &str) -> bool {
     parse_digits(word).is_some() || small_number(word).is_some() || tens(word).is_some()
+}
+
+/// A number however it is written, also ways that are not understood: `"1/2"`, `"1:30"`, `"-5"`.
+fn is_number_like(word: &str) -> bool {
+    is_number_word(word)
+        || (!word.is_empty()
+            && word.chars().all(|c| {
+                c.is_ascii_digit() || ".:/-+~".contains(c) || "\u{bd}\u{bc}\u{be}\u{2013}".contains(c)
+            }))
 }
 
 fn small_number(word: &str) -> Option<u32> {
@@ -434,6 +523,13 @@ mod tests {
             ("5 minutes starting now", 5 * MIN),
         ] {
             assert_eq!(parse(&format!("set a timer for {said}")), Some((None, secs)), "{said}");
+            // And after a name, in every way it can be joined.
+            for joint in ["for", "to", "of"] {
+                let named = parse(&format!("set a timer called pasta {joint} {said}"));
+                assert_eq!(named, Some((Some("pasta".to_owned()), secs)), "{joint} {said}");
+            }
+            let about = parse(&format!("set a timer for pasta for {said}"));
+            assert_eq!(about, Some((Some("pasta".to_owned()), secs)), "about: {said}");
         }
     }
 
@@ -450,6 +546,16 @@ mod tests {
             "5 minutes and a few seconds",
             "5 minutes and a thousand seconds",
             "5 minutes 30",
+            "5 minute thirty",
+            "1 hour and 30",
+            "5 minute to 10",
+            "20 to 30 minutes",
+            "one to two hours",
+            "5-10 minutes",
+            "1/2 of an hour",
+            "1/2 an hour",
+            "\u{bd} an hour",
+            "1/2 of 10 minutes",
             "5 minutes minus 30",
             "5 minutes plus 30",
             "5 minutes every hour",
@@ -479,12 +585,48 @@ mod tests {
             "an h",
             "pasta",
         ] {
-            assert_eq!(parse(&format!("set a timer for {said}")), None, "{said}");
+            for frame in [
+                "set a timer for {}",
+                "set a timer to {}",
+                "set a timer {}",
+                "set a timer called pasta for {}",
+                "set a timer called pasta to {}",
+                "set a timer called pasta of {}",
+                "set a timer called pasta {}",
+                "set a timer for pasta for {}",
+                "set a {} timer",
+                "set a {} pasta timer",
+                "set a pasta {} timer",
+                "set a second {} timer",
+                "set {} timer",
+            ] {
+                let said = frame.replace("{}", said);
+                assert_eq!(parse(&said), None, "{said}");
+            }
         }
         for said in [
             "set a timer every 5 minutes",
             "set a timer",
             "set a pasta timer",
+            "set a second pasta timer",
+            "set a timer for 5 for 10 minutes",
+            "set a timer at 3 pm for 5 minutes",
+            "set a timer at 3:30 for 5 minutes",
+            "set a timer tomorrow for 5 minutes",
+            "set a timer for tomorrow for 5 minutes",
+            "set a timer not for 5 minutes",
+            "set a timer for 5 minutes from 3 pm",
+            "set a timer for 5 minutes on friday",
+            "set a timer for 5 minutes on the 3rd",
+            "set a timer for 5 minutes starting at 3",
+            "set a 5 minute timer in a while",
+            "set a ten no twenty minute timer",
+            "set a timer for 5 minutes for every hour",
+            "set a 5 minute timer for 3 pm",
+            "set a 5 minute timer for 3pm",
+            "set a 5 minute timer for 10 to 20 minutes",
+            "set a 5 minute timer for 10",
+            "set a 5 minute timer called pasta for 1/2 an hour",
             "set a second timer",
             "set a 5 minute timer for 10 minutes",
             "set a 5 minute pasta timer for 10 minutes",
@@ -504,6 +646,12 @@ mod tests {
     fn names_are_kept_as_they_were_said() {
         for (said, name, secs) in [
             ("set a pasta timer for 8 minutes", "pasta", 8 * MIN),
+            ("set a second pasta timer for 5 minutes", "second pasta", 5 * MIN),
+            ("set a timer called batch 2 for 10 minutes", "batch 2", 10 * MIN),
+            ("set a timer called 3 cheese pizza for 10 minutes", "3 cheese pizza", 10 * MIN),
+            ("set a 20 minute timer called 90s workout", "90s workout", 20 * MIN),
+            ("set a timer called pasta for 5 minutes, thanks", "pasta", 5 * MIN),
+            ("set a timer called pasta for 5 minutes from now", "pasta", 5 * MIN),
             ("set me a pasta timer for 8 minutes", "pasta", 8 * MIN),
             ("start me a pasta timer for 8 minutes", "pasta", 8 * MIN),
             ("set a 5 minute pasta timer", "pasta", 5 * MIN),
@@ -537,7 +685,20 @@ mod tests {
             ("start a 1 hour and 30 minute timer", 90 * MIN),
             ("set another 5 minute timer", 5 * MIN),
             ("set a second timer for 5 minutes", 5 * MIN),
+            ("set a second 5 minute timer", 5 * MIN),
+            ("set a second half hour timer", 30 * MIN),
+            ("set a timer, please, for 5 minutes", 5 * MIN),
+            ("set a timer for me for 5 minutes", 5 * MIN),
+            ("set a timer right now for 5 minutes", 5 * MIN),
+            ("set a 5 minute timer, thanks", 5 * MIN),
+            ("set a 5 minute timer right now", 5 * MIN),
+            ("set a 5 minute timer starting now", 5 * MIN),
+            ("set a 5 minute timer from now", 5 * MIN),
+            ("set a timer: 5 minutes", 5 * MIN),
+            ("set a timer for 5 minutes to check the oven", 5 * MIN),
+            ("set a timer for 5 minutes for 2 eggs", 5 * MIN),
             ("set a 5 minute timer for the pasta", 5 * MIN),
+            ("set a 5 minute timer in the kitchen", 5 * MIN),
             ("set the timer to 5 minutes", 5 * MIN),
             ("set a timer of 5 minutes", 5 * MIN),
             ("set a timer to go off in 5 minutes", 5 * MIN),
