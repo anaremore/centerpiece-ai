@@ -1,20 +1,15 @@
 //! End-to-end CLI tests for `<daemon> doctor [--json]` (Issue #106, ADR-070).
 
-use std::{env, fs, path::PathBuf};
+use std::fs;
 
 use axum::{routing::get, Json, Router};
 use base64ct::Encoding as _;
 use core_api::{DoctorReport, DoctorStatus};
 use core_store::{SqliteStore, StoreKey};
-use core_types::{APP_NAME, DAEMON_NAME, SLUG};
+use core_types::{APP_NAME, SLUG};
 use tokio::{net::TcpListener, process::Command};
 
-fn binary() -> PathBuf {
-    let test = env::current_exe().expect("test executable");
-    let dir = test.parent().and_then(|deps| deps.parent());
-    dir.expect("target directory")
-        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
-}
+use super::binary;
 
 #[tokio::test]
 async fn cli_doctor_json_and_human_exit_codes_and_zero_pii() {

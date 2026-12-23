@@ -12,9 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use core_types::{env_var_name, DAEMON_NAME};
+use core_types::env_var_name;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+
+use super::binary;
 
 const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 const NOTES_TOKEN: &str = "notes-token-0123456789-0123456789-01234567";
@@ -27,14 +29,6 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// See `serve.rs`.
-fn binary() -> PathBuf {
-    let test = env::current_exe().expect("test executable");
-    let dir = test.parent().and_then(|deps| deps.parent());
-    dir.expect("target directory")
-        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
 }
 
 /// The stand-in that the router's own tests use. It only needs `std`. Compiled once per source

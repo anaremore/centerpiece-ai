@@ -353,6 +353,9 @@ struct LanListener {
     /// Tests watch how many connections are open.
     #[cfg(test)]
     slots: Arc<Semaphore>,
+    /// Tests wait here until the addresses are bound.
+    #[cfg(test)]
+    bound: watch::Receiver<usize>,
 }
 
 struct Shared {
@@ -366,6 +369,8 @@ struct Shared {
     /// One permit per open connection; all of them back means every session has ended.
     slots: Arc<Semaphore>,
     stop: watch::Receiver<bool>,
+    #[cfg(test)]
+    bound: watch::Sender<usize>,
 }
 
 impl LanListener {
@@ -387,6 +392,8 @@ impl LanListener {
         };
         let (stop, stopped) = watch::channel(false);
         let slots = Arc::new(Semaphore::new(MAX_LAN_CONNECTIONS));
+        #[cfg(test)]
+        let (bound_tx, bound) = watch::channel(0);
         let shared = Arc::new(Shared {
             devices,
             api,
@@ -397,6 +404,8 @@ impl LanListener {
             guard,
             slots: Arc::clone(&slots),
             stop: stopped.clone(),
+            #[cfg(test)]
+            bound: bound_tx,
         });
         let manager = tokio::spawn(manage(shared, stopped));
         Ok(Self {
@@ -405,6 +414,8 @@ impl LanListener {
             info,
             #[cfg(test)]
             slots,
+            #[cfg(test)]
+            bound,
         })
     }
 
@@ -456,6 +467,8 @@ async fn manage(shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) {
                 Err(error) => debug!(kind = ?error.kind(), "cannot listen on a LAN address"),
             }
         }
+        #[cfg(test)]
+        shared.bound.send_replace(accepting.len());
         if shared.guard.beacon {
             let bound: BTreeSet<IpAddr> = accepting.keys().copied().collect();
             if beacon.as_ref().map(|beacon| &beacon.addresses) != Some(&bound) {
@@ -848,9 +861,14 @@ mod tests {
                 .expect("probe");
             probe.local_addr().expect("addr").port()
         };
-        let listener =
+        let mut listener =
             LanListener::spawn(Arc::clone(&devices), api, &identity, port, test_guard(peer))
                 .expect("listener");
+        // It binds in its own task: a connection made before that is refused.
+        timeout(Duration::from_secs(10), listener.bound.wait_for(|bound| *bound == 1))
+            .await
+            .expect("bound in time")
+            .expect("listener runs");
         Fixture {
             devices,
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),

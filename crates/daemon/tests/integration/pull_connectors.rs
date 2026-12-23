@@ -2,7 +2,7 @@
 //! polling, `sync_cursors` persistence, fast `<5s` shutdown under a slow upstream, and log hygiene.
 
 use std::{
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -17,10 +17,12 @@ use axum::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use core_store::{RawCaptureFilter, RawCaptureStore, SqliteStore, StoreKey};
-use core_types::{env_var_name, DAEMON_NAME};
+use core_types::env_var_name;
 use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::net::TcpListener;
+
+use super::binary;
 
 const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 const CAP_TOKEN: &str = "CAPABILITY_SECRET_TOKEN_XYZ_987654";
@@ -36,13 +38,6 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn binary() -> PathBuf {
-    let test = env::current_exe().expect("test executable");
-    let dir = test.parent().and_then(|deps| deps.parent());
-    dir.expect("target directory")
-        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
 }
 
 #[test]

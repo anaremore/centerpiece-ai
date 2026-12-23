@@ -2,8 +2,6 @@
 //! (`core_connectors::pdf_sandbox`) with its production limits unless a test says otherwise.
 
 use std::{
-    env,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,18 +13,12 @@ use core_connectors::{
         WorkerEnd, WorkerRun, PDF_WORKER_MEMORY_LIMIT_BYTES,
     },
 };
-use core_types::{PdfRejection, DAEMON_NAME};
+use core_types::PdfRejection;
 use zeroize::Zeroizing;
 
-const MIB: usize = 1024 * 1024;
+use super::binary;
 
-/// Cargo puts the package's binaries one level above its test executables.
-fn binary() -> PathBuf {
-    let test = env::current_exe().expect("test executable");
-    let dir = test.parent().and_then(|deps| deps.parent());
-    dir.expect("target directory")
-        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
-}
+const MIB: usize = 1024 * 1024;
 
 fn sandbox() -> PdfSandbox {
     PdfSandbox::worker(binary())

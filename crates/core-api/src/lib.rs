@@ -1917,7 +1917,15 @@ END:VCALENDAR
     #[tokio::test]
     async fn an_abandoned_pull_request_does_not_wedge_the_slot() {
         use futures_util::FutureExt;
-        let state = state().await;
+        // Never the real Ollama of the machine running the tests, which would download the model.
+        let options = SetupOptions {
+            targets: DiscoveryTargets {
+                ollama_url: "http://127.0.0.1:9".to_owned(),
+                ..DiscoveryTargets::default()
+            },
+            ..SetupOptions::default()
+        };
+        let state = state().await.with_setup(options);
         let local = app(state.clone());
         let request = Request::builder()
             .method(Method::POST)
@@ -1932,14 +1940,24 @@ END:VCALENDAR
             .expect("request");
         // Polled once, then dropped, like a browser tab closed mid-request.
         let _ = local.oneshot(request).now_or_never();
-        let slot = state
-            .setup
-            .pull
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|status| status.state);
-        assert_ne!(slot, Some("running"));
+        // On a fast machine that one poll may get as far as starting the download, which then ends
+        // by itself (nothing listens). Only a slot that stays taken is wedged.
+        let running = || {
+            let slot = state
+                .setup
+                .pull
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().is_some_and(|status| status.state == "running")
+        };
+        let released = async {
+            while running() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), released)
+            .await
+            .expect("the slot is free again");
     }
 
     /// Issue #12d, narrowed by Issue #65: a paired device can never add to the profile (approve a

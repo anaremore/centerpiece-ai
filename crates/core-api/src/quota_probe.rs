@@ -463,7 +463,11 @@ mod tests {
         let out = shell(script).fetch().await.expect("environment");
         let out = String::from_utf8_lossy(&out);
         assert!(!out.contains("CARGO_MANIFEST_DIR"), "{out}");
-        assert!(!out.contains(&dir), "{out}");
+        // `sh` itself exports the working directory as `PWD`; nothing else may name it.
+        let named = out
+            .lines()
+            .any(|line| !line.starts_with("PWD=") && line.contains(&dir));
+        assert!(!named, "{out}");
     }
 
     /// Review Blocker 2: cancelling a `quotas()` future mid-probe must still stamp the 60s cache
