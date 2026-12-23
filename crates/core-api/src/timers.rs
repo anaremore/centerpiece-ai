@@ -261,12 +261,7 @@ pub fn parse_timer_command(raw: &str) -> Option<TimerCommand> {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    let low = low
-        .strip_prefix("please ")
-        .unwrap_or(&low)
-        .strip_suffix(" please")
-        .unwrap_or(&low)
-        .trim();
+    let low = without_please(&low);
     if !low.contains("timer") {
         return None;
     }
@@ -307,37 +302,61 @@ pub fn parse_timer_command(raw: &str) -> Option<TimerCommand> {
     None
 }
 
-fn word_to_u64(word: &str) -> Option<u64> {
-    if let Ok(n) = word.parse::<u64>() {
-        return Some(n);
-    }
-    match word {
-        "a" | "an" | "one" => Some(1),
-        "two" => Some(2),
-        "three" => Some(3),
-        "four" => Some(4),
-        "five" => Some(5),
-        "six" => Some(6),
-        "seven" => Some(7),
-        "eight" => Some(8),
-        "nine" => Some(9),
-        "ten" => Some(10),
-        "eleven" => Some(11),
-        "twelve" => Some(12),
-        "fifteen" => Some(15),
-        "twenty" => Some(20),
-        "thirty" => Some(30),
-        "forty" => Some(40),
-        "forty-five" => Some(45),
-        "fifty" => Some(50),
-        "sixty" => Some(60),
-        "ninety" => Some(90),
-        _ => None,
-    }
+/// A lowercase command without a "please" at its start or end.
+pub(crate) fn without_please(low: &str) -> &str {
+    let low = low.trim();
+    let low = low
+        .strip_prefix("please")
+        .filter(|rest| rest.starts_with([' ', ',']))
+        .unwrap_or(low);
+    let low = low
+        .strip_suffix("please")
+        .filter(|rest| rest.ends_with([' ', ',']))
+        .unwrap_or(low);
+    low.trim_matches([' ', ','])
 }
 
-fn unit_multiplier(word: &str) -> Option<u64> {
-    match word.trim_end_matches([',', '.']) {
+fn small_number(word: &str) -> Option<u32> {
+    Some(match word {
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        "eleven" => 11,
+        "twelve" => 12,
+        "thirteen" => 13,
+        "fourteen" => 14,
+        "fifteen" => 15,
+        "sixteen" => 16,
+        "seventeen" => 17,
+        "eighteen" => 18,
+        "nineteen" => 19,
+        _ => return None,
+    })
+}
+
+fn tens(word: &str) -> Option<u32> {
+    Some(match word {
+        "twenty" => 20,
+        "thirty" => 30,
+        "forty" => 40,
+        "fifty" => 50,
+        "sixty" => 60,
+        "seventy" => 70,
+        "eighty" => 80,
+        "ninety" => 90,
+        _ => return None,
+    })
+}
+
+fn unit_multiplier(word: &str) -> Option<u32> {
+    match word {
         "second" | "seconds" | "sec" | "secs" | "s" => Some(1),
         "minute" | "minutes" | "min" | "mins" | "m" => Some(60),
         "hour" | "hours" | "hr" | "hrs" | "h" => Some(3600),
@@ -345,25 +364,142 @@ fn unit_multiplier(word: &str) -> Option<u64> {
     }
 }
 
-fn parse_duration(low: &str) -> Option<Duration> {
-    let tokens: Vec<&str> = low
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut total_secs: u64 = 0;
-    let mut i = 0;
-    while i + 1 < tokens.len() {
-        if let (Some(n), Some(mult)) = (word_to_u64(tokens[i]), unit_multiplier(tokens[i + 1])) {
-            total_secs = total_secs.saturating_add(n.saturating_mul(mult));
-            i += 2;
-            continue;
+/// The words of a command: split at spaces and hyphens, and between a digit and a letter
+/// (`"10min"`), without punctuation around them.
+fn duration_words(low: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(low.len());
+    let mut previous = ' ';
+    for c in low.chars() {
+        if (previous.is_ascii_digit() && c.is_alphabetic())
+            || (previous.is_alphabetic() && c.is_ascii_digit())
+        {
+            spaced.push(' ');
         }
-        i += 1;
+        spaced.push(if c == '-' { ' ' } else { c });
+        previous = c;
     }
-    if total_secs == 0 {
+    spaced
+        .split_whitespace()
+        .map(|word| word.trim_matches([',', '.']).to_owned())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// A number at the start of `words` (`"90"`, `"1.5"`, `"an"`, `"twenty five"`, `"a hundred and
+/// twenty"`) and how many words it takes.
+fn read_number(words: &[&str]) -> Option<(f64, usize)> {
+    let first = *words.first()?;
+    if first.starts_with(|c: char| c.is_ascii_digit())
+        && first.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return Some((first.parse().ok()?, 1));
+    }
+    let below_hundred = |words: &[&str]| -> Option<(u32, usize)> {
+        let first = words.first()?;
+        let Some(ten) = tens(first) else {
+            return small_number(first).map(|n| (n, 1));
+        };
+        match words.get(1).and_then(|w| small_number(w)).filter(|n| *n < 10) {
+            Some(one) => Some((ten + one, 2)),
+            None => Some((ten, 1)),
+        }
+    };
+    let article = matches!(first, "a" | "an");
+    let (n, used) = if article { (1, 1) } else { below_hundred(words)? };
+    if n < 10 && words.get(used) == Some(&"hundred") {
+        let used = used + 1;
+        let and = usize::from(words.get(used) == Some(&"and"));
+        let rest = words.get(used + and..).and_then(below_hundred);
+        return Some(match rest {
+            Some((rest, more)) => (f64::from(n * 100 + rest), used + and + more),
+            None => (f64::from(n * 100), used),
+        });
+    }
+    Some((f64::from(n), used))
+}
+
+/// `"half"`, `"a half"`, `"a quarter"`, `"three quarters"` at the start of `words`.
+fn read_fraction(words: &[&str]) -> Option<(f64, usize)> {
+    match words {
+        ["half", ..] => Some((0.5, 1)),
+        ["a", "half", ..] => Some((0.5, 2)),
+        ["quarter", ..] => Some((0.25, 1)),
+        ["a", "quarter", ..] => Some((0.25, 2)),
+        ["three", "quarters", ..] => Some((0.75, 2)),
+        _ => None,
+    }
+}
+
+/// One amount of time at the start of `words`, in seconds, and how many words it takes:
+/// `"half an hour"`, `"an hour and a half"`, `"two and a half minutes"`, `"20 minutes"`.
+fn read_amount(words: &[&str]) -> Option<(f64, usize)> {
+    let unit_at = |i: usize| words.get(i).and_then(|w| unit_multiplier(w)).map(f64::from);
+    let and_fraction = |i: usize| -> Option<(f64, usize)> {
+        (words.get(i) == Some(&"and"))
+            .then(|| words.get(i + 1..).and_then(read_fraction))
+            .flatten()
+            .map(|(part, used)| (part, used + 1))
+    };
+    if let Some((part, mut used)) = read_fraction(words) {
+        used += usize::from(words.get(used) == Some(&"of"));
+        used += usize::from(matches!(words.get(used), Some(&("a" | "an"))));
+        return unit_at(used).map(|unit| (part * unit, used + 1));
+    }
+    let (n, used) = read_number(words)?;
+    if let Some(unit) = unit_at(used) {
+        let used = used + 1;
+        // Not "an hour and half a minute", where the half has a unit of its own.
+        return Some(match and_fraction(used) {
+            Some((part, more)) if read_amount(&words[used + 1..]).is_none() => {
+                ((n + part) * unit, used + more)
+            }
+            _ => (n * unit, used),
+        });
+    }
+    let (part, more) = and_fraction(used)?;
+    unit_at(used + more).map(|unit| ((n + part) * unit, used + more + 1))
+}
+
+/// The one duration in a command, or `None` if there is none, more than one, or part of it is not
+/// understood ("5 or 10 minutes"): no timer is better than one for the wrong time.
+fn parse_duration(low: &str) -> Option<Duration> {
+    let words = duration_words(low);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let start = (0..words.len()).find(|i| read_amount(&words[*i..]).is_some())?;
+    let mut end = start;
+    let mut total = 0.0;
+    loop {
+        let and = usize::from(end > start && words.get(end) == Some(&"and"));
+        let Some((secs, used)) = words.get(end + and..).and_then(read_amount) else {
+            break;
+        };
+        total += secs;
+        end += and + used;
+    }
+    let part_of_an_amount = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_digit())
+            || small_number(word).is_some()
+            || tens(word).is_some()
+            || unit_multiplier(word).is_some()
+            || matches!(
+                word,
+                "half" | "quarter" | "quarters" | "hundred" | "thousand" | "point" | "couple" | "few"
+            )
+    };
+    // A number next to the duration, or joined to it ("5 or 10 minutes", "5 minutes and 30").
+    let unclear_before = match words[..start] {
+        [.., number, "or" | "to" | "and"] => part_of_an_amount(number),
+        [.., word] => part_of_an_amount(word) || matches!(word, "every" | "minus"),
+        [] => false,
+    };
+    let unclear_after = match words[end..] {
+        ["or" | "to" | "and", word, ..] | [word, ..] => part_of_an_amount(word),
+        [] => false,
+    } || (end..words.len()).any(|i| read_amount(&words[i..]).is_some());
+    if unclear_before || unclear_after || total < 1.0 {
         return None;
     }
-    Some(Duration::from_secs(total_secs))
+    Some(Duration::from_secs_f64(total.min(f64::from(u32::MAX)).round()))
 }
 
 fn extract_named_timer_label(low: &str) -> Option<String> {
@@ -388,6 +524,9 @@ fn extract_named_timer_label(low: &str) -> Option<String> {
 }
 
 fn extract_set_label(low: &str) -> Option<String> {
+    // "set me a timer" is "set a timer".
+    let without_me = low.replacen("set me ", "set ", 1);
+    let low = without_me.as_str();
     // Pattern A: "set a <label> timer for 8 minutes"
     if let Some(before_timer) = low.split(" timer").next() {
         let after_verb = before_timer
@@ -402,9 +541,9 @@ fn extract_set_label(low: &str) -> Option<String> {
             .unwrap_or("")
             .trim();
         // Exclude duration words like "5 minute" or "10 second".
-        let has_unit = after_verb
-            .split(|c: char| c.is_whitespace() || c == '-')
-            .any(|w| unit_multiplier(w).is_some() || word_to_u64(w).is_some());
+        let has_unit = duration_words(after_verb).iter().any(|w| {
+            unit_multiplier(w).is_some() || read_number(&[w.as_str()]).is_some()
+        });
         if !has_unit && is_meaningful_label(after_verb) {
             return Some(after_verb.to_owned());
         }
@@ -412,7 +551,8 @@ fn extract_set_label(low: &str) -> Option<String> {
     // Pattern B: "set a 5 minute timer called pasta" / "named pasta"
     for kw in [" called ", " named ", " labeled "] {
         if let Some((_, tail)) = low.split_once(kw) {
-            let clean = tail.trim();
+            // "called pasta for 10 minutes": the name ends where the time begins.
+            let clean = tail.split(" for ").next().unwrap_or(tail).trim();
             if is_meaningful_label(clean) {
                 return Some(clean.to_owned());
             }
@@ -600,12 +740,7 @@ pub(crate) fn parse_alarm_or_reminder_command(utterance: &str) -> Option<AlarmOr
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    let low = low
-        .strip_prefix("please ")
-        .unwrap_or(&low)
-        .strip_suffix(" please")
-        .unwrap_or(&low)
-        .trim();
+    let low = without_please(&low);
 
     // 1. Alarms: "wake me up at 6:30 am", "set an alarm for 7 am", "set alarm for 6:45 am".
     for prefix in [
@@ -1013,6 +1148,94 @@ mod tests {
             })
         );
         assert_eq!(parse_timer_command("What's the weather?"), None);
+    }
+
+    #[test]
+    fn durations_are_understood_whole_or_not_at_all() {
+        const MIN: u64 = 60;
+        const HOUR: u64 = 3600;
+        for (said, secs) in [
+            ("half an hour", 30 * MIN),
+            ("a half hour", 30 * MIN),
+            ("an hour and a half", 90 * MIN),
+            ("one and a half hours", 90 * MIN),
+            ("1.5 hours", 90 * MIN),
+            ("two and a half minutes", 150),
+            ("a minute and a half", 90),
+            ("a quarter of an hour", 15 * MIN),
+            ("three quarters of an hour", 45 * MIN),
+            ("an hour and a quarter", 75 * MIN),
+            ("twenty five minutes", 25 * MIN),
+            ("twenty-five minutes", 25 * MIN),
+            ("forty-five seconds", 45),
+            ("thirteen minutes", 13 * MIN),
+            ("seventy minutes", 70 * MIN),
+            ("a hundred and twenty seconds", 120),
+            ("one hundred minutes", 100 * MIN),
+            ("10min", 10 * MIN),
+            ("1h30m", 90 * MIN),
+            ("1 hour, 5 minutes and 10 seconds", HOUR + 5 * MIN + 10),
+            ("an hour and half a minute", HOUR + 30),
+            ("5-minute", 5 * MIN),
+            ("5 minutes for two eggs", 5 * MIN),
+        ] {
+            let command = parse_timer_command(&format!("Set a timer for {said}."));
+            let expected = TimerCommand::Set { label: None, duration: Duration::from_secs(secs) };
+            assert_eq!(command, Some(expected), "{said}");
+        }
+        for unclear in [
+            "5 or 10 minutes",
+            "5 to 10 minutes",
+            "5 minutes or 10 minutes",
+            "5 minutes and another for 10 minutes",
+            "a couple of minutes",
+            "a couple hours",
+            "5 minutes 30",
+            "1:30 minutes",
+            "two thousand seconds",
+            "half a second",
+            "0 minutes",
+            "a while",
+        ] {
+            let command = parse_timer_command(&format!("set a timer for {unclear}"));
+            assert_eq!(command, None, "{unclear}");
+        }
+        assert_eq!(parse_timer_command("set a timer every 5 minutes"), None);
+    }
+
+    #[test]
+    fn please_and_the_way_a_timer_is_named_do_not_matter() {
+        let set = |label: Option<&str>, secs| {
+            Some(TimerCommand::Set {
+                label: label.map(str::to_owned),
+                duration: Duration::from_secs(secs),
+            })
+        };
+        for (said, expected) in [
+            ("Please set a timer for 5 minutes", set(None, 300)),
+            ("Set a timer for 5 minutes, please.", set(None, 300)),
+            ("Please, set a timer for 5 minutes please", set(None, 300)),
+            ("please set a pasta timer for half an hour", set(Some("pasta"), 1800)),
+            ("Set me a timer for 5 minutes", set(None, 300)),
+            ("Set the timer to 5 minutes", set(None, 300)),
+            ("Set a timer of 5 minutes", set(None, 300)),
+            ("Set a half hour timer", set(None, 1800)),
+            ("Set a 10min timer", set(None, 600)),
+            ("Set a timer called pasta for 10 minutes", set(Some("pasta"), 600)),
+            ("Set a 10 minute timer called pasta", set(Some("pasta"), 600)),
+            (
+                "Please cancel the pasta timer",
+                Some(TimerCommand::Cancel { label: Some("pasta".to_owned()), all: false }),
+            ),
+        ] {
+            assert_eq!(parse_timer_command(said), expected, "{said}");
+        }
+        let alarm = parse_alarm_or_reminder_command("Please wake me up at 6:30 am").expect("alarm");
+        assert_eq!((alarm.hour_24, alarm.minute), (6, 30));
+        let reminder = parse_alarm_or_reminder_command("please remind me to call Sam at 3 pm, please")
+            .expect("reminder");
+        assert_eq!(reminder.message, "Call sam");
+        assert_eq!(without_please("pleased to meet you"), "pleased to meet you");
     }
 
     #[tokio::test]
