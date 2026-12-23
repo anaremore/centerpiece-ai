@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 use axum::response::sse::Event;
 use chrono::Utc;
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
-use core_router::RouteRequest;
+use core_router::{RouteRequest, RouteTarget};
 use core_store::{AuditStore, MemoryStore, RawCaptureStore, SpaceStore, ThreadStore};
 use core_types::{
-    ActiveCapabilities, ChatMessage, ChatRole, DomainTag, TaintedContext, TrustTaint, TurnSurface,
+    ActiveCapabilities, ChatMessage, ChatRole, DomainPolicy, DomainTag, PrivacyPolicy,
+    TaintedContext, TrustTaint, TurnSurface,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -17,7 +18,12 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    auth::Actor, error::ApiError, profile::RevisionView, records::audit_event, AppState,
+    auth::Actor,
+    error::ApiError,
+    profile::RevisionView,
+    records::audit_event,
+    timers::{self, CommandOrigin, InstantReply},
+    AppState,
 };
 
 use super::{
@@ -354,6 +360,8 @@ pub(super) async fn not_connected_guide(
     };
     Ok(Some(Guide {
         reply,
+        reply_domains: BTreeSet::new(),
+        reply_trust: TrustTaint::TrustedUser,
         local_only: thread.locked_local
             || request.force_local_only
             || space_local_only
@@ -405,6 +413,8 @@ pub(super) async fn instant_card_guide(
     };
     Ok(Some(Guide {
         reply,
+        reply_domains: BTreeSet::new(),
+        reply_trust: TrustTaint::TrustedUser,
         local_only: thread.locked_local
             || request.force_local_only
             || space_local_only
@@ -646,6 +656,9 @@ pub(crate) fn satellite_instant_card_reply(
 /// The deterministic answer of a not-connected turn or local zero-LLM reflex (e.g. timers).
 pub(super) struct Guide {
     reply: String,
+    /// What `reply` was made from, besides the message and the cards.
+    reply_domains: BTreeSet<DomainTag>,
+    reply_trust: TrustTaint,
     /// The turn sees local-only data: shown locked and stored pinned, like a routed turn.
     local_only: bool,
     /// Audit event kind (`chat_not_connected`, `chat_card_fast_path`, or `chat_local_reflex`).
@@ -653,13 +666,79 @@ pub(super) struct Guide {
 }
 
 impl Guide {
-    pub(super) fn local_reply(reply: String, local_only: bool) -> Self {
+    /// A Lane 0 answer (clock, timer, reminder, briefing), stored with the domains it was made
+    /// from, and pinned under the same rule as every other guide.
+    pub(super) fn instant(
+        policy: &PrivacyPolicy,
+        origin: &CommandOrigin,
+        reply: InstantReply,
+        target: RouteTarget,
+    ) -> Self {
+        // "Keep local" pins whatever would need a consent to leave, like a routed turn.
+        let kept_local = target == RouteTarget::ForceLocal
+            && reply
+                .domains
+                .union(&origin.domains)
+                .any(|domain| policy.policy_for(*domain) != DomainPolicy::CloudAllowed);
         Self {
-            reply,
-            local_only,
+            local_only: kept_local
+                || origin.local_only
+                || reply.local_only
+                || policy.contains_local_only(&origin.domains)
+                || policy.contains_local_only(&reply.domains),
+            reply: reply.text,
+            reply_domains: reply.domains,
+            reply_trust: reply.trust,
             audit_kind: "chat_local_reflex",
         }
     }
+}
+
+/// Where a Lane 0 command in `thread` comes from: its own domains, those of the thread's Space,
+/// and whether the thread may leave this device at all.
+pub(super) async fn command_origin(
+    state: &AppState,
+    policy: &PrivacyPolicy,
+    thread: &core_types::ChatThread,
+    message: &str,
+) -> Result<CommandOrigin, core_store::StoreError> {
+    let mut domains = turn_domains(message, None, ActiveCapabilities::ALL);
+    let space_local_only = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => {
+                domains.insert(space.domain);
+                space.is_local_only(policy)
+            }
+            // Missing Space row fails closed.
+            None => true,
+        },
+        None => false,
+    };
+    Ok(CommandOrigin {
+        domains,
+        thread_id: Some(thread.id),
+        local_only: thread.locked_local || space_local_only,
+    })
+}
+
+/// Runs the Lane 0 command `message`, if it is one, and answers it.
+pub(super) async fn instant_reply(
+    state: &AppState,
+    message: &str,
+    origin: &CommandOrigin,
+) -> Option<InstantReply> {
+    if let Some(text) = crate::reflex::match_local_reply(message) {
+        return Some(InstantReply::from_command(text, origin));
+    }
+    if let Some(reply) = timers::try_handle_timer(state, message, None, origin) {
+        return Some(reply);
+    }
+    if let Some(reply) =
+        timers::try_handle_alarm_or_reminder(state, message, true, origin).await
+    {
+        return Some(reply);
+    }
+    timers::try_handle_briefing(state, message, true, origin).await
 }
 
 /// Issue #66: answers a not-connected turn like a reflex: `start`, its cards, the guide sentence
@@ -696,7 +775,8 @@ async fn guide_turn(
 ) -> Result<Option<Event>, core_store::StoreError> {
     let request_id = Uuid::new_v4();
     let mut domains = request.input_domains.clone();
-    let mut trust = request.input_trust;
+    domains.extend(guide.reply_domains.iter().copied());
+    let mut trust = request.input_trust.combine(guide.reply_trust);
     for card in &request.verified_cards {
         domains.extend(card.taint_domains());
         trust = trust.combine(card.trust);

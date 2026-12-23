@@ -339,17 +339,14 @@ async fn recent_continuity(
         let Some(source_thread) = state.store.get_thread(source).await? else {
             continue;
         };
+        let mut source_messages = state.store.list_messages(source, None).await?;
+        core_router::relabel_instant_turns(&mut source_messages);
         let from_pinned_or_locked = source_thread.locked_local
             || digest
                 .source_refs
                 .iter()
                 .any(|r| r == core_heartbeat::THREAD_DISTILL_PINNED_REF)
-            || state
-                .store
-                .list_messages(source, None)
-                .await?
-                .iter()
-                .any(|m| m.pinned_local);
+            || source_messages.iter().any(|m| m.pinned_local);
         let title = digest
             .title
             .strip_prefix("Thread digest: ")

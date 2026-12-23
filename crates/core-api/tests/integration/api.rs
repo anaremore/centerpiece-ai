@@ -28,9 +28,9 @@ use core_router::{
     CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
 };
 use core_store::{
-    AuditFilter, AuditStore, DeviceStore, HealthMetricFilter, InsightStore, LedgerStore, MemoryStore,
+    AuditFilter, AuditStore, CalendarEventStore, DeviceStore, HealthMetricFilter, InsightStore, LedgerStore, MemoryStore,
     RawCaptureFilter,
-    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
+    RawCaptureStore, SecretVaultStore, SpaceStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
     TimeSeriesStore,
 };
 use core_types::{
@@ -3706,4 +3706,206 @@ async fn files_alone_make_a_turn() {
         "Please look at the attached file(s).\n\n[Attached: todo.csv (text/csv, 30 B)]"
     );
     assert!(!stored[0].content.contains("CSV_ROW_SECRET"));
+}
+
+async fn seed_health_task(store: Arc<SqliteStore>) {
+    let now = Utc::now();
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: "Refill CANARYMEDICINE".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("task");
+}
+
+/// The instant briefing quotes tasks and calendar events, so it carries their domains: the next
+/// public question goes to the cloud without it, even under the most open preset for a health
+/// task. Fails if the reply is stored as `public`, as it once was.
+#[tokio::test]
+async fn an_instant_briefing_never_reaches_a_later_cloud_prompt() {
+    for preset in [PrivacyPreset::BalancedAsk, PrivacyPreset::OpenDefault] {
+        let daemon = Daemon::start_with(None, seed_health_task).await;
+        set_policy(&daemon, preset).await;
+        let thread = daemon.new_thread().await;
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "Good morning" }))
+            .await;
+        assert!(text(&events).contains("CANARYMEDICINE"), "{events:?}");
+        assert_eq!(events[0].1["domains"], json!(["health", "tasks", "public"]));
+        assert_eq!(events[0].1["pinned_local"], true);
+
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "How does X25519 work?", "domains": ["public"] }))
+            .await;
+        assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+        assert_eq!(events[0].1["omitted_turns"], 1);
+        let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+        assert!(sent.contains("X25519"), "{sent}");
+        assert!(!sent.contains("CANARYMEDICINE"), "{sent}");
+    }
+}
+
+/// The title is classified too: a task filed under `tasks` can be about health. A calendar event
+/// also makes the reply untrusted.
+#[tokio::test]
+async fn an_instant_briefing_is_labelled_by_what_the_quoted_titles_say() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        let now = Utc::now();
+        store
+            .upsert_task(&TaskItem {
+                id: Uuid::new_v4(),
+                title: "Refill blood pressure medication".to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 1,
+                due_at: None,
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("task");
+        store
+            .upsert_calendar_events(&[core_types::CalendarEventRecord {
+                id: Uuid::new_v4(),
+                source: "google:me:calendar".to_owned(),
+                external_id: "e1".to_owned(),
+                calendar_id: "primary".to_owned(),
+                starts_at: now,
+                ends_at: now,
+                all_day: false,
+                local_date: None,
+                tzid: None,
+                status: core_types::CalendarEventStatus::Confirmed,
+                trust: TrustTaint::UntrustedExternal,
+                title: "Zephyr sync".to_owned(),
+                location: None,
+                description_preview: None,
+                attendees: vec![],
+                organizer: None,
+                html_link: None,
+                recurrence_id: None,
+                updated_at: now,
+            }])
+            .await
+            .expect("event");
+    })
+    .await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    let events = daemon.chat(&json!({ "thread_id": thread, "message": "Good morning" })).await;
+    assert!(text(&events).contains("Zephyr sync"), "{events:?}");
+    let stored = daemon
+        .store
+        .list_messages(serde_json::from_value(thread).expect("id"), None)
+        .await
+        .expect("messages");
+    let reply = stored.last().expect("reply");
+    for domain in [DomainTag::Calendar, DomainTag::Tasks, DomainTag::Health] {
+        assert!(reply.domains.contains(&domain), "{reply:?}");
+    }
+    assert_eq!(reply.trust, TrustTaint::UntrustedExternal);
+    assert!(stored.iter().all(|m| m.pinned_local), "{stored:?}");
+}
+
+async fn thread_in(daemon: &Daemon, locked_local: bool, space_id: Option<Uuid>) -> Uuid {
+    let now = Utc::now();
+    let id = Uuid::new_v4();
+    daemon
+        .store
+        .create_thread(&core_types::ChatThread {
+            id,
+            title: "Private".to_owned(),
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            space_id,
+        })
+        .await
+        .expect("thread");
+    id
+}
+
+/// A timer remembers where it was set: a reply that names it in another thread is pinned there,
+/// although the name itself says nothing private. So is an instant reply in a locked thread or a
+/// local-only Space.
+#[tokio::test]
+async fn a_timer_is_as_private_as_the_thread_that_set_it() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let space = daemon
+        .store
+        .create_space(&core_types::CreateSpace {
+            name: "Quiet".to_owned(),
+            domain: DomainTag::Notes,
+            local_only_floor: true,
+            brief: String::new(),
+            pinned_sources: vec![],
+        })
+        .await
+        .expect("space");
+    let locked = thread_in(&daemon, true, None).await;
+    let spaced = thread_in(&daemon, false, Some(space.id)).await;
+    for origin in [locked, spaced] {
+        for question in ["what timers are running", "cancel the zephyrine timer"] {
+            let events = daemon
+                .chat(&json!({ "thread_id": origin, "message": "set a zephyrine timer for 20 minutes" }))
+                .await;
+            assert_eq!(events[0].1["model"], "reflex", "{events:?}");
+            assert_eq!(events[0].1["pinned_local"], true, "{events:?}");
+
+            let open = daemon.new_thread().await;
+            let events = daemon.chat(&json!({ "thread_id": open, "message": question })).await;
+            assert!(text(&events).contains("zephyrine"), "{events:?}");
+            assert_eq!(events[0].1["pinned_local"], true, "{events:?}");
+            daemon
+                .chat(&json!({ "thread_id": open, "message": "How does X25519 work?", "domains": ["public"] }))
+                .await;
+            let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+            assert!(sent.contains("X25519") && !sent.contains("zephyrine"), "{sent}");
+            daemon.chat(&json!({ "thread_id": origin, "message": "cancel all timers" })).await;
+        }
+    }
+
+    // One set in an ordinary thread pins nothing.
+    let open = daemon.new_thread().await;
+    for message in ["set a zephyrine timer for 20 minutes", "what timers are running"] {
+        let events = daemon.chat(&json!({ "thread_id": open, "message": message })).await;
+        assert_eq!(events[0].1["pinned_local"], false, "{events:?}");
+    }
+}
+
+/// An instant reminder and a named timer are stored with what the user said, not as `public`.
+#[tokio::test]
+async fn instant_reminders_and_timers_keep_the_domains_of_the_message() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::BalancedAsk).await;
+    for message in ["remind me to take my metformin at 8 pm", "set a metformin timer for 5 minutes"] {
+        let thread = daemon.new_thread().await;
+        let events = daemon.chat(&json!({ "thread_id": thread, "message": message })).await;
+        assert_eq!(events[0].1["model"], "reflex", "{events:?}");
+        assert!(events[0].1["domains"].to_string().contains("health"), "{events:?}");
+        assert_eq!(events[0].1["pinned_local"], true, "{events:?}");
+        let events = daemon
+            .chat(&json!({ "thread_id": thread, "message": "How does X25519 work?", "domains": ["public"] }))
+            .await;
+        assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+        let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+        assert!(!sent.contains("metformin"), "{sent}");
+    }
 }

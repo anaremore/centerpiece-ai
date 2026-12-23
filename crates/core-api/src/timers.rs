@@ -6,9 +6,11 @@
 //! - When a timer set from a voice satellite expires, fires an announcement (chime + Piper TTS)
 //!   directly on the originating satellite.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use core_types::{ActiveCapabilities, DomainTag, TrustTaint};
 use tokio::task::AbortHandle;
 use tracing::info;
 use uuid::Uuid;
@@ -22,12 +24,50 @@ pub const MIN_TIMER_SECS: u64 = 1;
 /// Maximum timer duration (24 hours).
 pub const MAX_TIMER_SECS: u64 = 24 * 60 * 60;
 
+/// Where an instant command was given: what a timer or reminder made from it must remember.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOrigin {
+    /// The domains of the message, and of the thread's Space.
+    pub domains: BTreeSet<DomainTag>,
+    pub thread_id: Option<Uuid>,
+    /// The thread is locked, or its Space never leaves this device.
+    pub local_only: bool,
+}
+
+impl CommandOrigin {
+    /// A command outside a chat thread (a voice satellite).
+    pub(crate) fn spoken(utterance: &str) -> Self {
+        Self {
+            domains: crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL),
+            ..Self::default()
+        }
+    }
+}
+
 struct ActiveTimer {
     id: Uuid,
     label: String,
+    origin: CommandOrigin,
     total: Duration,
     fire_at: Instant,
     abort: AbortHandle,
+}
+
+impl ActiveTimer {
+    fn view(&self, now: Instant) -> ActiveTimerView {
+        ActiveTimerView {
+            id: self.id,
+            label: self.label.clone(),
+            origin: self.origin.clone(),
+            remaining_secs: self.fire_at.saturating_duration_since(now).as_secs(),
+            total_secs: self.total.as_secs(),
+        }
+    }
+
+    fn stop(self) -> ActiveTimerView {
+        self.abort.abort();
+        self.view(Instant::now())
+    }
 }
 
 /// Public snapshot of one active timer.
@@ -35,6 +75,8 @@ struct ActiveTimer {
 pub struct ActiveTimerView {
     pub id: Uuid,
     pub label: String,
+    /// Where it was set: a reply that names it is as private as that.
+    pub origin: CommandOrigin,
     pub remaining_secs: u64,
     pub total_secs: u64,
 }
@@ -51,6 +93,7 @@ impl TimerRegistry {
         &self,
         label: Option<String>,
         duration: Duration,
+        origin: CommandOrigin,
         on_fire: impl FnOnce(String) + Send + 'static,
     ) -> Result<ActiveTimerView, String> {
         let secs = duration.as_secs();
@@ -86,6 +129,7 @@ impl TimerRegistry {
         guard.push(ActiveTimer {
             id,
             label: clean_label.clone(),
+            origin: origin.clone(),
             total: duration,
             fire_at,
             abort: handle.abort_handle(),
@@ -94,6 +138,7 @@ impl TimerRegistry {
         Ok(ActiveTimerView {
             id,
             label: clean_label,
+            origin,
             remaining_secs: secs,
             total_secs: secs,
         })
@@ -104,34 +149,20 @@ impl TimerRegistry {
     pub fn list(&self) -> Vec<ActiveTimerView> {
         let now = Instant::now();
         let guard = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out: Vec<ActiveTimerView> = guard
-            .iter()
-            .map(|t| ActiveTimerView {
-                id: t.id,
-                label: t.label.clone(),
-                remaining_secs: t.fire_at.saturating_duration_since(now).as_secs(),
-                total_secs: t.total.as_secs(),
-            })
-            .collect();
+        let mut out: Vec<ActiveTimerView> = guard.iter().map(|t| t.view(now)).collect();
         out.sort_by_key(|t| t.remaining_secs);
         out
     }
 
     /// Cancels timers matching `label` (or all if `all` is true, or the soonest timer when
-    /// `label` is `None`). Returns the labels of cancelled timers.
-    pub fn cancel(&self, label: Option<&str>, all: bool) -> Vec<String> {
+    /// `label` is `None`). Returns the cancelled timers.
+    pub fn cancel(&self, label: Option<&str>, all: bool) -> Vec<ActiveTimerView> {
         let mut guard = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_empty() {
             return Vec::new();
         }
         if all {
-            return guard
-                .drain(..)
-                .map(|t| {
-                    t.abort.abort();
-                    t.label
-                })
-                .collect();
+            return guard.drain(..).map(ActiveTimer::stop).collect();
         }
         if let Some(wanted) = label.map(str::trim).filter(|s| !s.is_empty()) {
             let wanted_low = wanted.to_ascii_lowercase();
@@ -140,8 +171,7 @@ impl TimerRegistry {
             for t in guard.drain(..) {
                 let low = t.label.to_ascii_lowercase();
                 if low == wanted_low || low.contains(&wanted_low) {
-                    t.abort.abort();
-                    removed.push(t.label);
+                    removed.push(t.stop());
                 } else {
                     kept.push(t);
                 }
@@ -155,9 +185,7 @@ impl TimerRegistry {
             .enumerate()
             .min_by_key(|(_, t)| t.fire_at)
         {
-            let removed = guard.remove(idx);
-            removed.abort.abort();
-            vec![removed.label]
+            vec![guard.remove(idx).stop()]
         } else {
             Vec::new()
         }
@@ -411,15 +439,18 @@ pub fn try_handle_timer(
     state: &AppState,
     utterance: &str,
     satellite_id: Option<String>,
-) -> Option<String> {
+    origin: &CommandOrigin,
+) -> Option<InstantReply> {
     let cmd = parse_timer_command(utterance)?;
-    match cmd {
+    // Every timer the reply names or counts.
+    let mut named = Vec::new();
+    let text = match cmd {
         TimerCommand::Set { label, duration } => {
             let spoken_dur = format_duration_spoken(duration.as_secs());
             let sat_mgr = state.satellites.clone();
             let sat_target = satellite_id.clone();
             let had_custom_label = label.is_some();
-            match state.timers.set_timer(label, duration, move |done_label| {
+            match state.timers.set_timer(label, duration, origin.clone(), move |done_label| {
                 info!(label = %done_label, satellite = ?sat_target, "local timer expired");
                 if let Some(id) = sat_target {
                     let msg = format!("Time's up! Your {done_label} timer is done.");
@@ -428,69 +459,60 @@ pub fn try_handle_timer(
             }) {
                 Ok(view) => {
                     if had_custom_label {
-                        Some(format!("Set a {} timer for {spoken_dur}.", view.label))
+                        format!("Set a {} timer for {spoken_dur}.", view.label)
                     } else {
-                        Some(format!("Timer set for {spoken_dur}."))
+                        format!("Timer set for {spoken_dur}.")
                     }
                 }
-                Err(msg) => Some(msg),
+                Err(msg) => msg,
             }
         }
         TimerCommand::Status { label } => {
-            let timers = state.timers.list();
-            if timers.is_empty() {
-                return Some("You don't have any timers running.".to_owned());
-            }
-            if let Some(wanted) = label {
-                let wanted_low = wanted.to_ascii_lowercase();
-                if let Some(t) = timers
-                    .iter()
-                    .find(|t| t.label.to_ascii_lowercase().contains(&wanted_low))
-                {
-                    return Some(format!(
-                        "You have {} left on your {} timer.",
-                        format_duration_spoken(t.remaining_secs),
-                        t.label
-                    ));
-                }
-                return Some(format!("I couldn't find a {wanted} timer."));
-            }
-            if timers.len() == 1 {
-                let t = &timers[0];
-                Some(format!(
+            let left = |t: &ActiveTimerView| {
+                format!(
                     "You have {} left on your {} timer.",
                     format_duration_spoken(t.remaining_secs),
                     t.label
-                ))
+                )
+            };
+            named = state.timers.list();
+            if named.is_empty() {
+                "You don't have any timers running.".to_owned()
+            } else if let Some(wanted) = label {
+                let wanted_low = wanted.to_ascii_lowercase();
+                named.retain(|t| t.label.to_ascii_lowercase().contains(&wanted_low));
+                named.truncate(1);
+                named
+                    .first()
+                    .map_or_else(|| format!("I couldn't find a {wanted} timer."), left)
+            } else if let [only] = named.as_slice() {
+                left(only)
             } else {
-                let parts: Vec<String> = timers
+                let parts: Vec<String> = named
                     .iter()
                     .map(|t| {
-                        format!(
-                            "{} with {} left",
-                            t.label,
-                            format_duration_spoken(t.remaining_secs)
-                        )
+                        format!("{} with {} left", t.label, format_duration_spoken(t.remaining_secs))
                     })
                     .collect();
-                Some(format!("You have {} timers: {}.", timers.len(), parts.join(", ")))
+                format!("You have {} timers: {}.", named.len(), parts.join(", "))
             }
         }
         TimerCommand::Cancel { label, all } => {
-            let cancelled = state.timers.cancel(label.as_deref(), all);
-            if cancelled.is_empty() {
-                if let Some(wanted) = label {
-                    Some(format!("I couldn't find a {wanted} timer to cancel."))
-                } else {
-                    Some("You don't have any timers running.".to_owned())
-                }
-            } else if cancelled.len() == 1 {
-                Some(format!("Cancelled your {} timer.", cancelled[0]))
-            } else {
-                Some(format!("Cancelled {} timers.", cancelled.len()))
+            named = state.timers.cancel(label.as_deref(), all);
+            match (named.as_slice(), label) {
+                ([], Some(wanted)) => format!("I couldn't find a {wanted} timer to cancel."),
+                ([], None) => "You don't have any timers running.".to_owned(),
+                ([only], _) => format!("Cancelled your {} timer.", only.label),
+                (many, _) => format!("Cancelled {} timers.", many.len()),
             }
         }
+    };
+    let mut reply = InstantReply::from_command(text, origin);
+    for timer in &named {
+        reply.domains.extend(timer.origin.domains.iter().copied());
+        reply.local_only |= timer.origin.local_only;
     }
+    Some(reply)
 }
 
 /// Parsed persistent alarm or clock-time reminder command.
@@ -688,10 +710,14 @@ pub(crate) async fn try_handle_alarm_or_reminder(
     state: &crate::AppState,
     utterance: &str,
     allow_vault: bool,
-) -> Option<String> {
+    origin: &CommandOrigin,
+) -> Option<InstantReply> {
     let cmd = parse_alarm_or_reminder_command(utterance)?;
+    let mut origin = origin.clone();
+    origin.domains.insert(DomainTag::Tasks);
+    let reply = |text: &str| Some(InstantReply::from_command(text.to_owned(), &origin));
     if !allow_vault {
-        return Some("Personal vault access isn't enabled on this speaker.".to_owned());
+        return reply("Personal vault access isn't enabled on this speaker.");
     }
     let now_local = chrono::Local::now();
     let due_utc = next_local_clock_utc(&now_local, cmd.hour_24, cmd.minute, cmd.tomorrow)?;
@@ -711,13 +737,21 @@ pub(crate) async fn try_handle_alarm_or_reminder(
         crate::os_tools::SCHEDULE_REMINDER,
         &args,
     ) else {
-        return Some("I couldn't schedule that right now.".to_owned());
+        return reply("I couldn't schedule that right now.");
     };
-    let tainted = core_types::TaintedContext::new(
+    // The task is filed by where it comes from, like one a model saves: a health reminder under
+    // `health`, and nothing from a conversation that may not leave this device under `tasks`.
+    let mut tainted = core_types::TaintedContext::new_multi(
         call,
-        core_types::DomainTag::Tasks,
-        core_types::TrustTaint::TrustedUser,
+        origin.domains.iter().copied(),
+        TrustTaint::TrustedUser,
     );
+    if let Some(thread_id) = origin.thread_id {
+        tainted = tainted.with_thread_id(thread_id);
+    }
+    if origin.local_only {
+        tainted = tainted.force_local();
+    }
     let policy = state.router.policy().await;
     let gate = core_mcp::GateContext {
         policy: &policy,
@@ -727,13 +761,27 @@ pub(crate) async fn try_handle_alarm_or_reminder(
     match state.mcp.invoke(tainted, gate).await {
         Ok(core_mcp::McpInvokeOutcome::Completed { output }) if !output.as_local_ref().is_error => {
             if cmd.is_alarm {
-                Some(format!("Alarm set for {spoken_time}."))
+                reply(&format!("Alarm set for {spoken_time}."))
             } else {
-                Some(format!("Reminder set for {spoken_time}: {}.", cmd.message))
+                reply(&format!("Reminder set for {spoken_time}: {}.", cmd.message))
             }
         }
-        _ => Some("I couldn't save that reminder right now.".to_owned()),
+        // A refusal must not read like "saved, but only here": say first that nothing is set, then
+        // why, in the tool's words.
+        Ok(core_mcp::McpInvokeOutcome::Completed { output }) if origin.local_only => {
+            let what = if cmd.is_alarm { "alarm" } else { "reminder" };
+            reply(&format!("No {what} was set. {}", output.as_local_ref().text().trim()))
+        }
+        _ => reply("I couldn't save that reminder right now."),
     }
+}
+
+/// Whether `utterance` is one of the commands Lane 0 answers itself. Has no effect.
+pub(crate) fn is_instant_command(utterance: &str) -> bool {
+    crate::reflex::match_local_reply(utterance).is_some()
+        || parse_timer_command(utterance).is_some()
+        || parse_alarm_or_reminder_command(utterance).is_some()
+        || is_morning_briefing_utterance(utterance)
 }
 
 /// Returns `true` when the user asked for a one-phrase morning/daily briefing.
@@ -757,6 +805,36 @@ pub(crate) fn is_morning_briefing_utterance(utterance: &str) -> bool {
     )
 }
 
+/// A deterministic reply together with what it was made from. A chat turn stores these with the
+/// reply, and they alone decide whether it may later be part of a cloud prompt.
+pub(crate) struct InstantReply {
+    pub text: String,
+    pub domains: BTreeSet<DomainTag>,
+    pub trust: TrustTaint,
+    /// It quotes something from a conversation that may not leave this device.
+    pub local_only: bool,
+}
+
+impl InstantReply {
+    /// A reply made from the user's own words only.
+    pub(crate) fn from_command(text: String, origin: &CommandOrigin) -> Self {
+        Self {
+            text,
+            domains: origin.domains.clone(),
+            trust: TrustTaint::TrustedUser,
+            local_only: origin.local_only,
+        }
+    }
+
+    /// Adds a record the reply quotes or counts. Its text is classified too: a task filed under `tasks` can
+    /// be about health.
+    fn quote(&mut self, domain: DomainTag, trust: TrustTaint, text: &str) {
+        self.domains.insert(domain);
+        self.domains.extend(crate::chat::turn_domains(text, None, ActiveCapabilities::ALL));
+        self.trust = self.trust.combine(trust);
+    }
+}
+
 /// Builds a concise 2–3 sentence spoken morning briefing (weather + optional Personal calendar &
 /// open tasks/reminders). Strictly respects `allow_vault`: `Household` speakers never read
 /// personal calendar events or tasks aloud.
@@ -764,7 +842,8 @@ pub(crate) async fn try_handle_briefing(
     state: &crate::AppState,
     utterance: &str,
     allow_vault: bool,
-) -> Option<String> {
+    origin: &CommandOrigin,
+) -> Option<InstantReply> {
     if !is_morning_briefing_utterance(utterance) {
         return None;
     }
@@ -775,13 +854,27 @@ pub(crate) async fn try_handle_briefing(
     let now_local = Local::now();
     let day_str = now_local.format("%A, %B %-d").to_string();
     let mut parts = vec![format!("Good morning! It's {day_str}.")];
+    let mut reply = InstantReply {
+        text: String::new(),
+        domains: BTreeSet::from([DomainTag::Public]),
+        trust: TrustTaint::TrustedUser,
+        local_only: false,
+    };
 
     // 1. Local weather (if configured)
     let policy = state.router.policy().await;
     if let Some(card) =
-        crate::weather::hydrate_morning_briefing_card(&state.weather, &state.store, &policy, true)
+        crate::weather::hydrate_morning_briefing_card(
+            &state.weather,
+            &state.store,
+            &policy,
+            // Nothing is looked up for a conversation that stays on this device.
+            !origin.local_only,
+        )
             .await
     {
+        reply.domains.extend(card.taint_domains());
+        reply.trust = reply.trust.combine(card.trust);
         if let ResponseCard::Weather {
             location,
             current_temp,
@@ -822,6 +915,10 @@ pub(crate) async fn try_handle_briefing(
                     ..CalendarEventFilter::default()
                 };
                 if let Ok(events) = state.store.list_calendar_events(&cal_filter).await {
+                    // Those only counted are part of the reply too.
+                    for event in &events {
+                        reply.quote(DomainTag::Calendar, event.trust, &event.title);
+                    }
                     if let Some(next) = events.first() {
                         let when = next
                             .starts_at
@@ -848,6 +945,10 @@ pub(crate) async fn try_handle_briefing(
             ..TaskFilter::default()
         };
         if let Ok(tasks) = state.store.list_tasks(&task_filter).await {
+            for task in &tasks {
+                reply.domains.insert(DomainTag::Tasks);
+                reply.quote(task.domain, task.trust, &task.title);
+            }
             if tasks.len() == 1 {
                 parts.push(format!("You have 1 open task: {}.", tasks[0].title));
             } else if tasks.len() > 1 {
@@ -860,7 +961,8 @@ pub(crate) async fn try_handle_briefing(
         }
     }
 
-    Some(parts.join(" "))
+    reply.text = parts.join(" ");
+    Some(reply)
 }
 
 #[cfg(test)]
@@ -918,7 +1020,7 @@ mod tests {
         let reg = TimerRegistry::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let view = reg
-            .set_timer(Some("tea".to_owned()), Duration::from_secs(1), move |lbl| {
+            .set_timer(Some("tea".to_owned()), Duration::from_secs(1), CommandOrigin::default(), move |lbl| {
                 let _ = tx.send(lbl);
             })
             .expect("set");
@@ -931,10 +1033,11 @@ mod tests {
         assert_eq!(fired, "tea");
         assert!(reg.list().is_empty());
 
-        reg.set_timer(Some("pasta".to_owned()), Duration::from_secs(300), |_| {})
+        reg.set_timer(Some("pasta".to_owned()), Duration::from_secs(300), CommandOrigin::default(), |_| {})
             .expect("set pasta");
         let cancelled = reg.cancel(Some("pasta"), false);
-        assert_eq!(cancelled, vec!["pasta".to_owned()]);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].label, "pasta");
         assert!(reg.list().is_empty());
     }
 
@@ -1049,26 +1152,30 @@ mod tests {
         let daemon = crate::test_support::TestDaemon::with_policy(PrivacyPolicy::default()).await;
         crate::os_tools::start_personal_tools(&daemon.state).await;
 
+        let origin = CommandOrigin::default();
+
         // 1. Household satellite cannot set personal reminders/alarms.
         let refused =
-            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", false).await;
+            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", false, &origin).await;
         assert_eq!(
-            refused.as_deref(),
+            refused.as_ref().map(|r| r.text.as_str()),
             Some("Personal vault access isn't enabled on this speaker.")
         );
 
         // 2. Personal satellite persists alarm & reminder in SQLite via `personal__schedule_reminder`.
         let set_alarm =
-            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", true).await;
-        let set_alarm = set_alarm.expect("alarm").replace(" tomorrow", "");
+            try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", true, &origin).await;
+        // Said in the evening, both are due tomorrow and say so.
+        let set_alarm = set_alarm.expect("alarm").text.replace(" tomorrow", "");
         assert_eq!(set_alarm, "Alarm set for 6:30 AM.");
         let set_rem = try_handle_alarm_or_reminder(
             &daemon.state,
             "Remind me at 3 PM to call the dentist",
             true,
+            &origin,
         )
         .await;
-        let set_rem = set_rem.expect("reminder").replace(" tomorrow", "");
+        let set_rem = set_rem.expect("reminder").text.replace(" tomorrow", "");
         assert_eq!(set_rem, "Reminder set for 3 PM: Call the dentist.");
         let tasks = daemon
             .store
@@ -1076,6 +1183,39 @@ mod tests {
             .await
             .expect("list tasks");
         assert_eq!(tasks.len(), 2);
+
+        // A reminder is filed by what it is about, and one from a locked conversation without a
+        // domain of its own is refused, as when a model saves it.
+        let health = CommandOrigin {
+            domains: BTreeSet::from([DomainTag::Health]),
+            ..CommandOrigin::default()
+        };
+        let locked = CommandOrigin {
+            domains: BTreeSet::from([DomainTag::Public]),
+            thread_id: Some(Uuid::new_v4()),
+            local_only: true,
+        };
+        try_handle_alarm_or_reminder(&daemon.state, "remind me at 3 pm to call Ana", true, &health)
+            .await
+            .expect("saved");
+        let refused =
+            try_handle_alarm_or_reminder(&daemon.state, "remind me at 3 pm to call Bo", true, &locked)
+                .await
+                .expect("refused");
+        assert!(refused.text.starts_with("No reminder was set. "), "{}", refused.text);
+        let refused = try_handle_alarm_or_reminder(&daemon.state, "wake me up at 5 am", true, &locked)
+            .await
+            .expect("refused");
+        assert!(refused.text.starts_with("No alarm was set. "), "{}", refused.text);
+        assert!(refused.local_only);
+        let tasks = daemon
+            .store
+            .list_tasks(&TaskFilter::default())
+            .await
+            .expect("list tasks");
+        let domain_of = |title: &str| tasks.iter().find(|t| t.title == title).map(|t| t.domain);
+        assert_eq!(domain_of("Call ana"), Some(DomainTag::Health));
+        assert_eq!(domain_of("Call bo"), None);
 
         // 3. Morning briefing includes personal tasks ONLY when `allow_vault` is true.
         let now = chrono::Utc::now();
@@ -1097,18 +1237,22 @@ mod tests {
             .await
             .expect("seed task");
 
-        let hh_brief = try_handle_briefing(&daemon.state, "Good morning", false)
+        let hh_brief = try_handle_briefing(&daemon.state, "Good morning", false, &origin)
             .await
             .expect("household briefing");
+        assert_eq!(hh_brief.domains, BTreeSet::from([DomainTag::Public]));
+        let hh_brief = hh_brief.text;
         assert!(hh_brief.starts_with("Good morning!"));
         assert!(
             !hh_brief.contains("open task") && !hh_brief.contains("Secret tax"),
             "Household briefing must never leak personal tasks: {hh_brief}"
         );
 
-        let pers_brief = try_handle_briefing(&daemon.state, "Good morning", true)
+        let pers_brief = try_handle_briefing(&daemon.state, "Good morning", true, &origin)
             .await
             .expect("personal briefing");
+        assert!(pers_brief.domains.contains(&DomainTag::Tasks));
+        let pers_brief = pers_brief.text;
         assert!(
             pers_brief.contains("open tasks"),
             "Personal briefing should mention open tasks: {pers_brief}"

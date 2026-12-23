@@ -151,7 +151,9 @@ pub fn thread_taint(messages: &[ChatMessage]) -> ThreadTaint {
         trust: TrustTaint::TrustedUser,
         pinned: false,
     };
-    for msg in messages {
+    let mut messages = messages.to_vec();
+    core_router::relabel_instant_turns(&mut messages);
+    for msg in &messages {
         taint.domains.extend(msg.domains.iter().copied());
         taint.trust = taint.trust.combine(msg.trust);
         taint.pinned |= msg.pinned_local || msg.domains.is_empty();

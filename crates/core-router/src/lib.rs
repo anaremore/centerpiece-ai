@@ -78,7 +78,8 @@ pub use local_models::{
 };
 pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, history_turns,
-    message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
+    message_is_local_only, message_may_leave, project_cloud_history, relabel_instant_turns,
+    render_active_goals,
     render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
     space_brief_context, current_time_line, render_recent_continuity, render_situational_awareness,
     zone2_window, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
