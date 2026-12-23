@@ -1927,21 +1927,19 @@ END:VCALENDAR
         };
         let state = state().await.with_setup(options);
         let local = app(state.clone());
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/setup/ollama/pull")
-            .header(header::HOST, "127.0.0.1:8420")
-            .header(
-                header::AUTHORIZATION,
-                "Bearer 0123456789abcdef0123456789abcdef",
-            )
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
-            .expect("request");
-        // Polled once, then dropped, like a browser tab closed mid-request.
-        let _ = local.oneshot(request).now_or_never();
-        // On a fast machine that one poll may get as far as starting the download, which then ends
-        // by itself (nothing listens). Only a slot that stays taken is wedged.
+        let request = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/setup/ollama/pull")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer 0123456789abcdef0123456789abcdef",
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
+                .expect("request")
+        };
         let running = || {
             let slot = state
                 .setup
@@ -1950,14 +1948,25 @@ END:VCALENDAR
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.as_ref().is_some_and(|status| status.state == "running")
         };
-        let released = async {
-            while running() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Polled once, then dropped, like a browser tab closed mid-request. On a fast machine that
+        // one poll may already answer; such a request was not abandoned, so another one is tried
+        // once its download has ended (nothing listens).
+        let mut abandoned = false;
+        for _ in 0..50 {
+            abandoned = local.clone().oneshot(request()).now_or_never().is_none();
+            let released = async {
+                while running() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), released)
+                .await
+                .expect("the slot is free again");
+            if abandoned {
+                break;
             }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(20), released)
-            .await
-            .expect("the slot is free again");
+        }
+        assert!(abandoned, "every request was answered in one poll");
     }
 
     /// Issue #12d, narrowed by Issue #65: a paired device can never add to the profile (approve a

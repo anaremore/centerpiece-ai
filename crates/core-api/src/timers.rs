@@ -658,31 +658,28 @@ fn capitalize_first(s: &str) -> String {
 }
 
 /// Computes the next local occurrence of `(hour_24, minute)` strictly after `now_local`, or the one
-/// on the following calendar day for `tomorrow`.
-fn next_local_clock_utc(
-    now_local: chrono::DateTime<chrono::Local>,
+/// on the following calendar day for `tomorrow`. `None` when a clock change skips that time.
+fn next_local_clock_utc<Tz: chrono::TimeZone>(
+    now_local: &chrono::DateTime<Tz>,
     hour_24: u32,
     minute: u32,
     tomorrow: bool,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::{Local, TimeZone};
+    let zone = now_local.timezone();
     let today = now_local.date_naive();
-    let naive_today = today.and_hms_opt(hour_24, minute, 0)?;
-    let cand_today = Local
-        .from_local_datetime(&naive_today)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive_today).latest())?;
-    let chosen = if cand_today > now_local && !tomorrow {
-        cand_today
-    } else {
-        let tomorrow = today.succ_opt()?;
-        let naive_tom = tomorrow.and_hms_opt(hour_24, minute, 0)?;
-        Local
-            .from_local_datetime(&naive_tom)
-            .earliest()
-            .or_else(|| Local.from_local_datetime(&naive_tom).latest())?
-    };
-    Some(chosen.with_timezone(&chrono::Utc))
+    if !tomorrow {
+        // A clock set back shows the same time twice, so the second one may still be ahead.
+        let at = zone.from_local_datetime(&today.and_hms_opt(hour_24, minute, 0)?);
+        let ahead = [at.clone().earliest(), at.latest()]
+            .into_iter()
+            .flatten()
+            .find(|at| at > now_local);
+        if let Some(at) = ahead {
+            return Some(at.with_timezone(&chrono::Utc));
+        }
+    }
+    let next = today.succ_opt()?.and_hms_opt(hour_24, minute, 0)?;
+    Some(zone.from_local_datetime(&next).earliest()?.with_timezone(&chrono::Utc))
 }
 
 /// Persists a clock-time alarm or reminder via the existing `personal__schedule_reminder` MCP tool
@@ -696,10 +693,11 @@ pub(crate) async fn try_handle_alarm_or_reminder(
     if !allow_vault {
         return Some("Personal vault access isn't enabled on this speaker.".to_owned());
     }
-    let due_utc =
-        next_local_clock_utc(chrono::Local::now(), cmd.hour_24, cmd.minute, cmd.tomorrow)?;
+    let now_local = chrono::Local::now();
+    let due_utc = next_local_clock_utc(&now_local, cmd.hour_24, cmd.minute, cmd.tomorrow)?;
     let mut spoken_time = format_clock_time_12h(cmd.hour_24, cmd.minute);
-    if cmd.tomorrow {
+    // Also when "today" was said for a time that has passed: never leave the day to be guessed.
+    if due_utc.with_timezone(&chrono::Local).date_naive() != now_local.date_naive() {
         spoken_time.push_str(" tomorrow");
     }
     let mut args = serde_json::Map::new();
@@ -1009,7 +1007,7 @@ mod tests {
         use chrono::{Local, TimeZone};
         let now = Local.with_ymd_and_hms(2026, 1, 14, 9, 0, 0).single().expect("time");
         let day = |hour, tomorrow| {
-            next_local_clock_utc(now, hour, 0, tomorrow)
+            next_local_clock_utc(&now, hour, 0, tomorrow)
                 .expect("due")
                 .with_timezone(&Local)
                 .format("%d %H")
@@ -1019,6 +1017,28 @@ mod tests {
         assert_eq!(day(15, true), "15 15");
         assert_eq!(day(8, false), "15 08");
         assert_eq!(day(8, true), "15 08");
+    }
+
+    /// A clock change today must not decide about a time tomorrow, nor hide the second 1:30.
+    #[test]
+    fn clock_changes_keep_the_day_that_was_meant() {
+        use chrono::TimeZone;
+        let zone = chrono_tz::America::New_York;
+        let due = |now: chrono::DateTime<chrono_tz::Tz>, hour, minute, tomorrow| {
+            next_local_clock_utc(&now, hour, minute, tomorrow).map(|at| at.to_rfc3339())
+        };
+        // 2026-03-08 has no 2:30 am.
+        let spring = |day, hour| zone.with_ymd_and_hms(2026, 3, day, hour, 0, 0).single().expect("time");
+        let monday = Some("2026-03-09T06:30:00+00:00".to_owned());
+        assert_eq!(due(spring(8, 1), 2, 30, true), monday);
+        assert_eq!(due(spring(8, 12), 2, 30, false), monday);
+        assert_eq!(due(spring(7, 12), 2, 30, true), None);
+        // 2026-11-01 has 1:30 am twice; at the second 1:10 the first one is over.
+        let second_one = zone.with_ymd_and_hms(2026, 11, 1, 1, 10, 0).latest().expect("time");
+        assert_eq!(
+            due(second_one, 1, 30, false),
+            Some("2026-11-01T06:30:00+00:00".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -1040,17 +1060,16 @@ mod tests {
         // 2. Personal satellite persists alarm & reminder in SQLite via `personal__schedule_reminder`.
         let set_alarm =
             try_handle_alarm_or_reminder(&daemon.state, "Wake me up at 6:30 AM", true).await;
-        assert_eq!(set_alarm.as_deref(), Some("Alarm set for 6:30 AM."));
+        let set_alarm = set_alarm.expect("alarm").replace(" tomorrow", "");
+        assert_eq!(set_alarm, "Alarm set for 6:30 AM.");
         let set_rem = try_handle_alarm_or_reminder(
             &daemon.state,
             "Remind me at 3 PM to call the dentist",
             true,
         )
         .await;
-        assert_eq!(
-            set_rem.as_deref(),
-            Some("Reminder set for 3 PM: Call the dentist.")
-        );
+        let set_rem = set_rem.expect("reminder").replace(" tomorrow", "");
+        assert_eq!(set_rem, "Reminder set for 3 PM: Call the dentist.");
         let tasks = daemon
             .store
             .list_tasks(&TaskFilter::default())
